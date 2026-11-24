@@ -930,6 +930,7 @@ installTools() {
     beginPackageInstallTransaction
     local packageTransactionOwner=${PADM_PACKAGE_TRANSACTION_STARTED}
 
+    local PADM_INSTALL_STEP_INDEX PADM_INSTALL_STEP_TOTAL PADM_INSTALL_PROGRESS_TITLE
     initInstallProgress "${reinstallNginx}" "${needsPackagePreparation}"
     successCard "检查、安装工具依赖【新机器会很慢，请根据工具依赖进度判断是否仍在执行】"
 

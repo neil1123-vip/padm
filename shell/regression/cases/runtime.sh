@@ -2596,6 +2596,7 @@ runInstallWorkflowRegression() (
         local events= preparation expectedPrepare=false prepareStatus=1
         local nginxAvailable=true qrAvailable=true nginxTestVersion=1.24.0 acmeReady=true
         local auditOutput= auditStatus=0 qrStatus=0
+        local PADM_INSTALL_STEP_INDEX= PADM_INSTALL_STEP_TOTAL= PADM_INSTALL_PROGRESS_TITLE=
         local -a fixtureMissingBasePackages=()
         local release=debian packageManager=apt upgrade=update rhelLike=false
         local removeType='DEBIAN_FRONTEND=noninteractive apt-get -y autoremove'
@@ -2619,10 +2620,19 @@ runInstallWorkflowRegression() (
         beginPackageInstallTransaction() { events+=$'begin\n'; PADM_PACKAGE_TRANSACTION_STARTED=true; }
         endPackageInstallTransaction() { events+=$'end\n'; }
         waitAptProcess() { events+=$'wait\n'; return "${prepareStatus}"; }
-        initInstallProgress() { [[ "${2:-true}" == "${expectedPrepare}" ]]; }
+        initInstallProgress() {
+            PADM_INSTALL_STEP_INDEX=0
+            PADM_INSTALL_STEP_TOTAL=1
+            [[ "${2:-true}" == "${expectedPrepare}" ]]
+        }
         adapterInstallLogPath() { printf '%s' "${TMP_DIR}/install-tools-reuse.log"; }
         runWithTimeout() { events+="timeout:$*"$'\n'; }
-        runPackageCommandWithProgress() { events+=$'update\n'; return "${prepareStatus}"; }
+        runPackageCommandWithProgress() {
+            events+=$'update\n'
+            nextInstallProgressTitle "$1"
+            [[ "${PADM_INSTALL_PROGRESS_TITLE}" == "工具依赖 1/1：$1" ]] || return 1
+            return "${prepareStatus}"
+        }
         installBasePackages() { events+=$'base\n'; }
         installOptionalPackageTracked() { events+=$'qr\n'; return "${qrStatus}"; }
         installNginxTools() { events+=$'nginx-install\n'; }
@@ -2662,6 +2672,13 @@ runInstallWorkflowRegression() (
                 return 1
             }
         done
+
+        nextInstallProgressTitle "安装WireGuard"
+        [[ "${PADM_INSTALL_PROGRESS_TITLE}" == "安装WireGuard" ]]
+        (
+            nextInstallProgressTitle "安装Nginx依赖"
+            [[ "${PADM_INSTALL_PROGRESS_TITLE}" == "安装Nginx依赖" ]]
+        )
 
         # 可选二维码失败仍允许安装，也不触发无关的 apt 锁和源刷新。
         events= auditStatus=0 nginxTestVersion=1.24.0 selectCustomInstallType=,27,
