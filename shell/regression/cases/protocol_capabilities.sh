@@ -417,6 +417,81 @@ EOF
     fi
 }
 
+runHysteria2InstallDNSRegression() (
+    local root="${TMP_DIR}/hysteria2-install-dns" errors="${TMP_DIR}/hysteria2-install-dns/errors"
+    local PADM_SINGBOX_CONFIG_DIR="${root}/config"
+    local AUTO_INSTALL=true AUTO_DOMAIN= AUTO_REALITY_DOMAIN= domain= currentHost=
+    local currentInstallProtocolType=',1,' certificateAvailable=true
+    local installStep= certificateCalls=0 candidate
+    mkdir -p "${PADM_SINGBOX_CONFIG_DIR}"
+    errorCard() { printf '%s\n' "$*" >>"${errors}"; }
+    getent() { printf '192.0.2.99 missing.h2.example\n'; }
+    dig() {
+        local hostname=${@: -2:1} recordType=${!#} dnsStatus=NOERROR answer=
+        case "${hostname} ${recordType}" in
+        'ipv4.h2.example. A') answer=192.0.2.10 ;;
+        'ipv6.h2.example. AAAA') answer=2001:db8::10 ;;
+        'ipv4.h2.example. AAAA' | 'ipv6.h2.example. A' | 'failed.h2.example. A') return 9 ;;
+        'failed.h2.example. AAAA') dnsStatus=SERVFAIL ;;
+        *) dnsStatus=NXDOMAIN ;;
+        esac
+        printf ';; ->>HEADER<<- opcode: QUERY, status: %s, id: 12345\n' "${dnsStatus}"
+        if [[ -n "${answer}" ]]; then
+            printf '%s\t60\tIN\t%s\t%s\n' "${hostname}" "${recordType}" "${answer}"
+        fi
+    }
+    readLastInstallationConfig() { :; }
+    coreTemplateCollectInitialClients() { :; }
+    prepareSingBoxInstallInputs() { :; }
+    readSingBoxConfig() { hysteriaPort=; }
+    readSingBoxProtocolPort() { local -n ports=$1; ports=(18443); }
+    initHysteria2Network() { :; }
+    singBoxLocalCertificateAvailable() { [[ "${certificateAvailable}" == true ]]; }
+    autoConfirm() { printf -v "$4" '%s' y; }
+    installAcmeTool() { certificateCalls=$((certificateCalls + 1)); return 1; }
+    coreSwitchConfigTransaction() { installStep=full; }
+    coreInstallConfigTransaction() { installStep=add; }
+
+    AUTO_DOMAIN=missing.h2.example
+    regressionExpectStatus 1 customSingBoxInstall 3 </dev/null >/dev/null
+    assertEquals '' "${installStep}" hysteria2-full-dns-before-transaction
+    grep -qF 'missing.h2.example 未返回 A/AAAA 地址' "${errors}"
+    : >"${errors}"
+    AUTO_DOMAIN=failed.h2.example
+    regressionExpectStatus 1 customSingBoxInstall 3 </dev/null >/dev/null
+    assertEquals '' "${installStep}" hysteria2-full-dns-server-failure-before-transaction
+    grep -qF '未能验证 failed.h2.example 的 A/AAAA 记录' "${errors}"
+    : >"${errors}"
+    AUTO_DOMAIN=missing.h2.example
+    regressionExpectStatus 1 singBoxInstall </dev/null >/dev/null
+    assertEquals '' "${installStep}" hysteria2-full-default-dns-before-transaction
+    grep -qF 'missing.h2.example' "${errors}"
+    for candidate in ipv4.h2.example ipv6.h2.example; do
+        installStep=
+        AUTO_DOMAIN=${candidate}
+        customSingBoxInstall 3 </dev/null >/dev/null
+        assertEquals full "${installStep}" hysteria2-full-dns-valid
+    done
+
+    : >"${errors}"
+    AUTO_DOMAIN= domain= currentHost=missing.h2.example installStep=
+    regressionExpectStatus 1 singBoxHysteria2Install </dev/null >/dev/null
+    assertEquals '' "${installStep}" hysteria2-add-dns-before-transaction
+    grep -qF 'missing.h2.example' "${errors}"
+    currentHost=ipv6.h2.example
+    singBoxHysteria2Install </dev/null >/dev/null
+    assertEquals add "${installStep}" hysteria2-add-dns-valid
+
+    : >"${errors}"
+    certificateAvailable=false AUTO_DOMAIN=missing.h2.example currentHost= installStep=
+    regressionExpectStatus 1 singBoxHysteria2Install </dev/null >/dev/null
+    assertEquals "0:" "${certificateCalls}:${installStep}" hysteria2-add-dns-before-acme
+    grep -qF 'missing.h2.example' "${errors}"
+    AUTO_DOMAIN=ipv4.h2.example
+    regressionExpectStatus 1 singBoxHysteria2Install </dev/null >/dev/null
+    assertEquals "1:" "${certificateCalls}:${installStep}" hysteria2-add-dns-before-acme-valid
+)
+
 runSubscriptionCapabilityDispatchRegression() {
     local accountsFile="${PROJECT_ROOT}/shell/subscription/accounts.sh"
     local stateFile="${PROJECT_ROOT}/shell/core/state.sh"
@@ -2460,6 +2535,7 @@ runProtocolCapabilitiesRegression() {
     runRegressionStep protocol-capability-nginx-topology runProtocolCapabilityNginxTopologyRegression
     runRegressionStep protocol-capability-templates runProtocolCapabilityTemplateRegression
     runRegressionStep hysteria2-capability runHysteria2CapabilityRegression
+    runRegressionStep hysteria2-install-dns runHysteria2InstallDNSRegression
     runRegressionStep subscription-capability-dispatch runSubscriptionCapabilityDispatchRegression
     runRegressionStep install-status-vless-encryption runInstallStatusVlessEncryptionRegression
     runRegressionStep singbox-plain-inbound-host-fallback runSingBoxPlainInboundHostFallbackRegression

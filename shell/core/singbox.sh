@@ -458,11 +458,15 @@ singBoxLocalCertificateAvailable() {
 }
 
 singBoxInstallLocalTLSCertificate() {
+    local protocolId=${1:-}
     local nginxWasRunning=false xrayWasRunning=false singBoxWasRunning=false
     local selectCoreType=
     local dnsAPIStatus dnsAPIType cfAPIToken cfZoneID aliKey aliSecret sslIPv6
 
     readInstallTLSDomain domain || return 1
+    if [[ "${protocolId}" == 3 ]]; then
+        checkHysteria2InstallDNS "${domain}" || return 1
+    fi
     installAcmeTool || return 1
     nginxRunning && nginxWasRunning=true
     xrayRunning && xrayWasRunning=true
@@ -509,10 +513,15 @@ singBoxInstallLocalTLSCertificate() {
 singBoxEnsureTLSDependency() {
     local protocolName=$1
     local allowCertificateInstall=${2:-false}
+    local protocolId=${3:-}
     local confirm
 
     if protocolSelectionNeedsCertificate "${currentInstallProtocolType:-}" ||
         singBoxLocalCertificateAvailable; then
+        if [[ "${protocolId}" == 3 ]]; then
+            collectTLSProfile || return 1
+            checkHysteria2InstallDNS "${tlsCertDomain}" || return 1
+        fi
         return 0
     fi
 
@@ -525,7 +534,7 @@ singBoxEnsureTLSDependency() {
             coreCancelledStatusCard "${protocolName} 安装未开始" "Reality 配置和证书均未修改"
             return 1
         fi
-        singBoxInstallLocalTLSCertificate || return 1
+        singBoxInstallLocalTLSCertificate "${protocolId}" || return 1
         return 0
     fi
 
@@ -642,7 +651,7 @@ singBoxProtocolInstall() {
     esac
     # 本协议参数复用不替代独立的证书、域名确认。
     lastInstallationConfig=
-    singBoxEnsureTLSDependency "${protocolName}" true || return 1
+    singBoxEnsureTLSDependency "${protocolName}" true "${protocolId}" || return 1
     AUTO_PORT=${protocolPort[-1]}
     lastInstallationConfig=true
     coreInstallConfigTransaction sing-box padmRunPortAllowTransaction singBoxProtocolInstallApply "${protocolName}" "$@" || return 1

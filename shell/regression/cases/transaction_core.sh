@@ -5852,6 +5852,7 @@ runSingBoxProtocolReloadFailureRegression() (
     : >"${anyTlsLog}"
     coreTemplateCollectInitialClients() { return 0; }
     # 原场景只验证事务与服务；输入前置另用真实 helper 覆盖。
+    checkHysteria2InstallDNS() { return 0; }
     readSingBoxPortResult() { local -n ports=$1; ports=(18443); }
     initHysteria2Network() { return 0; }
     initTuicProtocol() { return 0; }

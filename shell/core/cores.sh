@@ -1950,6 +1950,7 @@ runCoreInstall() {
     *) return 1 ;;
     esac
     local PADM_INSTALL_RESET_HISTORY=false PADM_INSTALL_CLIENTS_PREPARED=false
+    local PADM_INSTALL_HY2_DNS_PENDING=
     local PADM_INSTALL_REALITY_PROFILE_CACHE=
     local realityPort= realityGrpcPort= xHTTPort=
     local -A PADM_INSTALL_SINGBOX_PORTS=()
@@ -3026,7 +3027,7 @@ configureRealityDomainMode() {
 
 # 安装输入在事务外确认，取消时不备份或恢复服务。
 prepareCoreInstallInputs() {
-    local core=$1 nextPath
+    local core=$1 nextPath hysteria2Host
     readLastInstallationConfig || return 1
     if [[ -z "${selectCustomInstallType:-}" ]] || protocolSelectionNeedsPath "${selectCustomInstallType}"; then
         if [[ -n "${currentPath:-}" ]] && ! padmIsSafeRoutePathSegment "${currentPath}"; then
@@ -3054,6 +3055,15 @@ prepareCoreInstallInputs() {
         if protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}" &&
             [[ "${core}" == "sing-box" || -z "${btDomain:-}" ]]; then
             readInstallTLSDomain domain || return 1
+        fi
+    fi
+    if [[ "${core}" == sing-box ]] &&
+        { [[ -z "${selectCustomInstallType:-}" ]] || protocolSelectionHasAny "${selectCustomInstallType}" 3; }; then
+        hysteria2Host=$(collectTLSProfile && printf '%s' "${tlsCertDomain}") || return 1
+        if [[ -z "${hysteria2Host}" ]] || command -v dig >/dev/null 2>&1; then
+            checkHysteria2InstallDNS "${hysteria2Host}" || return 1
+        else
+            PADM_INSTALL_HY2_DNS_PENDING=${hysteria2Host}
         fi
     fi
     coreTemplateCollectInitialClients "${core}" false true || return 1
@@ -3279,7 +3289,7 @@ customXrayInstall() {
 customSingBoxInstallApply() {
     protocolSelectionShowRiskNotes "${selectCustomInstallType}"
     totalProgress=9
-    installTools 1 || return 1
+    installTools 1 "${PADM_INSTALL_HY2_DNS_PENDING:-}" || return 1
     # 申请tls
     if protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
         initTLSNginxConfig 2 "${domain}" || return 1
@@ -3387,7 +3397,7 @@ singBoxInstallApply() {
     # checkBTPanel
     # check1Panel
     totalProgress=10
-    installTools 2 || return 1
+    installTools 2 "${PADM_INSTALL_HY2_DNS_PENDING:-}" || return 1
 
     if [[ -n "${btDomain}" ]]; then
         skipTlsCertificateStatusCard "检测到宝塔面板/1Panel"

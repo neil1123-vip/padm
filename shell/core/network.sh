@@ -696,6 +696,53 @@ checkFirewalldAllowPort() {
 }
 
 
+checkHysteria2InstallDNS() {
+    local hostname=$1 resolver recordType response queryFailed=false
+    local -a resolvers=() resolverArgs=()
+    if ! padmIsValidConnectAddress "${hostname}"; then
+        errorCard "Hysteria2 节点地址不合法" "${hostname}"
+        return 1
+    fi
+    if [[ "${hostname}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${hostname}" == *:* ]]; then
+        return 0
+    fi
+    if ! command -v dig >/dev/null 2>&1; then
+        errorCard "无法检查 Hysteria2 节点域名" "缺少 dig，请安装 DNS 查询工具后重试"
+        return 1
+    fi
+    if [[ -r /etc/resolv.conf ]] && grep -Eq '^[[:space:]]*nameserver[[:space:]]+127\.0\.0\.53([[:space:]]|$)' /etc/resolv.conf; then
+        # systemd-resolved 的 stub 会为本机主机名和 hosts 条目合成地址。
+        if [[ -r /run/systemd/resolve/resolv.conf ]]; then
+            mapfile -t resolvers < <(awk '$1 == "nameserver" && $2 != "127.0.0.53" {print $2}' /run/systemd/resolve/resolv.conf)
+        fi
+        [[ ${#resolvers[@]} -gt 0 ]] || resolvers=(1.1.1.1 2606:4700:4700::1111)
+    else
+        resolvers=("")
+    fi
+    for resolver in "${resolvers[@]}"; do
+        resolverArgs=()
+        [[ -z "${resolver}" ]] || resolverArgs=("@${resolver}")
+        for recordType in A AAAA; do
+            if ! response=$(dig -r "${resolverArgs[@]}" +time=2 +tries=1 +noall +comments +answer "${hostname}." "${recordType}" 2>/dev/null); then
+                queryFailed=true
+                continue
+            fi
+            if awk -v type="${recordType}" '$1 !~ /^;/ && $3 == "IN" && $4 == type {found=1} END {exit !found}' <<<"${response}"; then
+                return 0
+            fi
+            if [[ "${response}" != *'status: NOERROR,'* && "${response}" != *'status: NXDOMAIN,'* ]]; then
+                queryFailed=true
+            fi
+        done
+    done
+    if [[ "${queryFailed}" == true ]]; then
+        errorCard "Hysteria2 节点域名解析失败" "未能验证 ${hostname} 的 A/AAAA 记录" "请检查 DNS 服务器后重试"
+    else
+        errorCard "Hysteria2 节点域名解析失败" "${hostname} 未返回 A/AAAA 地址" "请检查 DNS 记录，解析生效后重试"
+    fi
+    return 1
+}
+
 # 通过 DNS 检查域名 IP
 checkDNSIP() {
     local domain=$1

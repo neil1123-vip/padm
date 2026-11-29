@@ -190,6 +190,9 @@ runInstallWorkflowRegression() (
     errorCard() { errors=$((errors + 1)); }
     showAutoInstallSummary() { :; }
     showLastInstallationConfig() { shown=$((shown + 1)); }
+    # 流程用例使用占位域名，DNS 结果由协议回归单独验证。
+    dig() { return 0; }
+    checkHysteria2InstallDNS() { return 0; }
 
     (
         # 同一会话重新检测安装状态，不能沿用旧核心路径或 Reality 标记。
@@ -2648,6 +2651,10 @@ runInstallWorkflowRegression() (
             }
         done
         events= acmeReady=false
+        checkHysteria2InstallDNS() { events+="dns:$1"$'\n'; return 1; }
+        regressionExpectStatus 1 installTools 1 missing.h2.example </dev/null
+        [[ "${events}" == $'begin\nbase\ndns:missing.h2.example\nend\n' ]]
+        events=
         installTools 1 </dev/null
         [[ "${events}" == $'begin\nbase\nacme\nend\n' ]]
         acmeReady=true prepareStatus=0 expectedPrepare=true

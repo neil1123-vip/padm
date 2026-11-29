@@ -969,6 +969,10 @@ installTools() {
     fi
 
     installBasePackages
+    if [[ -n "${2:-}" ]] && ! checkHysteria2InstallDNS "$2"; then
+        endPackageInstallTransaction "${packageTransactionOwner}"
+        return 1
+    fi
 
     if ! command -v qrencode >/dev/null 2>&1; then
         if [[ "${packageManager}" == "yum" ]]; then
