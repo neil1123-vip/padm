@@ -836,6 +836,7 @@ runSubscriptionWireGuardInviteReceiptRegression() (
     local credentialStatusLog="${root}/credential-status.log"
     local testWireGuardState testWireGuardStateValidated=false testGroupsState
     local remoteApplyLog="${root}/remote-apply.log"
+    local originalWireGuardApply
 
     # Restore production functions because other legacy UI tests install global stubs.
     # shellcheck source=/dev/null
@@ -846,6 +847,7 @@ runSubscriptionWireGuardInviteReceiptRegression() (
     source "${PROJECT_ROOT}/shell/subscription/control.sh"
     # shellcheck source=/dev/null
     source "${PROJECT_ROOT}/shell/subscription/wireguard_control.sh"
+    originalWireGuardApply=$(declare -f applySubscriptionWireGuardService)
 
     rm -rf "${root}"
     mkdir -p "${root}"
@@ -1012,6 +1014,74 @@ runSubscriptionWireGuardInviteReceiptRegression() (
     [[ "$(subscriptionGroupsStateRead -c '.')" == "${groupsBefore}" ]]
 
     receiptJson=$(jq -cn --arg inviteId "$(jq -r '.invite_id' <<<"${inviteJsonC}")" --arg publicKey "${controlledPublicKeyC}" --arg token "${receiptToken}" '{version:1,kind:"receipt",invite_id:$inviteId,public_key:$publicKey,control_port:39778,token:$token}')
+    (
+        local wireGuardConfig="${root}/wireguard-live.conf"
+        local restartLog="${root}/wireguard-restart.log"
+        local syncLog="${root}/wireguard-sync.log"
+        local syncConfig="${root}/wireguard-sync.conf"
+        local testPrivateKey="${root}/wireguard-fixture.key"
+        local activeAddress=10.77.0.1/24
+        local originalCredentialWrite
+        local syncFailNext=false
+        printf '%s\n' "${mainPublicKey}" >"${testPrivateKey}"
+        eval "${originalWireGuardApply}"
+        subscriptionWireGuardPrivateKeyFile() { printf '%s\n' "${testPrivateKey}"; }
+        systemctl() {
+            case "$*" in
+            'is-active --quiet wg-quick@wg-padm') return 0 ;;
+            'restart wg-quick@wg-padm') printf '%s\n' "$*" >>"${restartLog}" ;;
+            *) return 1 ;;
+            esac
+        }
+        ip() {
+            [[ "$*" == '-o -4 addr show dev wg-padm' ]] || return 1
+            printf '8: wg-padm    inet %s scope global wg-padm\n' "${activeAddress}"
+        }
+        wg-quick() {
+            [[ "$1" == strip && "$2" == "${wireGuardConfig}" ]] || return 1
+            sed '/^Address = /d' "$2"
+        }
+        wg() {
+            [[ "$*" == 'syncconf wg-padm /dev/stdin' ]] || return 1
+            cat -- "$3" >"${syncConfig}" || return 1
+            grep -F 'AllowedIPs = ' "${syncConfig}" | sort | paste -sd, >>"${syncLog}" || return 1
+            if [[ "${syncFailNext}" == true ]]; then
+                syncFailNext=false
+                return 1
+            fi
+        }
+        writeSubscriptionWireGuardConfig
+        stateBefore=$(subscriptionWireGuardReadState)
+        groupsBefore=$(subscriptionGroupsStateRead -c '.')
+        syncFailNext=true
+        regressionExpectStatus 1 subscriptionWireGuardCompleteInvite "${receiptJson}" completedAlias
+        [[ "$(subscriptionWireGuardReadState)" == "${stateBefore}" ]]
+        [[ "$(subscriptionGroupsStateRead -c '.')" == "${groupsBefore}" ]]
+        [[ "$(<"${syncLog}")" == $'AllowedIPs = 10.77.0.2/32,AllowedIPs = 10.77.0.3/32\nAllowedIPs = 10.77.0.3/32' ]]
+        [[ ! -e "${restartLog}" ]]
+
+        : >"${syncLog}"
+        originalCredentialWrite=$(declare -f setSubscriptionSourceCredential)
+        setSubscriptionSourceCredential() { return 1; }
+        regressionExpectStatus 1 subscriptionWireGuardCompleteInvite "${receiptJson}" completedAlias
+        [[ "$(subscriptionWireGuardReadState)" == "${stateBefore}" ]]
+        [[ "$(subscriptionGroupsStateRead -c '.')" == "${groupsBefore}" ]]
+        [[ "$(<"${syncLog}")" == $'AllowedIPs = 10.77.0.2/32,AllowedIPs = 10.77.0.3/32\nAllowedIPs = 10.77.0.3/32' ]]
+        [[ ! -e "${restartLog}" ]]
+
+        eval "${originalCredentialWrite}"
+        subscriptionWireGuardCompleteInvite "${receiptJson}" completedAlias
+        [[ "${completedAlias}" == hk-3 && ! -e "${restartLog}" ]]
+        grep -qxF "PublicKey = ${controlledPublicKeyB}" "${syncConfig}"
+        grep -qxF "PublicKey = ${controlledPublicKeyC}" "${syncConfig}"
+        ! grep -qE '^(Endpoint|Address) =' "${syncConfig}" || return 1
+
+        : >"${syncLog}"
+        applySubscriptionWireGuardService
+        activeAddress=10.77.0.130/25
+        applySubscriptionWireGuardService 10.77.0.1/24
+        [[ ! -s "${syncLog}" && "$(<"${restartLog}")" == $'restart wg-quick@wg-padm\nrestart wg-quick@wg-padm' ]]
+    )
     stateBefore=$(subscriptionWireGuardReadState)
     groupsBefore=$(subscriptionGroupsStateRead -c '.')
     applyFailNext=true

@@ -556,6 +556,7 @@ subscriptionWireGuardRestoreStateAndConfig() {
     local previousState=$1
     local nginxBackupDir=${2:-}
     local nginxWasRunning=${3:-}
+    local peerOnlyAddress=${4:-}
     local previousAddress
     local previousEnabled
     local restoreFailed=false
@@ -564,7 +565,7 @@ subscriptionWireGuardRestoreStateAndConfig() {
         ! subscriptionWireGuardWriteState --argjson previousState "${previousState}" '$previousState' >/dev/null 2>&1; then
         restoreFailed=true
     elif [[ "${previousEnabled}" == "true" && -n "${previousAddress}" ]]; then
-        applySubscriptionWireGuardService >/dev/null 2>&1 || restoreFailed=true
+        applySubscriptionWireGuardService "${peerOnlyAddress}" >/dev/null 2>&1 || restoreFailed=true
     elif [[ -n "${previousAddress}" ]]; then
         if stopSubscriptionWireGuardControlService true >/dev/null 2>&1; then
             writeSubscriptionWireGuardConfig >/dev/null 2>&1 || restoreFailed=true
@@ -643,9 +644,10 @@ subscriptionWireGuardRunRestoreSteps() {
     local failureTitle=$3
     local nginxBackupDir=${4:-}
     local nginxWasRunning=${5:-}
+    local peerOnlyAddress=${6:-}
     local restoreFailed=false
 
-    subscriptionWireGuardRestoreStateAndConfig "${previousState}" "${nginxBackupDir}" "${nginxWasRunning}" >/dev/null 2>&1 || restoreFailed=true
+    subscriptionWireGuardRestoreStateAndConfig "${previousState}" "${nginxBackupDir}" "${nginxWasRunning}" "${peerOnlyAddress}" >/dev/null 2>&1 || restoreFailed=true
     if [[ -n "${previousGroupsState}" ]]; then
         subscriptionWireGuardRestoreGroupsState "${previousGroupsState}" >/dev/null 2>&1 || restoreFailed=true
     fi
@@ -667,7 +669,8 @@ subscriptionWireGuardRestoreStateAndGroupsOrReport() {
     local previousState=$1
     local previousGroupsState=$2
     local failureTitle=$3
-    subscriptionWireGuardRunRestoreSteps "${previousState}" "${previousGroupsState}" "${failureTitle}"
+    local peerOnlyAddress=${4:-}
+    subscriptionWireGuardRunRestoreSteps "${previousState}" "${previousGroupsState}" "${failureTitle}" "" "" "${peerOnlyAddress}"
 }
 
 subscriptionWireGuardRestoreSourceMutationOrReport() {
@@ -891,9 +894,21 @@ writeSubscriptionWireGuardConfig() {
 }
 
 applySubscriptionWireGuardService() {
+    local peerOnlyAddress=${1:-}
     local interface
-    interface=$(subscriptionWireGuardInterface)
+    interface=$(subscriptionWireGuardInterface) || return 1
     writeSubscriptionWireGuardConfig || return 1
+    if [[ -n "${peerOnlyAddress}" ]] &&
+        { ! command -v systemctl >/dev/null 2>&1 || systemctl is-active --quiet "wg-quick@${interface}"; } &&
+        ip -o -4 addr show dev "${interface}" 2>/dev/null | awk -v address="${peerOnlyAddress}" '$4 == address { found = 1 } END { exit !found }'; then
+        # 同网段 Peer 已有接口路由，原地同步以保留旧 Peer 的动态 Endpoint 和握手。
+        local configFile strippedConfig
+        configFile=$(subscriptionWireGuardConfigFile) || return 1
+        strippedConfig=$(wg-quick strip "${configFile}" 2>/dev/null) || return 1
+        [[ -n "${strippedConfig}" ]] || return 1
+        wg syncconf "${interface}" /dev/stdin <<<"${strippedConfig}" >/dev/null 2>&1
+        return
+    fi
     if command -v systemctl >/dev/null 2>&1; then
         if systemctl is-active --quiet "wg-quick@${interface}"; then
             systemctl restart "wg-quick@${interface}" >/dev/null 2>&1 || return 1
@@ -1573,7 +1588,7 @@ subscriptionWireGuardCompleteInviteUnlocked() {
     local receiptJson=$1
     local outputVar=$2
     local previousState previousGroupsState inviteId invite reservedAlias address host expiresAt publicKey controlPort token now cleanPending
-    local peer source sources peerCount sourceCount otherSource
+    local peer source sources peerCount sourceCount otherSource peerOnlyAddress
     subscriptionWireGuardReadPreviousStateAndGroups previousState previousGroupsState "WireGuard 状态读取失败" "订阅组状态读取失败" || return 1
     [[ "$(jq -r '.role' <<<"${previousState}")" == "main" ]] || { errorCard "只有主控可以完成被控接入"; return 1; }
     inviteId=$(jq -r '.invite_id' <<<"${receiptJson}") || return 1
@@ -1610,23 +1625,25 @@ subscriptionWireGuardCompleteInviteUnlocked() {
           .host == $host and .port == $port and (((.control_token // "") == "") or .control_token == $token)
         ' <<<"${source}" >/dev/null 2>&1 || { errorCard "已有服务器源或 Token 与接入回执不一致"; return 1; }
     fi
+    peerOnlyAddress=$(jq -r '.address' <<<"${previousState}") || return 1
+    subscriptionWireGuardIPv4CidrContains "${peerOnlyAddress}" "${address}" || peerOnlyAddress=
     if [[ -z "${peer}" ]]; then
         subscriptionWireGuardWriteState --arg id "${reservedAlias}" --arg address "${address}" --arg publicKey "${publicKey}" '.peers += [{id:$id,name:$id,address:$address,public_key:$publicKey,endpoint:"",enabled:true}]' || return 1
     fi
-    if ! applySubscriptionWireGuardService; then
-        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "WireGuard 被控服务器服务应用失败" || return 1
+    if ! applySubscriptionWireGuardService "${peerOnlyAddress}"; then
+        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "WireGuard 被控服务器服务应用失败" "${peerOnlyAddress}" || return 1
         return 1
     fi
     if [[ -z "${source}" ]] && ! addSubscriptionSourceState "${reservedAlias}" "${reservedAlias}" "${host}" "${controlPort}"; then
-        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "订阅来源状态写入失败" || return 1
+        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "订阅来源状态写入失败" "${peerOnlyAddress}" || return 1
         return 1
     fi
     if ! setSubscriptionSourceCredential "${reservedAlias}" "${host}" "${controlPort}" "${token}"; then
-        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "订阅来源凭据写入失败" || return 1
+        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "订阅来源凭据写入失败" "${peerOnlyAddress}" || return 1
         return 1
     fi
     if ! subscriptionWireGuardWriteState --argjson pendingInvites "${cleanPending}" '.pending_invites = $pendingInvites'; then
-        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "待完成邀请消费失败" || return 1
+        subscriptionWireGuardRestoreStateAndGroupsOrReport "${previousState}" "${previousGroupsState}" "待完成邀请消费失败" "${peerOnlyAddress}" || return 1
         return 1
     fi
     printf -v "${outputVar}" '%s' "${reservedAlias}"
