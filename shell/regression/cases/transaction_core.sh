@@ -4223,6 +4223,8 @@ runCoreInstallServiceActionFailureRegression() (
     protocolRegistryMenu() { return 0; }
     readLastInstallationConfig() { return 0; }
     coreTemplateCollectInitialClients() { return 0; }
+    # 服务回滚使用测试域名，不依赖公网 DNS 记录。
+    checkHysteria2InstallDNS() { return 0; }
     readInstallTLSPort() { port=2443; return 0; }
     prepareXrayInstallInputs() { return 0; }
     prepareSingBoxInstallInputs() { return 0; }
