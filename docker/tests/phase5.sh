@@ -1235,7 +1235,7 @@ prepareDefinition=$(awk '
     inside && /^  [^ ]/ {exit}
     inside {print}
 ' "${RELEASE_WORKFLOW}")
-grep -Fxq '    needs: [static, native, tls, contracts, plan]' <<<"${prepareDefinition}" ||
+grep -Fxq '    needs: [static, native, tls, long_contracts, contracts, plan]' <<<"${prepareDefinition}" ||
     fail 'Release resolution can bypass its read-only plan or regression gates'
 grep -Fxq "    if: github.ref == 'refs/heads/main'" <<<"${prepareDefinition}" ||
     fail 'Release resolution overrides the dependency success guard'
@@ -1275,17 +1275,45 @@ for workflow in "${RELEASE_WORKFLOW}" "${PR_WORKFLOW}"; do
         fail "TLS 回归没有固定到已检查源码: ${workflow}"
     grep -Fq 'shell/subscription_groups_regression.sh docker-tls-focused' <<<"${tlsDefinition}" ||
         fail "TLS 门槛没有执行事务与续期回归: ${workflow}"
-    contractDefinition=$(awk '
-        /^  contracts:$/ {inside = 1; next}
-        inside && /^  [^ ]/ {exit}
-        inside {print}
-    ' "${workflow}")
-    grep -Fxq '    needs: static' <<<"${contractDefinition}" ||
-        fail "contracts cannot start alongside native regressions: ${workflow}"
-    grep -Fxq '    uses: ./.github/workflows/docker-contracts.yml' <<<"${contractDefinition}" ||
-        fail "contract shard workflow is not called: ${workflow}"
-    grep -Fq 'source_ref: ${{ needs.static.outputs.source_sha }}' <<<"${contractDefinition}" ||
-        fail "contracts do not validate the checked source commit: ${workflow}"
+    for contractJob in long_contracts contracts; do
+        contractDefinition=$(awk -v job="${contractJob}" '
+            $0 == "  " job ":" {inside = 1; next}
+            inside && /^  [^ ]/ {exit}
+            inside {print}
+        ' "${workflow}")
+        contractSubset=remaining
+        contractNeeds='    needs: static'
+        contractCondition=
+        contractRef='      source_ref: ${{ needs.static.outputs.source_sha }}'
+        if [[ "${contractJob}" == long_contracts ]]; then
+            contractSubset=long
+            if [[ "${workflow}" == "${PR_WORKFLOW}" ]]; then
+                contractNeeds=
+                contractRef='      source_ref: ${{ github.sha }}'
+            fi
+        elif [[ "${workflow}" == "${RELEASE_WORKFLOW}" ]]; then
+            contractNeeds='    needs: [static, plan]'
+            contractCondition="    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.static.result == 'success' }}"
+        else
+            contractNeeds='    needs: [static, signing]'
+            contractCondition="    if: \${{ !cancelled() && needs.static.result == 'success' }}"
+        fi
+        if [[ -n "${contractNeeds}" ]]; then
+            grep -Fxq "${contractNeeds}" <<<"${contractDefinition}" ||
+                fail "unexpected contract shard dependencies: ${workflow} ${contractJob}"
+        elif grep -q '^    needs:' <<<"${contractDefinition}"; then
+            fail "long contract shards must start with static checks: ${workflow}"
+        fi
+        if [[ -n "${contractCondition}" ]]; then
+            grep -Fxq "${contractCondition}" <<<"${contractDefinition}" ||
+                fail "remaining contract shards must run after successful static checks: ${workflow}"
+        fi
+        for requirement in '    uses: ./.github/workflows/docker-contracts.yml' \
+            "${contractRef}" "      subset: ${contractSubset}"; do
+            grep -Fxq "${requirement}" <<<"${contractDefinition}" ||
+                fail "contract shard workflow is missing ${requirement}: ${workflow} ${contractJob}"
+        done
+    done
 done
 releaseImageDefinition=$(awk '
     /^  images:$/ {inside = 1; next}

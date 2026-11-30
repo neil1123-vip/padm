@@ -1634,53 +1634,80 @@ for mode in source-mkdir source-unit source-cron source-template \
 done
 
 # 安装与撤销的每个在线替换点硬杀，原始调度和新模板必须始终保持完整。
-for operation in publish restore; do
-    for job in traffic geo; do
-        for kind in service timer; do
-            for moment in before after; do
-                mode="unit-${operation}-${job}-${kind}-${moment}"
-                prepare_target "${mode}" systemd
-                RECOVERY_ARCHIVE="${TEST_ROOT}/geo-enabled.tar"
-                dockerTrafficScheduleInstall && dockerGeoScheduleApply install ||
-                    fail "${mode}: 旧调度准备失败"
-                for old_job in traffic geo; do
-                    for old_kind in service timer; do
-                        unit="${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-${old_job}.${old_kind}"
-                        cp -- "${unit}" "${MOCK_BACKEND}/${old_job}.${old_kind}.new"
-                        printf '\n# 原始调度注释\n' >>"${unit}"
-                        cp -- "${unit}" "${MOCK_BACKEND}/${old_job}.${old_kind}.old"
+run_atomic_unit_regressions() {
+    for operation in publish restore; do
+        for job in traffic geo; do
+            for kind in service timer; do
+                for moment in "$@"; do
+                    mode="unit-${operation}-${job}-${kind}-${moment}"
+                    prepare_target "${mode}" systemd
+                    RECOVERY_ARCHIVE="${TEST_ROOT}/geo-enabled.tar"
+                    dockerTrafficScheduleInstall && dockerGeoScheduleApply install ||
+                        fail "${mode}: 旧调度准备失败"
+                    for old_job in traffic geo; do
+                        for old_kind in service timer; do
+                            unit="${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-${old_job}.${old_kind}"
+                            cp -- "${unit}" "${MOCK_BACKEND}/${old_job}.${old_kind}.new"
+                            printf '\n# 原始调度注释\n' >>"${unit}"
+                            cp -- "${unit}" "${MOCK_BACKEND}/${old_job}.${old_kind}.old"
+                        done
                     done
-                done
-                snapshot >"${MOCK_BACKEND}/before"
-                schedule_snapshot >"${MOCK_BACKEND}/schedule-before"
-                action=apply
-                if [[ "${operation}" == restore ]]; then
-                    run_child apply geo-killed 137
-                    if [[ "${job}" == traffic && "${kind}" == service && "${moment}" == before ]]; then
-                        # 旧登记引用随机锁目录，回写仍须使用新的固定私密暂存。
-                        legacy="${root}/locks/traffic-schedule.legacy"
-                        mkdir -m 0700 -- "${legacy}"
-                        cp -- "${root}/.restore-pending/traffic-schedule/padm-docker-traffic.service" \
-                            "${root}/.restore-pending/traffic-schedule/padm-docker-traffic.timer" "${legacy}/"
-                        metadata="${root}/.restore-pending/traffic-schedule/metadata.json"
-                        jq '.snapshot = "traffic-schedule.legacy"' "${metadata}" >"${MOCK_BACKEND}/legacy-metadata"
-                        cat -- "${MOCK_BACKEND}/legacy-metadata" >"${metadata}"
+                    snapshot >"${MOCK_BACKEND}/before"
+                    schedule_snapshot >"${MOCK_BACKEND}/schedule-before"
+                    action=apply
+                    if [[ "${operation}" == restore ]]; then
+                        run_child apply geo-killed 137
+                        if [[ "${job}" == traffic && "${kind}" == service && "${moment}" == before ]]; then
+                            # 旧登记引用随机锁目录，回写仍须使用新的固定私密暂存。
+                            legacy="${root}/locks/traffic-schedule.legacy"
+                            mkdir -m 0700 -- "${legacy}"
+                            cp -- "${root}/.restore-pending/traffic-schedule/padm-docker-traffic.service" \
+                                "${root}/.restore-pending/traffic-schedule/padm-docker-traffic.timer" "${legacy}/"
+                            metadata="${root}/.restore-pending/traffic-schedule/metadata.json"
+                            jq '.snapshot = "traffic-schedule.legacy"' "${metadata}" >"${MOCK_BACKEND}/legacy-metadata"
+                            cat -- "${MOCK_BACKEND}/legacy-metadata" >"${metadata}"
+                        fi
+                        action=recover
                     fi
-                    action=recover
-                fi
-                run_child "${action}" "${mode}" 137
-                [[ -e "${MOCK_BACKEND}/unit-fault" ]] || fail "${mode}: 原子替换硬杀未命中"
-                assert_units_complete
-                run_child recover ok 0
-                assert_empty
-                [[ -z "$(find "${PADM_DOCKER_SYSTEMD_DIR}" -type f ! -perm 0644 -print -quit)" ]] ||
-                    fail "${mode}: 完成撤销后没有恢复 unit 权限"
-                run_child recover ok 0
-                assert_empty
+                    run_child "${action}" "${mode}" 137
+                    [[ -e "${MOCK_BACKEND}/unit-fault" ]] || fail "${mode}: 原子替换硬杀未命中"
+                    assert_units_complete
+                    run_child recover ok 0
+                    assert_empty
+                    [[ -z "$(find "${PADM_DOCKER_SYSTEMD_DIR}" -type f ! -perm 0644 -print -quit)" ]] ||
+                        fail "${mode}: 完成撤销后没有恢复 unit 权限"
+                    run_child recover ok 0
+                    assert_empty
+                done
             done
         done
     done
-done
+}
+
+if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == atomic &&
+    "${PADM_REGRESSION_PARALLEL_JOBS:-1}" == [2-8] ]]; then
+    # 两组共享只读归档，分别保存日志和用例计数。
+    run_atomic_unit_worker() {
+        CASES=0
+        LOG="${TEST_ROOT}/units-$1.command.log"
+        run_atomic_unit_regressions "$1"
+        printf '%s\n' "${CASES}" >"${TEST_ROOT}/units-$1.cases"
+    }
+    # shellcheck source=/dev/null
+    source "${PROJECT_ROOT}/shell/regression/framework/runtime.sh"
+    runRegressionStep() (
+        shift
+        set -e
+        "$@"
+    )
+    PADM_REGRESSION_PARALLEL_JOBS=2 \
+        PADM_REGRESSION_PARALLEL_SELECTOR_MODE=selectors \
+        PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=run_atomic_unit_worker \
+        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/unit-regressions" before after
+    CASES=$((CASES + $(<"${TEST_ROOT}/units-before.cases") + $(<"${TEST_ROOT}/units-after.cases")))
+else
+    run_atomic_unit_regressions before after
+fi
 
 # 续期复用相同原子替换器，只补第三任务的发布与撤销代表点。
 for mode in unit-publish-renewal-service-before unit-restore-renewal-timer-after; do

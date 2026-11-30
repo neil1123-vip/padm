@@ -838,7 +838,8 @@ runDockerRecoveryCoreApplyRegression() {
 }
 
 runDockerRecoveryAtomicApplyRegression() {
-    PADM_DOCKER_RECOVERY_SCOPE=atomic bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
+    # 聚合入口的三个恢复分片已并行，子分片沿用各自的 worker。
+    PADM_REGRESSION_PARALLEL_JOBS=1 PADM_DOCKER_RECOVERY_SCOPE=atomic bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
 }
 
 runDockerRecoveryVariantsApplyRegression() {

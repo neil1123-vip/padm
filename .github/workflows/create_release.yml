@@ -90,13 +90,24 @@ jobs:
         shell: bash
         run: sudo env TMPDIR=/tmp bash shell/subscription_groups_regression.sh docker-tls-focused
 
-  contracts:
+  long_contracts:
     name: Release Docker contracts
     needs: static
     if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/docker-contracts.yml
     with:
       source_ref: ${{ needs.static.outputs.source_sha }}
+      subset: long
+
+  contracts:
+    name: Release Docker contracts
+    # 发布计划运行时先把 runner 分配给长分片。
+    needs: [static, plan]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.static.result == 'success' }}
+    uses: ./.github/workflows/docker-contracts.yml
+    with:
+      source_ref: ${{ needs.static.outputs.source_sha }}
+      subset: remaining
 
   plan:
     name: Plan release
@@ -264,7 +275,7 @@ jobs:
 
   prepare:
     name: Resolve release
-    needs: [static, native, tls, contracts, plan]
+    needs: [static, native, tls, long_contracts, contracts, plan]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25

@@ -875,6 +875,9 @@ runDockerRecoveryParallelContract() (
     : >"${callLog}"
     runDockerRecoveryApplyRegression || status=$?
     [[ "${status}" == 1 && ! -s "${callLog}" ]]
+
+    bash() { [[ "${PADM_DOCKER_RECOVERY_SCOPE}" == atomic && "${PADM_REGRESSION_PARALLEL_JOBS}" == 1 ]]; }
+    PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryAtomicApplyRegression
 )
 
 runDockerTProxyParallelContract() (

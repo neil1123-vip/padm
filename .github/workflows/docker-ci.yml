@@ -117,7 +117,9 @@ jobs:
       subset: long
 
   contracts:
-    needs: static
+    # 让签名和镜像输入检查先于较短的分片获取 runner。
+    needs: [static, signing]
+    if: ${{ !cancelled() && needs.static.result == 'success' }}
     uses: ./.github/workflows/docker-contracts.yml
     with:
       source_ref: ${{ needs.static.outputs.source_sha }}
