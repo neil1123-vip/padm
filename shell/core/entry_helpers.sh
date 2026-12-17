@@ -731,7 +731,7 @@ updatePadm() {
     newInstall="${tmpDir}/install.sh"
     if ! declare -F fetchRemoteRef >/dev/null 2>&1 || ! remoteRef=$(fetchRemoteRef); then
         padmRemoveCleanupPath "${tmpDir}" 2>/dev/null || rm -rf "${tmpDir}"
-        errorCard "更新提交解析失败，已保留旧入口"
+        errorCard "获取更新提交失败，已保留旧入口"
         return 1
     fi
     installUrl="https://raw.githubusercontent.com/neil1123-vip/padm/${remoteRef}/install.sh"

@@ -4279,6 +4279,10 @@ runInstallRefreshDownloadBoundsRegression() (
     local archiveRoot="${root}/archive"
     local curlLog="${root}/curl.log"
     local wgetLog="${root}/wget.log"
+    local downloadTool=curl
+    local refResponse fallbackRef
+    local expectedRef=1234567890abcdef1234567890abcdef12345678
+    local REPO_REF_URL=https://example.invalid/commits/main
 
     mkdir -p "${archiveRoot}/padm-main/shell/core" "${root}/tmp"
     printf '#!/usr/bin/env bash\n' >"${archiveRoot}/padm-main/install.sh"
@@ -4288,10 +4292,53 @@ runInstallRefreshDownloadBoundsRegression() (
     TMPDIR="${root}/tmp"
     regressionLoadInstallFunctions
 
-    regressionMockCurlAvailable
+    command() {
+        if [[ "$1" == -v ]]; then
+            case "$2" in
+            curl|wget) [[ "$2" == "${downloadTool}" || "${downloadTool}" == both ]]; return ;;
+            esac
+        fi
+        builtin command "$@"
+    }
+    installRefreshDownloadFixtureReply() {
+        if [[ "$1" != "${REPO_REF_URL}" ]]; then
+            tar -cz -C "${archiveRoot}" padm-main
+            return
+        fi
+        case "${refResponse}" in
+        sha) printf '%s' "${expectedRef}" ;;
+        short) printf '%s' "${expectedRef:0:39}" ;;
+        newline) printf '%s\n' "${expectedRef}" ;;
+        nonhex) printf '%sg' "${expectedRef:0:39}" ;;
+        json) printf '{\n  "sha": "%s"\n}\n' "${expectedRef}" ;;
+        multiline) printf '%s\nextra\n' "${expectedRef}" ;;
+        failed) printf '%s' "${expectedRef}"; return 7 ;;
+        esac
+    }
+    assertRemoteRefRequest() {
+        grep -Fxq -- "${REPO_REF_URL}" "$1" || return 1
+        grep -FxA 1 -- '--header' "$1" |
+            grep -Fxq 'Accept: application/vnd.github.sha'
+    }
+    assertRemoteRefFixture() {
+        local requestLog=$1 actualRef
+        refResponse=sha
+        actualRef=$(fetchRemoteRef) || return 1
+        [[ "${actualRef}" == "${expectedRef}" ]] || return 1
+        assertRemoteRefRequest "${requestLog}" || return 1
+        for refResponse in short newline nonhex json multiline failed; do
+            if actualRef=$(fetchRemoteRef); then
+                printf '错误接受远程引用响应：%s / %s\n' "${downloadTool}" "${refResponse}" >&2
+                return 1
+            fi
+            [[ -z "${actualRef}" ]] || return 1
+        done
+        ! compgen -G "${TMPDIR}/padm-ref.*" >/dev/null
+    }
     curl() {
         local outputFile=
-        printf '%s\n' "$*" >"${curlLog}"
+        local url=${!#}
+        printf '%s\n' "$@" >"${curlLog}"
         while [[ $# -gt 0 ]]; do
             if [[ "$1" == "-o" && $# -ge 2 ]]; then
                 outputFile=$2
@@ -4300,25 +4347,22 @@ runInstallRefreshDownloadBoundsRegression() (
             shift
         done
         [[ -n "${outputFile}" ]] || return 1
-        tar -cz -C "${archiveRoot}" padm-main >"${outputFile}"
+        if [[ "${downloadTool}" == both && "${url}" == "${REPO_REF_URL}" ]]; then
+            printf '%s' "${expectedRef:0:12}" >"${outputFile}"
+            return 7
+        fi
+        installRefreshDownloadFixtureReply "${url}" >"${outputFile}"
     }
     downloadRepoArchive "https://example.invalid/padm.tar.gz" "${root}/curl-extract"
     grep -q -- '--connect-timeout' "${curlLog}"
     grep -q -- '--max-time' "${curlLog}"
     grep -q -- '--max-filesize' "${curlLog}"
+    assertRemoteRefFixture "${curlLog}" || return 1
 
-    command() {
-        if [[ "$1" == "-v" && "$2" == "curl" ]]; then
-            return 1
-        fi
-        if [[ "$1" == "-v" && "$2" == "wget" ]]; then
-            return 0
-        fi
-        builtin command "$@"
-    }
+    downloadTool=wget
     wget() {
-        printf '%s\n' "$*" >"${wgetLog}"
-        tar -cz -C "${archiveRoot}" padm-main
+        printf '%s\n' "$@" >"${wgetLog}"
+        installRefreshDownloadFixtureReply "${!#}"
     }
     timeout() {
         shift 3
@@ -4328,6 +4372,19 @@ runInstallRefreshDownloadBoundsRegression() (
     grep -q -- '-T' "${wgetLog}"
     grep -q -- '-t' "${wgetLog}"
     grep -q -- '-qO-' "${wgetLog}"
+    assertRemoteRefFixture "${wgetLog}" || return 1
+
+    # curl 下载中断后，wget 须以相同的 Accept 头重新获取完整提交 ID。
+    downloadTool=both
+    refResponse=sha
+    : >"${curlLog}"
+    : >"${wgetLog}"
+    fallbackRef=$(fetchRemoteRef) || return 1
+    [[ "${fallbackRef}" == "${expectedRef}" ]] || return 1
+    assertRemoteRefRequest "${curlLog}" || return 1
+    assertRemoteRefRequest "${wgetLog}" || return 1
+    ! compgen -G "${TMPDIR}/padm-ref.*" >/dev/null || return 1
+    downloadTool=wget
 
     wget() { head -c 32 /dev/zero; }
     if scriptDownloadUrlToFileBounded "https://example.invalid/oversized" "${root}/oversized" 16; then

@@ -109,17 +109,20 @@ scriptDownloadUrlToFileBounded() {
     local targetFile=$2
     local maxSize=$3
     local maxTime=${4:-30}
+    local accept=${5:-}
     local toolFound=false
     local deadline remaining actualSize
     local -a pipelineStatus=()
+    local -a headers=()
     [[ -n "${url}" && "${maxSize}" =~ ^[0-9]+$ && "${maxSize}" -gt 0 ]] || return 1
     [[ "${maxTime}" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+    [[ -z "${accept}" ]] || headers=(--header "Accept: ${accept}")
     deadline=$((SECONDS + maxTime))
 
     : >"${targetFile}" || return 1
     if command -v curl >/dev/null 2>&1; then
         toolFound=true
-        if curl -fsSL --connect-timeout 10 --max-time "${maxTime}" --max-filesize "${maxSize}" -o "${targetFile}" "${url}" &&
+        if curl -fsSL --connect-timeout 10 --max-time "${maxTime}" --max-filesize "${maxSize}" "${headers[@]}" -o "${targetFile}" "${url}" &&
             actualSize=$(wc -c <"${targetFile}") &&
             [[ "${actualSize}" =~ ^[[:space:]]*[0-9]+[[:space:]]*$ && "${actualSize}" -le "${maxSize}" ]]; then
             return 0
@@ -135,7 +138,7 @@ scriptDownloadUrlToFileBounded() {
             printf '缺少 timeout，无法限制下载时长\n' >&2
             return 1
         }
-        timeout -k 2 "${remaining}" wget -T 30 -t 2 -qO- "${url}" | head -c "$((maxSize + 1))" >"${targetFile}"
+        timeout -k 2 "${remaining}" wget -T 30 -t 2 -qO- "${headers[@]}" "${url}" | head -c "$((maxSize + 1))" >"${targetFile}"
         pipelineStatus=("${PIPESTATUS[@]}")
         if [[ "${pipelineStatus[0]:-1}" -eq 0 && "${pipelineStatus[1]:-1}" -eq 0 ]] &&
             actualSize=$(wc -c <"${targetFile}") &&
@@ -343,18 +346,16 @@ writeScriptModuleRefs() {
 }
 
 fetchRemoteRef() {
-    local metadataFile
-    local metadata
+    local refFile
     local remoteRef
-    metadataFile=$(scriptCreateTempPath padm-ref.XXXXXX) || return 1
-    if ! scriptDownloadUrlToFileBounded "${REPO_REF_URL}" "${metadataFile}" 1048576; then
-        scriptRemovePath "${metadataFile}" || true
+    refFile=$(scriptCreateTempPath padm-ref.XXXXXX) || return 1
+    if ! scriptDownloadUrlToFileBounded "${REPO_REF_URL}" "${refFile}" 40 30 application/vnd.github.sha; then
+        scriptRemovePath "${refFile}" || true
         return 1
     fi
-    metadata=$(<"${metadataFile}")
-    scriptRemovePath "${metadataFile}" || true
-    remoteRef=$(printf '%s\n' "${metadata}" | grep -m 1 '"sha"' | cut -d '"' -f 4) || return 1
-    [[ "${remoteRef}" =~ ^[0-9a-f]{40}$ ]] || return 1
+    remoteRef=$(<"${refFile}")
+    scriptRemovePath "${refFile}" || true
+    scriptRefIsValid "${remoteRef}" || return 1
     printf '%s\n' "${remoteRef}"
 }
 
