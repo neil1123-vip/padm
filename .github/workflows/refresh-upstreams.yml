@@ -209,3 +209,28 @@ jobs:
           # GITHUB_TOKEN 推送不会触发 push workflow，显式派发既有发布流程。
           gh workflow run create_release.yml --repo "${GITHUB_REPOSITORY}" --ref main -F force_release=false
           printf 'Release dispatched for the upstream update.\n' >>"${GITHUB_STEP_SUMMARY}"
+
+      - name: Clean up promoted update branch
+        if: ${{ !cancelled() && steps.promote.outputs.promoted == 'true' }}
+        shell: bash
+        env:
+          BRANCH: ${{ steps.save.outputs.branch }}
+          COMMIT_SHA: ${{ steps.save.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          expected_branch="codex/upstream-versions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          [[ "${BRANCH}" == "${expected_branch}" && "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]] || {
+            echo 'Refusing to clean up a branch outside this update attempt.' >&2; exit 1;
+          }
+          git fetch origin refs/heads/main
+          git merge-base --is-ancestor "${COMMIT_SHA}" FETCH_HEAD || {
+            echo 'Refusing to clean up an update absent from main.' >&2; exit 1;
+          }
+          ref="refs/heads/${expected_branch}"
+          remote_head=$(git ls-remote origin "${ref}")
+          [[ -n "${remote_head}" ]] || exit 0
+          [[ "${remote_head}" == "${COMMIT_SHA}"$'\t'"${ref}" ]] || {
+            echo 'Refusing to clean up an update branch whose head changed.' >&2; exit 1;
+          }
+          # 只删除仍指向已晋升提交的候选分支，保护查询后被其他进程改写的分支。
+          git push --force-with-lease="${ref}:${COMMIT_SHA}" origin ":${ref}"

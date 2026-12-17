@@ -6,17 +6,26 @@ workflow=${project_root}/.github/workflows/refresh-upstreams.yml
 test_root=$(mktemp -d "${project_root}/.tmp-refresh-upstreams.XXXXXX")
 trap 'rm -rf -- "${test_root}"' EXIT
 
-# Windows 回归使用原生 Git；所有场景均拒绝强制推送。
+# Windows 回归使用原生 Git；只允许带精确 lease 的本轮候选删除。
 git_binary=$(command -v git)
 [[ ! -x '/c/Program Files/Git/cmd/git.exe' ]] || git_binary='/c/Program Files/Git/cmd/git.exe'
 git() {
-    local argument
+    local argument expected_ref
     if [[ "${1-}" == push ]]; then
-        for argument in "$@"; do
-            case "${argument}" in
-            --force*|-f|+*) printf 'Unexpected forced push\n' >&2; return 98 ;;
-            esac
-        done
+        expected_ref="refs/heads/codex/upstream-versions-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        if [[ "$#" == 4 && "${COMMIT_SHA:-}" =~ ^[0-9a-f]{40}$ &&
+            "$2" == "--force-with-lease=${expected_ref}:${COMMIT_SHA}" && "$3" == origin && "$4" == ":${expected_ref}" ]]; then
+            printf '%s\n' "$*" >>"${case_root}/cleanup-pushes"
+            if [[ "${scenario}" == cleanup-head-race ]]; then
+                "${git_binary}" --git-dir="${case_root}/remote.git" update-ref "${expected_ref}" "${BASE_SHA}" || return
+            fi
+        else
+            for argument in "$@"; do
+                case "${argument}" in
+                --force*|-f|+*|--delete|-d|:refs/heads/*) printf 'Unexpected forced push or deletion\n' >&2; return 98 ;;
+                esac
+            done
+        fi
         if [[ "${2-}" == origin && "${3-}" == *:refs/heads/main && -n "${CONCURRENT_MAIN_SHA:-}" ]]; then
             "${git_binary}" --git-dir="${case_root}/remote.git" update-ref refs/heads/main "${CONCURRENT_MAIN_SHA}" || return
         fi
@@ -49,7 +58,8 @@ extract_step 'Save update branch' >"${test_root}/save.sh"
 extract_step 'Ensure Docker CI' >"${test_root}/ci.sh"
 extract_step 'Promote validated update' >"${test_root}/promote.sh"
 extract_step 'Ensure Release' >"${test_root}/release.sh"
-for step in prepare update save ci promote release; do
+extract_step 'Clean up promoted update branch' >"${test_root}/cleanup.sh"
+for step in prepare update save ci promote release cleanup; do
     [[ -s "${test_root}/${step}.sh" ]] || fail "workflow step is missing: ${step}"
 done
 # 无更新时不提交候选或等待 CI；已有机器人更新可补发 Release。
@@ -68,6 +78,13 @@ awk '
     found && $0 == "        if: steps.update.outputs.changed != '\''true'\'' || steps.promote.outputs.promoted == '\''true'\''" {gated = 1}
     END {exit !gated}
 ' "${workflow}" || fail 'Release must require promotion or an unchanged lock'
+awk '
+    $0 == "      - name: Ensure Release" {release = 1}
+    $0 == "      - name: Clean up promoted update branch" {cleanup = 1; next}
+    cleanup && /^      - name:/ {exit}
+    cleanup && release && $0 == "        if: ${{ !cancelled() && steps.promote.outputs.promoted == '\''true'\'' }}" {gated = 1}
+    END {exit !gated}
+' "${workflow}" || fail 'Cleanup must follow Release and require promotion even if Release failed'
 ! grep -Eq 'gh pr |pull-requests:|checks:' "${workflow}" || fail 'refresh workflow still uses PR permissions or commands'
 grep -Fq 'bash docker/release.sh validate-lock' "${workflow}" || fail 'refreshed lock validation is missing'
 if grep -Fq 'bash docker/tests/phase5.sh' "${workflow}"; then
@@ -147,9 +164,15 @@ assert_remote() {
     [[ "$(git --git-dir="${case_root}/remote.git" rev-parse refs/heads/main)" == "${expected_main}" ]] || fail "${scenario}: main changed unexpectedly"
     [[ "$(git --git-dir="${case_root}/remote.git" rev-parse refs/heads/codex/upstream-versions-existing)" == "${original_sha}" ]] || fail "${scenario}: existing update branch changed"
 }
+assert_candidate() {
+    local expected=$1 head
+    head=$(git --git-dir="${case_root}/remote.git" rev-parse --verify --quiet "refs/heads/${BRANCH}" || true)
+    [[ "${head}" == "${expected}" ]] || fail "${scenario}: candidate head changed unexpectedly"
+}
 
 for scenario in success unchanged main-race main-race-during-push main-race-retried head-before-ci head-after-ci push-rejected \
-    ci-failure ci-missing dispatch-failure unrelated-file release-dispatch-failure release-dispatch-docs; do
+    ci-failure ci-missing dispatch-failure unrelated-file release-dispatch-failure release-dispatch-docs \
+    cleanup-head-moved cleanup-head-race cleanup-main-rewound cleanup-other-branch; do
     case_root=${test_root}/${scenario}
     runner_root=${case_root}/runner
     export case_root scenario
@@ -229,6 +252,10 @@ for scenario in success unchanged main-race main-race-during-push main-race-retr
     head-before-ci|head-after-ci|ci-failure|ci-missing|dispatch-failure)
         expect_failure ci
         assert_remote "${BASE_SHA}"
+        case "${scenario}" in
+        head-before-ci|head-after-ci) assert_candidate "${BASE_SHA}" ;;
+        *) assert_candidate "${COMMIT_SHA}" ;;
+        esac
         if [[ "${scenario}" == head-before-ci ]]; then
             [[ ! -s "${case_root}/gh-calls" ]] || fail 'moved candidate dispatched CI'
         else
@@ -260,7 +287,7 @@ for scenario in success unchanged main-race main-race-during-push main-race-retr
             '    [[ "${ref}" != refs/heads/main ]] || exit 1' 'done' >"${case_root}/remote.git/hooks/pre-receive"
         chmod +x "${case_root}/remote.git/hooks/pre-receive"
     fi
-    if [[ "${scenario}" == success || "${scenario}" == release-dispatch-* ]]; then
+    if [[ "${scenario}" == success || "${scenario}" == release-dispatch-* || "${scenario}" == cleanup-* ]]; then
         expect_success promote
         grep -Fxq 'promoted=true' "${GITHUB_OUTPUT}" || fail "${scenario}: successful promotion was not reported"
         expected_main=${COMMIT_SHA}
@@ -283,6 +310,8 @@ for scenario in success unchanged main-race main-race-during-push main-race-retr
                 expected_main=$(git --git-dir="${case_root}/remote.git" rev-parse refs/heads/main)
                 git --git-dir="${case_root}/remote.git" merge-base --is-ancestor "${COMMIT_SHA}" "${expected_main}" || fail 'docs update lost the validated lock commit'
             fi
+            expect_success cleanup
+            assert_candidate ''
             git clone --branch main "${case_root}/remote.git" "${case_root}/runner-retry" >"${case_root}/retry-clone.log" 2>&1
             runner_root=${case_root}/runner-retry
             export GITHUB_RUN_ATTEMPT=2 REFRESH_UNCHANGED=true
@@ -300,15 +329,55 @@ for scenario in success unchanged main-race main-race-during-push main-race-retr
             [[ "$(grep -c '^workflow run create_release.yml ' "${case_root}/gh-calls")" == 1 ]] || fail 'validated update did not dispatch one release'
         fi
         git --git-dir="${case_root}/remote.git" show main:versions.lock | grep -Fxq 'PADM_LOCK_XRAY_VERSION=v1.1.0' || fail 'main lock was not refreshed'
+        case "${scenario}" in
+        success)
+            expect_success cleanup
+            assert_candidate ''
+            expect_success cleanup
+            [[ "$(wc -l <"${case_root}/cleanup-pushes")" -eq 1 ]] || fail 'repeated cleanup tried to delete the absent ref'
+            ;;
+        cleanup-head-moved)
+            git --git-dir="${case_root}/remote.git" update-ref "refs/heads/${BRANCH}" "${BASE_SHA}"
+            expect_failure cleanup
+            grep -Fq 'whose head changed' "${case_root}/cleanup.log" || fail 'cleanup did not report the changed candidate'
+            [[ ! -e "${case_root}/cleanup-pushes" ]] || fail 'cleanup attempted to delete a changed candidate'
+            assert_candidate "${BASE_SHA}"
+            ;;
+        cleanup-head-race)
+            expect_failure cleanup
+            grep -Fq 'stale info' "${case_root}/cleanup.log" || fail 'Git did not reject the stale lease'
+            [[ -s "${case_root}/cleanup-pushes" ]] || fail 'cleanup did not reach the deletion race'
+            assert_candidate "${BASE_SHA}"
+            ;;
+        cleanup-main-rewound)
+            expected_main=${BASE_SHA}
+            git --git-dir="${case_root}/remote.git" update-ref refs/heads/main "${expected_main}"
+            expect_failure cleanup
+            grep -Fq 'absent from main' "${case_root}/cleanup.log" || fail 'cleanup did not report an unmerged update'
+            [[ ! -e "${case_root}/cleanup-pushes" ]] || fail 'cleanup attempted to delete an unmerged update'
+            assert_candidate "${COMMIT_SHA}"
+            ;;
+        cleanup-other-branch)
+            other_branch=codex/upstream-versions-123-2
+            git --git-dir="${case_root}/remote.git" update-ref "refs/heads/${other_branch}" "${COMMIT_SHA}"
+            BRANCH=${other_branch} expect_failure cleanup
+            grep -Fq 'outside this update attempt' "${case_root}/cleanup.log" || fail 'cleanup did not reject another attempt'
+            [[ ! -e "${case_root}/cleanup-pushes" ]] || fail 'cleanup attempted to delete a different attempt'
+            BRANCH=${other_branch} assert_candidate "${COMMIT_SHA}"
+            assert_candidate "${COMMIT_SHA}"
+            ;;
+        esac
     elif [[ "${scenario}" == main-race || "${scenario}" == main-race-during-push ]]; then
         expect_success promote
         [[ "$(grep -c '^workflow run refresh-upstreams.yml ' "${case_root}/gh-calls")" == 1 ]] || fail "${scenario}: refresh was not requeued once"
         ! grep -Fxq 'promoted=true' "${GITHUB_OUTPUT}" || fail "${scenario}: queued retry reported promotion"
         ! grep -q '^workflow run create_release.yml ' "${case_root}/gh-calls" || fail "${scenario}: queued retry dispatched a release"
+        assert_candidate "${COMMIT_SHA}"
     else
         expect_failure promote
         ! grep -q '^workflow run refresh-upstreams.yml ' "${case_root}/gh-calls" || fail "${scenario}: rejected update queued another refresh"
         ! grep -q '^workflow run create_release.yml ' "${case_root}/gh-calls" || fail "${scenario}: rejected update dispatched a release"
+        assert_candidate "${COMMIT_SHA}"
     fi
     assert_remote "${expected_main}"
 done
