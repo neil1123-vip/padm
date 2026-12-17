@@ -706,6 +706,8 @@ chmod 0600 "${SOURCE}/mode" "${SOURCE}/data/traffic/state.json"
 mkdir -m 0700 -- "${SOURCE}/data/reality-targets"
 printf 'Example.COM:00443\tExample.COM\t\tcustom\tno\tunknown\tunknown\t\tunknown\tA\tunknown\tunknown\tunknown\t0\t\t\n' \
     >"${SOURCE}/data/reality-targets/results.tsv"
+printf 'metadata.example:443\tmetadata.example\t\tcustom\tno\t192.0.2.44\tAS64500\t\tsame_asn\tA\tyes\t4096\tyes\t1234567890\t\tLos Angeles, United States\t1800489600\tlos angeles, california, united states\n' \
+    >>"${SOURCE}/data/reality-targets/results.tsv"
 printf 'blocked.example||custom-reason|custom description\n' >"${SOURCE}/data/reality-targets/blocked.tsv"
 chmod 0600 "${SOURCE}/data/reality-targets/"*.tsv
 mkdir -m 0750 -- "${SOURCE}/config/xray/geo"

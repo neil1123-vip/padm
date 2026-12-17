@@ -103,6 +103,9 @@ run)
         [[ "${FAKE_TARGET_MODE:-normal}" != chain-fail ]] || exit 1
         printf 'REALITY 证书链 #1\nsubject=CN=%s\nissuer=CN=fixture\n证书链数量: 1；叶子证书匹配 SNI=%s\n' \
             "${*: -1}" "${*: -1}"
+    elif [[ " $* " == *'ssl.cert_time_to_seconds'* ]]; then
+        printf 'target-expiry %s\n' "${*: -3}" >>"${FAKE_PROTOCOL_EVENTS}"
+        printf '1893456000\n'
     elif [[ " $* " == *' tls ping '* ]]; then
         printf 'target-tls %s\n' "${*: -3}" >>"${FAKE_PROTOCOL_EVENTS}"
         printf 'Pinging with SNI\n'
@@ -263,6 +266,8 @@ grep -qF 'entry-grpc-sing  target=entry-grpc-sing.example.net:443' "${STDOUT}" &
     ! grep -qF 'entry-xhttp' "${STDOUT}" && ! grep -q '^target-' "${EVENTS}" ||
     fail '目标状态没有按入口筛选或错误发起在线检测'
 runTargetRead 1 empty-library dockerProtocolCommand target-library
+runTargetRead 1 empty-library-same-city dockerProtocolCommand target-library same_city
+runTargetRead 1 empty-library-same-asn-city dockerProtocolCommand target-library same_asn_city
 runTargetRead 2 invalid-library-filter dockerProtocolCommand target-library unsafe
 runTargetRead 2 invalid-library-page dockerProtocolCommand target-library all 0
 
@@ -276,7 +281,7 @@ for grade in B A; do
             fail '证书链不足的 B 级目标仍进入 A 级目标库'
     else
         awk -F'\t' '$1 == "entry-grpc-sing.example.net:443" && $5 == "no" && $10 == "A" &&
-          $11 == "yes" && $12 == "4096" && $13 == "yes" {valid++}
+          $11 == "yes" && $12 == "4096" && $13 == "yes" && $17 == "1893456000" {valid++}
           END {exit !(NR == 1 && valid == 1)}' "${library}" || fail '安全 A 级检测没有准确写入目标库'
     fi
 done

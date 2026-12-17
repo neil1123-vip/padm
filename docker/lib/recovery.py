@@ -536,8 +536,8 @@ def reality_records(name, data):
         if name == "blocked.tsv":
             require(len(fields) == 4 and reality_host(fields[0]) and fields[2] != "")
             continue
-        # 按列拆分保留中间和末尾空列；兼容历史 15 列，不去重或刷新探测结果。
-        require(len(fields) in (15, 16))
+        # 按列拆分保留中间和末尾空列，兼容 15/16 列旧记录及 18 列元数据。
+        require(len(fields) in (15, 16, 18))
         host, separator, port = fields[0].rpartition(":")
         require(separator == ":" and reality_host(host)
                 and re.fullmatch(r"[0-9]{1,5}", port) and 1 <= int(port) <= 65535)
@@ -553,6 +553,13 @@ def reality_records(name, data):
         require(fields[11] == "unknown" or re.fullmatch(r"[0-9]+", fields[11]))
         require(fields[12] in {"yes", "no", "unknown"})
         require(re.fullmatch(r"[0-9]+", fields[13]))
+        if len(fields) == 18:
+            cert_not_after, city_key = fields[16:18]
+            require(cert_not_after == "unknown" or re.fullmatch(r"[1-9][0-9]{0,11}", cert_not_after))
+            if city_key not in {"", "unknown"}:
+                # 城市、地区、国家各取最多 100 字符，使用 ASCII 小写及逗号分隔。
+                require(len(city_key) <= 304 and re.search(r"\S.*, \S", city_key)
+                        and not re.search(r"[A-Z]", city_key))
     return len(lines)
 
 

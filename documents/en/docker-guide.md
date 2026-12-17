@@ -1738,7 +1738,7 @@ old challenge files are not restored, and the existing target port-ownership che
 Single sing-box dual-stack Hy2/TUIC deployments may restore the saved `port_hopping` spec.
 The restored state is `stopped`; old supervisors, rules and runtime state are not restored.
 An explicit `port-hopping start` must pass fresh checks on the target host before enabling it.
-Reality recovery only accepts `data/reality-targets/results.tsv` (15/16-column TSV) and
+Reality recovery only accepts `data/reality-targets/results.tsv` (legacy 15/16-column TSV or 18 columns with certificate expiry and city metadata) and
 `blocked.tsv` (four `|`-separated columns), limited to 16 MiB per file. All records are validated
 before copying the original bytes, preserving empty columns, duplicates and custom block reasons.
 Directories use `0700 root:root` and files use `0600 root:root`. Recovery does not refresh records

@@ -532,13 +532,19 @@ class RealityInputTests(unittest.TestCase):
 
     def test_legacy_empty_columns_duplicates_custom_reason_and_exact_private_copy(self):
         old = "\t".join(self.row)
-        new = "\t".join(self.row + ["Somewhere, Country"])
-        payload = {"results.tsv": (old + "\n" + new + "\n" + old).encode(),
+        with_location = "\t".join(self.row + ["Somewhere, Country"])
+        with_metadata = "\t".join(self.row + ["München, Germany", "1800489600", "münchen, bayern, germany"])
+        with_unknown = "\t".join(self.row + ["", "unknown", "unknown"])
+        with_empty_city = "\t".join(self.row + ["", "unknown", ""])
+        rows = (old, with_location, with_metadata, with_unknown, with_empty_city, old)
+        payload = {"results.tsv": "\n".join(rows).encode(),
                    "blocked.tsv": "blocked.example||自定义原因|说明\n".encode()}
         for name, data in payload.items():
             self.put(name, data)
+        self.assertEqual(recovery.reality_inputs(str(self.source)),
+                         {"reality_results": len(rows), "reality_blocked": 1})
         counts = recovery.reality_inputs(str(self.source), str(self.destination))
-        self.assertEqual(counts, {"reality_results": 3, "reality_blocked": 1})
+        self.assertEqual(counts, {"reality_results": len(rows), "reality_blocked": 1})
         target = self.destination / "data/reality-targets"
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700)
         for name, data in payload.items():
@@ -572,6 +578,12 @@ class RealityInputTests(unittest.TestCase):
             row = self.row.copy()
             row[index] = value
             invalid.append("\t".join(row).encode())
+        invalid.append("\t".join(self.row + ["Somewhere, Country", "unknown"]).encode())
+        for expiry in ("", "0", "0001", "-1", "1234567890123"):
+            invalid.append("\t".join(self.row + ["Somewhere, Country", expiry, "unknown"]).encode())
+        for key in ("undelimited", "somewhere, ", "Somewhere, country", "somewhere, \x1bcountry",
+                    "somewhere, " + "a" * 305):
+            invalid.append("\t".join(self.row + ["Somewhere, Country", "unknown", key]).encode())
         for data in invalid:
             self.put("results.tsv", data)
             with self.subTest(data=data), self.assertRaises(ValueError):

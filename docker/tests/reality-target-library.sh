@@ -33,6 +33,7 @@ EVENTS="${TEST_ROOT}/network-events"
 : >"${EVENTS}"
 export EVENTS FAKE_TARGET_FAIL='' FAKE_TARGET_CNAME_FAIL='' FAKE_TARGET_CNAME_EDGE='' FAKE_TARGET_RISK='' FAKE_TARGET_IP_BAD='' FAKE_TARGET_DNS_BAD=''
 export FAKE_TARGET_GRADE=A FAKE_SCANNER_MODE='' FAKE_SCANNER_COUNTER="${TEST_ROOT}/scanner-count"
+export FAKE_TARGET_EXPIRY_FAIL=''
 export FAKE_SCANNER_STARTED="${TEST_ROOT}/scanner-started" FAKE_SCANNER_CLEANED="${TEST_ROOT}/scanner-cleaned"
 export FAKE_SCANNER_INPUT="${TEST_ROOT}/scanner-input" FAKE_SCANNER_ACTION_PID="${TEST_ROOT}/scanner-action-pid"
 export FAKE_SCANNER_CHECKING="${TEST_ROOT}/scanner-checking"
@@ -100,6 +101,14 @@ dockerRealityTargetCertificateChain() { printf 'REALITY 证书链 #1\nSubject: %
 dockerRealityProbeRun() {
     local seconds=$1 scanner=false mount source mode= input= output= jobs= timeout= verbose=false target
     shift
+    if [[ "$1" == --entrypoint && "$2" == python3 ]]; then
+        [[ "${seconds}" == 10 && "$#" == 8 && "$3" == fixture-ops && "$4" == -c &&
+            "$5" == *'ssl.cert_time_to_seconds'* ]] || fail '证书到期探测参数错误'
+        printf 'CERT_EXPIRY %s %s %s\n' "$6" "$7" "$8" >>"${EVENTS}"
+        [[ "$7" != "${FAKE_TARGET_EXPIRY_FAIL}" ]] || return 1
+        printf '1893456000\n'
+        return 0
+    fi
     [[ "${seconds}" == 3600 ]] || fail '扫描器未使用独立时限'
     while (($#)); do
         case "$1" in
@@ -233,11 +242,17 @@ if dockerRealityTargetAction "${SPEC}" validate; then fail 'CNAME CDN 风险未�
 export FAKE_TARGET_CNAME_EDGE='' FAKE_TARGET_RISK=1
 if dockerRealityTargetAction "${SPEC}" validate; then fail '异 SNI 成功未拒绝'; fi
 export FAKE_TARGET_RISK=
-PADM_REALITY_SECONDARY_JOBS= PADM_SUPPRESS_PROGRESS=0 \
+if grep -q '^CERT_EXPIRY ' "${EVENTS}"; then fail '只读校验额外查询证书到期日'; fi
+FAKE_TARGET_EXPIRY_FAIL=mirrors.lug.mtu.edu PADM_REALITY_SECONDARY_JOBS= PADM_SUPPRESS_PROGRESS=0 \
     dockerRealityTargetAction "${SPEC}" refresh recommended_only >"${TEST_ROOT}/refresh"
 grep -q 'REALITY 目标库刷新 0/25 并发：8 ' "${TEST_ROOT}/refresh" || fail 'Docker 目标库刷新未使用默认并发 8'
 [[ "$(wc -l <"${STATE}/results.tsv")" == 25 ]] || fail '刷新推荐未检测原生 25 候选'
 [[ "$(stat -c %a "${STATE}")" == 700 && "$(stat -c %a "${STATE}/results.tsv")" == 600 ]] || fail '目标库权限不私密'
+[[ "$(grep -cxF 'CERT_EXPIRY 192.0.2.1 pgxn.org 443' "${EVENTS}")" == 1 ]] || fail '到期探测未使用入库 IP、SNI 和端口'
+[[ "$(grep -c '^CERT_EXPIRY ' "${EVENTS}")" == 25 ]] || fail '每个入库候选只应发起一次到期探测'
+awk -F'\t' '$1 == "pgxn.org:443" && $10 == "A" && $17 == "1893456000" { valid = 1 }
+    $1 == "mirrors.lug.mtu.edu:443" && $10 == "A" && $17 == "unknown" { unknown = 1 }
+    END { exit !(valid && unknown) }' "${STATE}/results.tsv" || fail '证书到期成功或失败未正确写入目标库'
 for port in 443 8443; do
     printf 'old.library.test:%s\t%s\n' "${port}" $'old.library.test\tOld\tscanner\tno\t192.0.2.2\tAS64500\tFixture Network\tsame_asn\tA\tyes\t4500\tyes\t1\tfixture\tLocation' >>"${STATE}/results.tsv"
 done
@@ -263,10 +278,12 @@ export FAKE_TARGET_FAIL=old.library.test
 dockerRealityTargetAction "${SPEC}" refresh recommended >"${TEST_ROOT}/refresh"
 if grep -q '^old.library.test:' "${STATE}/results.tsv"; then fail '失败目标没有移出 A 库'; fi
 export FAKE_TARGET_FAIL=
+: >"${EVENTS}"
 dockerRealityTargetAction "${SPEC}" library same_asn 2 >"${TEST_ROOT}/library"
 grep -q '第 2/' "${TEST_ROOT}/library" || fail '目标库分页未复用'
 dockerRealityTargetAction "${SPEC}" library scanner 1 >"${TEST_ROOT}/filter"
 grep -q '当前筛选没有 A 级目标' "${TEST_ROOT}/filter" || fail '扫描筛选包含非扫描来源'
+if grep -q '^CERT_EXPIRY ' "${EVENTS}"; then fail '读取目标库时额外查询证书到期日'; fi
 mkdir "${TEST_ROOT}/selection"
 chmod 700 "${TEST_ROOT}/selection"
 selectedStatus=0

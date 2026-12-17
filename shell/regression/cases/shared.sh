@@ -12,6 +12,9 @@ fi
 if ! declare -F padmRealLookupRealityTargetLocation >/dev/null 2>&1; then
     eval "$(declare -f lookupRealityTargetLocation | sed '1s/^lookupRealityTargetLocation/padmRealLookupRealityTargetLocation/')"
 fi
+if ! declare -F padmRealProbeRealityTargetCertificateExpiry >/dev/null 2>&1; then
+    eval "$(declare -f probeRealityTargetCertificateExpiry | sed '1s/^probeRealityTargetCertificateExpiry/padmRealProbeRealityTargetCertificateExpiry/')"
+fi
 
 REALITY_TLS_PING_ARGS_FILE="${TMP_DIR}/tls_ping_args.txt"
 SUBSCRIBE_CAPTURE_DIR="${TMP_DIR}/subscribe_local"
@@ -59,17 +62,26 @@ lookupRealityTargetAsn() {
 }
 
 lookupRealityTargetLocation() {
+    local location cityKey
     if [[ -n "${REALITY_LOCATION_LOOKUP_ARGS_FILE:-}" ]]; then
         printf '%s\n' "$1" >>"${REALITY_LOCATION_LOOKUP_ARGS_FILE}"
     fi
     case "$1" in
-    192.0.2.201) printf 'Los Angeles, United States\n' ;;
-    192.0.2.202) printf 'New York, United States\n' ;;
-    192.0.2.*) printf 'Los Angeles, United States\n' ;;
-    198.51.100.*) printf 'London, United Kingdom\n' ;;
-    2001:db8:*) printf 'Tokyo, Japan\n' ;;
+    192.0.2.202) location='New York, United States'; cityKey='new york, united states' ;;
+    192.0.2.*) location='Los Angeles, United States'; cityKey='los angeles, united states' ;;
+    198.51.100.*) location='London, United Kingdom'; cityKey='london, united kingdom' ;;
+    2001:db8:*) location='Tokyo, Japan'; cityKey='tokyo, japan' ;;
     *) return 1 ;;
     esac
+    if [[ "${2:-}" == record ]]; then
+        printf '%s\t%s\n' "${location}" "${cityKey}"
+    else
+        printf '%s\n' "${location}"
+    fi
+}
+
+probeRealityTargetCertificateExpiry() {
+    printf '1800489600\n'
 }
 
 appendDefaultSubscribeLine() {

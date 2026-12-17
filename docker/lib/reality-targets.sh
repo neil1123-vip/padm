@@ -93,6 +93,27 @@ print("证书链数量: " + str(len(certificates)) + "；叶子证书匹配 SNI=
 ' "${host}" "${port}" "${sni}"
 }
 
+dockerRealityTargetCertificateExpiry() {
+    local opsImage=$1 ip=$2 sni=$3 port=$4
+    dockerRealityProbeRun 10 --entrypoint python3 "${opsImage}" -c '
+import ipaddress
+import socket
+import ssl
+import sys
+
+ip, sni, port = sys.argv[1:]
+try:
+    address = str(ipaddress.ip_address(ip))
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["h2", "http/1.1"])
+    with socket.create_connection((address, int(port)), timeout=5) as connection:
+        with context.wrap_socket(connection, server_hostname=sni) as tls:
+            print(int(ssl.cert_time_to_seconds(tls.getpeercert()["notAfter"])))
+except (OSError, ValueError, KeyError):
+    raise SystemExit(1)
+' "${ip}" "${sni}" "${port}"
+}
+
 # 原生目标算法只在隔离子 shell 中载入，不能覆盖部署事务的 trap 或写原生配置。
 dockerRealityTargetAction() (
     local specFile=$1 action=$2 root state work records row id host port sni target result
@@ -202,6 +223,7 @@ dockerRealityTargetAction() (
     realityTargetSecondaryJobs() { realityTargetBoundedJobs "${PADM_REALITY_SECONDARY_JOBS:-}" 8 16; }
     realityTargetDetector() { printf '%s\n' "${targetXrayImage}"; }
     probeRealityTargetTls() { dockerRealityTargetTlsPing "$1" "$2" "$3" "$4"; }
+    probeRealityTargetCertificateExpiry() { dockerRealityTargetCertificateExpiry "${targetOpsImage}" "$1" "$2" "$3"; }
     fetchPublicIP() { fetchUrlToStdout https://api.ipify.org 1 5; }
     dockerTargetNetworkFile() {
         local queriedHost=$1 cache recordsFile stageFile

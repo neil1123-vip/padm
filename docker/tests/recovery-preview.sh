@@ -585,6 +585,8 @@ chmod 0600 "${SOURCE}/mode" "${SOURCE}/data/traffic/state.json"
 mkdir -m 0700 -- "${SOURCE}/data/reality-targets"
 printf 'Example.COM:00443\tExample.COM\t\tcustom\tyes\tunknown\tunknown\t\tauto_probe\tunknown\tunknown\tunknown\tunknown\t0\t\n' \
     >"${SOURCE}/data/reality-targets/results.tsv"
+printf 'metadata.example:443\tmetadata.example\t\tcustom\tno\t192.0.2.44\tAS64500\t\tsame_asn\tA\tyes\t4096\tyes\t1234567890\t\tLos Angeles, United States\t1800489600\tlos angeles, california, united states\n' \
+    >>"${SOURCE}/data/reality-targets/results.tsv"
 printf 'blocked.example||custom-reason|custom description\n' >"${SOURCE}/data/reality-targets/blocked.tsv"
 chmod 0600 "${SOURCE}/data/reality-targets/"*.tsv
 jq -n --arg command "touch ${TEST_ROOT}/source-compose-executed" '
@@ -678,7 +680,7 @@ run_case tls-static "${ARCHIVE}" 0 --manifest "${TEST_ROOT}/trusted.json" \
     "$(printf '%s\n' "${TEST_ROOT}/trusted.json" "${TEST_ROOT}/trusted.tar" "${TEST_ROOT}/control.tar")" ]] ||
     fail '可信发布参数没有完整传递'
 grep -q '灾备恢复预览通过' "${LOG}" || fail '正常预览没有输出明确结果'
-grep -q '"reality_results": 1' "${LOG}" && grep -q '"reality_blocked": 1' "${LOG}" ||
+grep -q '"reality_results": 2' "${LOG}" && grep -q '"reality_blocked": 1' "${LOG}" ||
     fail '预览缺少目标库条数'
 ! grep -q 'Example.COM\|custom-reason' "${LOG}" || fail '预览泄露目标库记录'
 grep -q '"geo_files": 0' "${LOG}" || fail '无 Geo 预览缺少兼容计数'

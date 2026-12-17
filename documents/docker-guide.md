@@ -1944,7 +1944,7 @@ WireGuard 要求完整 canonical `identity.json`、`private.key`、`wg-padm.conf
 不恢复旧挑战文件；ACME 账户及续期仅接受下述受限组合，目标端口仍须通过现有预检。
 单 sing-box 双族 Hy2/TUIC 可恢复已保存的 `port_hopping` 规格；恢复后为 `stopped`，
 不恢复旧监督进程、规则或运行态。启用前须在目标主机显式执行 `port-hopping start` 并重新预检。
-Reality 仅恢复 `data/reality-targets/results.tsv`（15/16 列 TSV）及 `blocked.tsv`（4 列 `|` 分隔），
+Reality 仅恢复 `data/reality-targets/results.tsv`（兼容 15/16 列及含证书到期、城市字段的 18 列 TSV）及 `blocked.tsv`（4 列 `|` 分隔），
 每文件最多 16 MiB，先完整验证再按原字节复制，保留空列、重复项和自定义屏蔽原因。
 目录为 `0700 root:root`、文件为 `0600 root:root`；不联网刷新，不保证旧评分或握手仍有效。
 Geo 接受包含 Xray 且 `state.enabled` 为布尔值的固定版本受管库，

@@ -692,17 +692,19 @@ runRealityTargetLocationRegression() (
 
     formatRealityTargetResultLine "legacy-location.example.com:443" "legacy-location.example.com" "Legacy" "test" "no" "192.0.2.201" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "${note}" >"${resultsFile}"
     line=$(<"${resultsFile}")
-    [[ "$(awk -F'\t' '{print NF}' <<<"${line}")" == "16" ]]
+    [[ "$(awk -F'\t' '{print NF}' <<<"${line}")" == "18" ]]
     [[ "$(realityTargetResultField "${line}" 15)" == "${note}" ]]
     [[ "$(realityTargetResultField "${line}" 16)" == "Unknown" ]]
-    formatRealityTargetResultLine "untouched-location.example.com:443" "untouched-location.example.com" "Untouched" "test" "no" "192.0.2.203" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "${note}" >>"${resultsFile}"
+    [[ "$(awk -F'\t' '{print $17 $18}' <<<"${line}")" == "" ]]
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "untouched-location.example.com:443" "untouched-location.example.com" "Untouched" "test" "no" "192.0.2.203" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "${note}" "Old City, United States" >>"${resultsFile}"
     : >"${linesFile}"
     {
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
             "legacy-location.example.com:443" "legacy-location.example.com" "Legacy" "test" "no" "192.0.2.201" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567891" "${note}"
         formatRealityTargetResultLine "same-ip-location.example.com:443" "same-ip-location.example.com" "Same IP" "test" "no" "192.0.2.201" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567892" "${note}"
         formatRealityTargetResultLine "same-asn-location.example.com:443" "same-asn-location.example.com" "Same ASN" "test" "no" "192.0.2.202" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567893" "${note}"
-        formatRealityTargetResultLine "known-location.example.com:443" "known-location.example.com" "Known" "test" "no" "198.51.100.210" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567894" "${note}" "Known, United Kingdom"
+        formatRealityTargetResultLine "known-location.example.com:443" "known-location.example.com" "Known" "test" "no" "198.51.100.210" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567894" "${note}" "Known, United Kingdom" "" "known, united kingdom"
         formatRealityTargetResultLine "non-a-location.example.com:443" "non-a-location.example.com" "Non-A" "test" "no" "198.51.100.211" "AS64500" "ExampleNet" "same_asn" "B" "yes" "4096" "yes" "1234567895" "${note}"
     } >"${linesFile}"
     export PADM_REALITY_TARGET_RESULTS_FILE="${resultsFile}"
@@ -713,10 +715,14 @@ runRealityTargetLocationRegression() (
     line=$(realityTargetResultLine "legacy-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 15)" == "${note}" ]]
     [[ "$(realityTargetResultField "${line}" 16)" == "Los Angeles, United States" ]]
+    [[ "$(realityTargetResultField "${line}" 17)" == "1800489600" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "los angeles, united states" ]]
     line=$(realityTargetResultLine "same-ip-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 16)" == "Los Angeles, United States" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "los angeles, united states" ]]
     line=$(realityTargetResultLine "same-asn-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 16)" == "New York, United States" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "new york, united states" ]]
     [[ "$(wc -l <"${lookupLog}" | tr -d ' ')" == "2" ]]
     grep -qxF '192.0.2.201' "${lookupLog}"
     grep -qxF '192.0.2.202' "${lookupLog}"
@@ -724,8 +730,35 @@ runRealityTargetLocationRegression() (
     ! grep -qF '198.51.100.211' "${lookupLog}"
     [[ "$(realityTargetResultCount)" == "5" ]]
     line=$(realityTargetResultLine "untouched-location.example.com:443")
-    [[ "$(realityTargetResultField "${line}" 16)" == "Unknown" ]]
-    [[ "$(awk -F'\t' '{print NF}' <<<"${line}")" == "16" ]]
+    [[ "$(realityTargetResultField "${line}" 16)" == "Old City, United States" ]]
+    [[ "$(realityTargetResultField "${line}" 17)" == "unknown" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "unknown" ]]
+    [[ "$(awk -F'\t' '{print NF}' <<<"${line}")" == "18" ]]
+
+    # 旧记录已有位置、没有城市键，重新入库时才补查。
+    : >"${lookupLog}"
+    formatRealityTargetResultLine "untouched-location.example.com:443" "untouched-location.example.com" "Refreshed" "test" "no" "192.0.2.203" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567893" "${note}" >"${linesFile}"
+    writeRealityTargetResultLines "${linesFile}"
+    [[ "$(<"${lookupLog}")" == "192.0.2.203" ]]
+    line=$(realityTargetResultLine "untouched-location.example.com:443")
+    [[ "$(realityTargetResultField "${line}" 18)" == "los angeles, united states" ]]
+
+    # 补查失败保留已有位置，同 IP 的未知城市不能覆盖已知城市。
+    formatRealityTargetResultLine 'failed-fill.example.com:443' 'failed-fill.example.com' '' 'test' 'no' '203.0.113.249' 'AS64500' 'ExampleNet' 'same_asn' 'A' 'yes' '4096' 'yes' '1234567893' '' 'Old City, United States' >>"${resultsFile}"
+    formatRealityTargetResultLine 'cache-known.example.com:443' 'cache-known.example.com' '' 'test' 'no' '198.51.100.210' 'AS64500' 'ExampleNet' 'same_asn' 'A' 'yes' '4096' 'yes' '1234567893' '' 'Known, United Kingdom' '' 'known, united kingdom' >>"${resultsFile}"
+    formatRealityTargetResultLine 'cache-unknown.example.com:443' 'cache-unknown.example.com' '' 'test' 'no' '198.51.100.210' 'AS64500' 'ExampleNet' 'same_asn' 'A' 'yes' '4096' 'yes' '1234567893' '' 'Known, United Kingdom' '' 'unknown' >>"${resultsFile}"
+    : >"${lookupLog}"
+    {
+        formatRealityTargetResultLine 'failed-fill.example.com:443' 'failed-fill.example.com' '' 'test' 'no' '203.0.113.249' 'AS64500' 'ExampleNet' 'same_asn' 'A' 'yes' '4096' 'yes' '1234567894' ''
+        formatRealityTargetResultLine 'from-city-cache.example.com:443' 'from-city-cache.example.com' '' 'test' 'no' '198.51.100.210' 'AS64500' 'ExampleNet' 'same_asn' 'A' 'yes' '4096' 'yes' '1234567894' ''
+    } >"${linesFile}"
+    writeRealityTargetResultLines "${linesFile}"
+    [[ "$(<"${lookupLog}")" == '203.0.113.249' ]]
+    line=$(realityTargetResultLine 'failed-fill.example.com:443')
+    [[ "$(realityTargetResultField "${line}" 16)" == 'Old City, United States' ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == 'unknown' ]]
+    line=$(realityTargetResultLine 'from-city-cache.example.com:443')
+    [[ "$(realityTargetResultField "${line}" 18)" == 'known, united kingdom' ]]
 
     # 既存位置只对同一个 IP 有效，目标 IP 改变后重新查询。
     : >"${lookupLog}"
@@ -737,11 +770,13 @@ runRealityTargetLocationRegression() (
     writeRealityTargetResultLines "${linesFile}"
     line=$(realityTargetResultLine "changed-ip-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 16)" == "London, United Kingdom" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "london, united kingdom" ]]
     grep -qxF '198.51.100.212' "${lookupLog}"
     [[ "$(wc -l <"${lookupLog}" | tr -d ' ')" == "1" ]]
     writeRealityTargetResultLine "changed-ip-location.example.com:443" "changed-ip-location.example.com" "Changed" "test" "no" "192.0.2.202" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567898" "${note}"
     line=$(realityTargetResultLine "changed-ip-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 16)" == "New York, United States" ]]
+    [[ "$(realityTargetResultField "${line}" 18)" == "new york, united states" ]]
     [[ "$(wc -l <"${lookupLog}" | tr -d ' ')" == "1" ]]
 
     # 同批失败 IP 只查询一次，显式 Unknown 不在写入时重试。
@@ -755,7 +790,7 @@ runRealityTargetLocationRegression() (
     line=$(realityTargetResultLine "failed-location.example.com:443")
     [[ "$(realityTargetResultField "${line}" 16)" == "Unknown" ]]
     : >"${lookupLog}"
-    formatRealityTargetResultLine "failed-location.example.com:443" "failed-location.example.com" "Failed" "test" "no" "203.0.113.250" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567898" "${note}" "Unknown" >"${linesFile}"
+    formatRealityTargetResultLine "failed-location.example.com:443" "failed-location.example.com" "Failed" "test" "no" "203.0.113.250" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567898" "${note}" "Unknown" "" "unknown" >"${linesFile}"
     writeRealityTargetResultLines "${linesFile}"
     [[ ! -s "${lookupLog}" ]]
 
@@ -778,6 +813,10 @@ runRealityTargetLocationRegression() (
                 ;;
             *192.0.2.227?*) return 1 ;;
             *192.0.2.228?*) printf '%s\n' '{"success":true}' ;;
+            *192.0.2.229?*) printf '%s\n' '{"success":true,"city":"London","region":"Ontario","country":"Canada"}' ;;
+            *192.0.2.230?*) printf '%s\n' '{"success":true,"city":"London","region":"England"}' ;;
+            *192.0.2.231?*) printf '%s\n' '{"success":true,"city":"Springfield","region":"Illinois","country":"United States"}' ;;
+            *192.0.2.232?*) printf '%s\n' '{"success":true,"city":"Springfield","region":"Missouri","country":"United States"}' ;;
             *) return 1 ;;
             esac
         }
@@ -785,6 +824,12 @@ runRealityTargetLocationRegression() (
         [[ "$(padmRealLookupRealityTargetLocation "192.0.2.221")" == "Los Angeles, United States" ]]
         [[ "$(padmRealLookupRealityTargetLocation "198.51.100.221")" == "London, United Kingdom" ]]
         [[ "$(padmRealLookupRealityTargetLocation "2001:db8::221")" == "Tokyo, Japan" ]]
+        [[ "$(padmRealLookupRealityTargetLocation "198.51.100.221" record)" == $'London, United Kingdom\tlondon, england, united kingdom' ]]
+        [[ "$(padmRealLookupRealityTargetLocation "192.0.2.229" record)" == $'London, Canada\tlondon, ontario, canada' ]]
+        [[ "$(padmRealLookupRealityTargetLocation "2001:db8::221" record)" == $'Tokyo, Japan\tunknown' ]]
+        [[ "$(padmRealLookupRealityTargetLocation "192.0.2.230" record)" == $'London\tunknown' ]]
+        [[ "$(padmRealLookupRealityTargetLocation "192.0.2.231" record)" == $'Springfield, United States\tspringfield, illinois, united states' ]]
+        [[ "$(padmRealLookupRealityTargetLocation "192.0.2.232" record)" == $'Springfield, United States\tspringfield, missouri, united states' ]]
         [[ "$(padmRealLookupRealityTargetLocation "192.0.2.222")" == "United States" ]]
         ! padmRealLookupRealityTargetLocation "192.0.2.223" >/dev/null
         ! padmRealLookupRealityTargetLocation "192.0.2.224" >/dev/null
@@ -799,7 +844,7 @@ runRealityTargetLocationRegression() (
         ! padmRealLookupRealityTargetLocation "999.2.3.4" >/dev/null
         ! padmRealLookupRealityTargetLocation ":::" >/dev/null
         grep -qxF 'https://ipwho.is/2001:db8::221?lang=en&fields=success,city,region,country' "${fetchLog}"
-        [[ "$(wc -l <"${fetchLog}" | tr -d ' ')" == "10" ]]
+        [[ "$(wc -l <"${fetchLog}" | tr -d ' ')" == "16" ]]
     )
 
     (
@@ -863,12 +908,17 @@ runRealityTargetLocationRegression() (
     (
         local pageLog="${TMP_DIR}/reality-location-page.log"
         local pageOutput
+        export TZ=UTC
         menuLine() { printf '%s\n' "$*"; }
+        probeRealityTargetCertificateExpiry() { printf 'expiry\n' >>"${pageLog}"; return 1; }
         : >"${pageLog}"
-        formatRealityTargetResultLine "location-page.example.com:443" "location-page.example.com" "Page" "test" "no" "198.51.100.230" "AS64501" "RemoteNet" "different_network" "A" "yes" "4096" "yes" "1234567898" "${note}" "London, United Kingdom" >"${resultsFile}"
+        formatRealityTargetResultLine "location-page.example.com:443" "location-page.example.com" "Page" "test" "no" "198.51.100.230" "AS64501" "RemoteNet" "different_network" "A" "yes" "4096" "yes" "1234567898" "${note}" "London, United Kingdom" "1800489600" "london, united kingdom" >"${resultsFile}"
         REALITY_LOCATION_LOOKUP_ARGS_FILE="${pageLog}"
         pageOutput=$(showRealityTargetScanResults all once)
-        [[ "${pageOutput}" == *"location=London, United Kingdom"* ]]
+        [[ "${pageOutput}" == *"London, United Kingdom | AS64501 RemoteNet | 198.51.100.230"* ]]
+        [[ "${pageOutput}" == *"证书到期 2027-01-21 UTC | 检测 2009-02-13 23:31"* ]]
+        [[ "${pageOutput}" != *"SNI"* ]]
+        [[ "${pageOutput}" != *"n 下一页"* ]]
         [[ ! -s "${pageLog}" ]]
         [[ "$(realityTargetResultField "$(<"${resultsFile}")" 16)" == "London, United Kingdom" ]]
         (
@@ -895,9 +945,8 @@ runRealityTargetLocationRegression() (
                 esac
                 coloredOutput=$(showRealityTargetScanResults all once)
                 [[ "${coloredOutput}" == *$'\033['"${domainCode}mlocation-page.example.com:443"$'\033[0m'* ]]
-                [[ "${coloredOutput}" == *$'\033['"${successCode}mA | X25519MLKEM768=yes"$'\033[0m'* ]]
-                [[ "${coloredOutput}" == *$'\033['"${certificateCode}mcert=4096"$'\033[0m'* ]]
-                [[ "${coloredOutput}" == *$'\033['"${successCode}mTLS1.3=yes"$'\033[0m'* ]]
+                [[ "${coloredOutput}" == *$'\033['"${successCode}mA | PQC=yes"$'\033[0m'* ]]
+                [[ "${coloredOutput}" == *$'\033['"${certificateCode}m证书链=4096B"$'\033[0m'* ]]
                 [[ "${coloredOutput}" == *$'\033['"${asnCode}mAS64501 RemoteNet"$'\033[0m'* ]]
                 [[ "${coloredOutput}" == *$'\033['"${regionCode}mLondon, United Kingdom"$'\033[0m'* ]]
                 [[ "${colorMode}" == truecolor || "${coloredOutput}" != *$'\033[38;2;'* ]]
@@ -921,9 +970,10 @@ runRealityTargetLocationRegression() (
             [[ ! -s "${pageLog}" ]]
         )
         printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-            "legacy-page.example.com:443" "legacy-page.example.com" "Legacy" "test" "no" "192.0.2.231" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567898" "${note}" >"${resultsFile}"
+            "legacy-page.example.com:443" "legacy-sni.example.com" "Legacy" "test" "no" "192.0.2.231" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567898" "${note}" >"${resultsFile}"
         pageOutput=$(showRealityTargetScanResults all once)
-        [[ "${pageOutput}" == *"location=Unknown"* ]]
+        [[ "${pageOutput}" == *"Unknown | AS64500 ExampleNet | 192.0.2.231"* ]]
+        [[ "${pageOutput}" == *"证书到期 未知 | 检测 2009-02-13 23:31"*"SNI"*"legacy-sni.example.com"* ]]
         [[ ! -s "${pageLog}" ]]
         [[ "$(awk -F'\t' '{print NF}' "${resultsFile}")" == "15" ]]
         formatRealityTargetResultLine "empty-note.example.com:443" "empty-note.example.com" "" "test" "no" "192.0.2.201" "AS64500" "" "same_asn" "A" "yes" "4096" "yes" "1234567898" "" >"${linesFile}"
@@ -934,9 +984,10 @@ runRealityTargetLocationRegression() (
         [[ "$(realityTargetResultField "${line}" 15)" == "" ]]
         [[ "$(realityTargetResultField "${line}" 16)" == "Los Angeles, United States" ]]
         pageOutput=$(showRealityTargetScanResults all once)
-        [[ "${pageOutput}" == *"location=Los Angeles, United States"* ]]
+        [[ "${pageOutput}" == *"Los Angeles, United States | AS64500 | 192.0.2.201"* ]]
         [[ "$(realityTargetResultField "${line}" 0)" == "" ]]
-        [[ "$(realityTargetResultField "${line}" 17)" == "" ]]
+        [[ "$(realityTargetResultField "${line}" 17)" == "unknown" ]]
+        [[ "$(realityTargetResultField "${line}" 19)" == "" ]]
     )
     (
         local parallelResultsFile="${TMP_DIR}/reality-location-parallel-results.tsv"
@@ -976,6 +1027,7 @@ runRealityTargetLocationRegression() (
         writeRealityTargetResultLines "${parallelLinesFile}"
         awk -F'\t' '$1 == "start" {running++; started++; if (running > peak) peak = running} $1 == "end" {running--} END {exit !(peak == 2 && started == 3 && running == 0)}' "${parallelLog}"
         [[ "$(awk -F'\t' '$16 == "Los Angeles, United States" {count++} END {print count + 0}' "${parallelResultsFile}")" == "4" ]]
+        [[ "$(awk -F'\t' '$18 == "unknown" {count++} END {print count + 0}' "${parallelResultsFile}")" == "4" ]]
         local cancelRoot="${TMP_DIR}/reality-location-cancel" writerPid workerPid oldResults retries=0 rc=0
         mkdir -p "${cancelRoot}/tmp"
         oldResults=$(<"${parallelResultsFile}")
@@ -1050,8 +1102,208 @@ runRealityTargetLocationRegression() (
     )
 )
 
+runRealityTargetCertificateExpiryRegression() (
+    local probeLog="${TMP_DIR}/reality-certificate-probe.log"
+    local certificateMode=valid
+    timeout() {
+        printf '%s\n' "$*" >>"${probeLog}"
+        shift 4
+        "$@"
+    }
+    openssl() {
+        case "$1" in
+        s_client)
+            [[ "${certificateMode}" != untrusted ]] || return 1
+            printf '%s\n' 'Certificate chain' \
+                '-----BEGIN CERTIFICATE-----' 'leaf-fixture' '-----END CERTIFICATE-----' \
+                '-----BEGIN CERTIFICATE-----' 'issuer-fixture' '-----END CERTIFICATE-----'
+            ;;
+        x509)
+            [[ "$*" == 'x509 -noout -enddate' ]] || return 1
+            [[ "$(cat)" == $'-----BEGIN CERTIFICATE-----\nleaf-fixture\n-----END CERTIFICATE-----' ]] || return 1
+            if [[ "${certificateMode}" == bad-date ]]; then
+                printf 'notAfter=invalid\n'
+            else
+                printf 'notAfter=Jan 21 00:00:00 2027 GMT\n'
+            fi
+            ;;
+        *) return 1 ;;
+        esac
+    }
+
+    [[ "$(padmRealProbeRealityTargetCertificateExpiry '2001:db8::44' 'cert.example.com' 8443)" == '1800489600' ]]
+    grep -qF -- '--foreground -k 2 5 openssl s_client -connect [2001:db8::44]:8443 -servername cert.example.com' "${probeLog}"
+    grep -qF -- '-verify_hostname cert.example.com -verify_return_error' "${probeLog}"
+    grep -qF -- '-alpn h2,http/1.1' "${probeLog}"
+    [[ "$(padmRealProbeRealityTargetCertificateExpiry '192.0.2.44' 'cert.example.com' 00443)" == '1800489600' ]]
+    tail -n 1 "${probeLog}" | grep -qF -- '-connect 192.0.2.44:443 -servername cert.example.com'
+    certificateMode=untrusted
+    ! padmRealProbeRealityTargetCertificateExpiry '192.0.2.44' 'cert.example.com' 443 || return 1
+    grep -qF -- '-connect 192.0.2.44:443 -servername cert.example.com' "${probeLog}"
+    certificateMode=bad-date
+    ! padmRealProbeRealityTargetCertificateExpiry '192.0.2.44' 'cert.example.com' 443 || return 1
+)
+
+runRealityTargetMetadataWriteRegression() (
+    local resultsFile="${TMP_DIR}/reality-metadata-results.tsv"
+    local incomingFile="${TMP_DIR}/reality-metadata-incoming.tsv"
+    local probeLog="${TMP_DIR}/reality-metadata-probes.log"
+    local target line
+    export PADM_REALITY_TARGET_RESULTS_FILE="${resultsFile}" PADM_REALITY_TARGET_SCAN_FILE="${resultsFile}"
+    export PADM_REALITY_SECONDARY_JOBS=2
+
+    fixtureRealityMetadataLine() {
+        formatRealityTargetResultLine "$1" "$2" "" "test" "no" "$3" "AS64500" "ExampleNet" "same_asn" "${5:-A}" \
+            "yes" "4096" "yes" "1234567890" "" "Los Angeles, United States" "${4:-}" "los angeles, united states"
+    }
+    probeRealityTargetCertificateExpiry() {
+        printf '%s\t%s\t%s\n' "$1" "$2" "$3" >>"${probeLog}"
+        [[ "$2" != fail-expiry.example.com ]] || return 1
+        printf '1800489600\n'
+    }
+
+    {
+        fixtureRealityMetadataLine 'retained.example.com:443' 'retained.example.com' '192.0.2.31'
+        fixtureRealityMetadataLine 'fail-expiry.example.com:443' 'fail-expiry.example.com' '192.0.2.32' '1800576000'
+    } >"${resultsFile}"
+    {
+        fixtureRealityMetadataLine 'duplicate-one.example.com:443' 'shared-sni.example.com' '192.0.2.33'
+        fixtureRealityMetadataLine 'duplicate-two.example.com:443' 'shared-sni.example.com' '192.0.2.33'
+        fixtureRealityMetadataLine 'duplicate-one.example.com:8443' 'shared-sni.example.com' '192.0.2.33'
+        fixtureRealityMetadataLine 'other-sni.example.com:443' 'other-sni.example.com' '192.0.2.33'
+        fixtureRealityMetadataLine 'other-ip.example.com:443' 'shared-sni.example.com' '192.0.2.34'
+        fixtureRealityMetadataLine 'fail-expiry.example.com:443' 'fail-expiry.example.com' '192.0.2.32'
+        fixtureRealityMetadataLine 'preloaded.example.com:443' 'preloaded.example.com' '192.0.2.35' '1800576000'
+        fixtureRealityMetadataLine 'non-a-expiry.example.com:443' 'non-a-expiry.example.com' '192.0.2.36' '' B
+    } >"${incomingFile}"
+    writeRealityTargetResultLines "${incomingFile}"
+    diff -u <(cat <<'EOF'
+192.0.2.32	fail-expiry.example.com	443
+192.0.2.33	other-sni.example.com	443
+192.0.2.33	shared-sni.example.com	443
+192.0.2.33	shared-sni.example.com	8443
+192.0.2.34	shared-sni.example.com	443
+EOF
+    ) <(LC_ALL=C sort "${probeLog}")
+    for target in 'duplicate-one.example.com:443' 'duplicate-two.example.com:443' 'duplicate-one.example.com:8443' 'other-sni.example.com:443' 'other-ip.example.com:443'; do
+        line=$(realityTargetResultLine "${target}")
+        [[ "$(realityTargetResultField "${line}" 17)" == '1800489600' ]]
+        [[ "$(realityTargetResultField "${line}" 18)" == 'los angeles, united states' ]]
+    done
+    line=$(realityTargetResultLine 'fail-expiry.example.com:443')
+    [[ "$(realityTargetResultField "${line}" 10)" == 'A' ]]
+    [[ "$(realityTargetResultField "${line}" 17)" == 'unknown' ]]
+    line=$(realityTargetResultLine 'preloaded.example.com:443')
+    [[ "$(realityTargetResultField "${line}" 17)" == '1800576000' ]]
+    line=$(realityTargetResultLine 'retained.example.com:443')
+    [[ "$(realityTargetResultField "${line}" 17)" == 'unknown' ]]
+
+    local cancelRoot="${TMP_DIR}/reality-metadata-cert-cancel" writerPid workerPid retries=0 rc=0 oldResults
+    mkdir -p "${cancelRoot}/tmp"
+    oldResults=$(<"${resultsFile}")
+    fixtureRealityMetadataLine 'cancel-expiry.example.com:443' 'cancel-expiry.example.com' '192.0.2.37' >"${incomingFile}"
+    (
+        PADM_CLEANUP_PATHS=()
+        PADM_CLEANUP_TRAP_INSTALLED=
+        TMPDIR="${cancelRoot}/tmp"
+        probeRealityTargetCertificateExpiry() {
+            printf '%s\n' "${BASHPID}" >"${cancelRoot}/worker"
+            sleep 30
+        }
+        writeRealityTargetResultLines "${incomingFile}"
+    ) >"${cancelRoot}/output" 2>&1 &
+    writerPid=$!
+    while [[ ! -s "${cancelRoot}/worker" && "${retries}" -lt 200 ]]; do
+        sleep 0.01
+        retries=$((retries + 1))
+    done
+    [[ -s "${cancelRoot}/worker" ]]
+    kill -TERM "${writerPid}"
+    wait "${writerPid}" || rc=$?
+    [[ "${rc}" == "143" ]]
+    workerPid=$(<"${cancelRoot}/worker")
+    ! kill -0 "${workerPid}" 2>/dev/null || return 1
+    [[ -z "$(find "${cancelRoot}/tmp" -mindepth 1 -print -quit)" ]]
+    [[ "$(<"${resultsFile}")" == "${oldResults}" ]]
+)
+
+runRealityTargetCityFilterRegression() (
+    local resultsFile="${TMP_DIR}/reality-city-filter-results.tsv"
+    local pageLog="${TMP_DIR}/reality-city-filter-page.log"
+    local probeLog="${TMP_DIR}/reality-city-filter-probes.log"
+    local cityProbe=success asnProbe=success
+    export PADM_REALITY_TARGET_RESULTS_FILE="${resultsFile}" PADM_REALITY_TARGET_SCAN_FILE="${resultsFile}" PADM_NO_COLOR=1
+    unset AUTO_REALITY_SERVER_NAME
+
+    fixtureRealityCityLine() {
+        formatRealityTargetResultLine "$1:443" "$2" "" "test" "no" "$3" "$4" "ExampleNet" "$5" "A" "yes" "4096" \
+            "yes" "1234567890" "" "$6" "1800489600" "$7"
+    }
+    currentRealityTargetCity() {
+        printf 'city\n' >>"${probeLog}"
+        [[ "${cityProbe}" == success ]] || return 1
+        printf 'springfield, illinois, united states\n'
+    }
+    currentRealityNetworkProfile() {
+        printf 'asn\n' >>"${probeLog}"
+        [[ "${asnProbe}" == success ]] || return 1
+        printf '203.0.113.10\tAS64500\tExampleNet\n'
+    }
+    probeRealityTargetCertificateExpiry() { printf 'expiry\n' >>"${probeLog}"; return 1; }
+    menuLine() { printf '%s\n' "$*"; }
+    menuItem() { printf '%s\n' "$*"; }
+    menuReadChoice() {
+        local answer
+        IFS= read -r answer || return 1
+        printf -v "$3" '%s' "${answer}"
+    }
+    {
+        fixtureRealityCityLine 'match-both.example.com' 'match-sni.example.com' '192.0.2.41' AS64500 different_network 'Springfield, United States' 'springfield, illinois, united states'
+        fixtureRealityCityLine 'match-city.example.com' 'match-city.example.com' '192.0.2.42' AS64501 same_asn 'Springfield, United States' 'springfield, illinois, united states'
+        fixtureRealityCityLine 'other-region.example.com' 'other-region.example.com' '192.0.2.43' AS64500 same_asn 'Springfield, United States' 'springfield, missouri, united states'
+        fixtureRealityCityLine 'other-country.example.com' 'other-country.example.com' '192.0.2.44' AS64500 same_asn 'Springfield, Canada' 'springfield, ontario, canada'
+        fixtureRealityCityLine 'unknown-city.example.com' 'unknown-city.example.com' '192.0.2.45' AS64500 same_asn 'Illinois, United States' unknown
+    } >"${resultsFile}"
+
+    : >"${probeLog}"
+    showRealityTargetScanResults same_asn once >"${pageLog}"
+    grep -qF 'other-region.example.com:443' "${pageLog}"
+    [[ ! -s "${probeLog}" ]]
+    showRealityTargetScanResults same_city once >"${pageLog}"
+    grep -qF 'match-both.example.com:443' "${pageLog}"
+    grep -qF 'match-city.example.com:443' "${pageLog}"
+    ! grep -Eq 'other-(region|country)\.example\.com|unknown-city\.example\.com' "${pageLog}" || return 1
+    [[ "$(<"${probeLog}")" == city ]]
+
+    : >"${probeLog}"
+    REALITY_TARGET_RESULT_PAGE_SIZE=1 regressionExpectStatus 2 showRealityTargetScanResults all interactive \
+        >"${pageLog}" 2>&1 <<< $'f\n3\nn\np\nf\n4\nf\n3\nf\n4\n1'
+    grep -qF '3 同城市' "${pageLog}"
+    grep -qF '4 同 ASN 且同城市' "${pageLog}"
+    grep -qF '筛选：same_city · 第 2/2 页 · 共 2 项' "${pageLog}"
+    grep -qF '筛选：same_asn_city · 第 1/1 页 · 共 1 项' "${pageLog}"
+    [[ "${realityTargetHost}" == 'match-both.example.com' && "${realitySNI}" == 'match-sni.example.com' ]]
+    [[ "$(LC_ALL=C sort "${probeLog}")" == $'asn\ncity' ]]
+
+    : >"${probeLog}"
+    cityProbe=failure
+    regressionExpectStatus 3 showRealityTargetScanResults all interactive >"${pageLog}" 2>&1 <<< $'f\n3\nf\n1\nf\n3\n0'
+    grep -qF '筛选：same_city · 第 1/1 页 · 共 0 项' "${pageLog}"
+    [[ "$(<"${probeLog}")" == city ]]
+
+    : >"${probeLog}"
+    cityProbe=success
+    asnProbe=failure
+    regressionExpectStatus 3 showRealityTargetScanResults all interactive >"${pageLog}" 2>&1 <<< $'f\n4\nf\n3\nf\n4\n0'
+    grep -qF '筛选：same_asn_city · 第 1/1 页 · 共 0 项' "${pageLog}"
+    [[ "$(LC_ALL=C sort "${probeLog}")" == $'asn\ncity' ]]
+)
+
 runRealityCandidateFastRegression() {
     runRealityTargetLocationRegression
+    runRealityTargetCertificateExpiryRegression
+    runRealityTargetMetadataWriteRegression
+    runRealityTargetCityFilterRegression
     local fixtureFile="${TMP_DIR}/reality-candidates-fast.txt"
     local cacheFile="${TMP_DIR}/reality-target-cache-fast.tsv"
     local emptyResultsFile="${TMP_DIR}/reality-target-empty-fast.tsv"
@@ -2443,6 +2695,8 @@ EOF
     [[ "$(realityTargetResultField "${refreshScannerLine}" 9)" == "same_asn" ]]
     [[ "$(realityTargetResultField "${refreshScannerLine}" 15)" == "RealiTLScanner: Fixture CA; TLS 1.3 + X25519MLKEM768 可用，证书链长度满足 Xray 要求" ]]
     [[ "$(realityTargetResultField "${refreshScannerLine}" 16)" == "Los Angeles, United States" ]]
+    [[ "$(realityTargetResultField "${refreshScannerLine}" 17)" == "1800489600" ]]
+    [[ "$(realityTargetResultField "${refreshScannerLine}" 18)" == "los angeles, united states" ]]
     [[ ! -s "${locationLookupFile}" ]]
     resolveRealityTargetAddresses() { printf '192.0.2.1\n'; }
     unset -f timeout
@@ -2642,6 +2896,8 @@ CSV
     [[ "$(realityTargetResultField "${scannerLine}" 9)" == "different_network" ]]
     [[ "$(realityTargetResultField "${scannerLine}" 15)" == *"RealiTLScanner: Let's Encrypt, Inc.;"* ]]
     [[ "$(realityTargetResultField "${scannerLine}" 16)" == "London, United Kingdom" ]]
+    [[ "$(realityTargetResultField "${scannerLine}" 17)" == "1800489600" ]]
+    [[ "$(realityTargetResultField "${scannerLine}" 18)" == "london, united kingdom" ]]
     [[ "$(wc -l <"${locationLookupFile}" | tr -d ' ')" == "5" ]]
     grep -qxF '198.51.100.11' "${locationLookupFile}"
     ! grep -qxF '198.51.100.12' "${locationLookupFile}"

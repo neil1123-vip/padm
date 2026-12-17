@@ -411,9 +411,10 @@ realityTargetResultField() {
     local -a fields=()
     # 非空白分隔符保留 TSV 空列，避免备注与位置错位。
     IFS=$'\x1f' read -r -a fields <<<"${line//$'\t'/$'\x1f'}"
-    if [[ "${field}" =~ ^([1-9]|1[0-6])$ ]]; then
+    if [[ "${field}" =~ ^([1-9]|1[0-8])$ ]]; then
         value=${fields[field - 1]:-}
         [[ "${field}" != "16" || -n "${value}" ]] || value=Unknown
+        [[ "${field}" != 17 && "${field}" != 18 || -n "${value}" ]] || value=unknown
     fi
     printf '%s\n' "${value}"
 }
@@ -471,7 +472,8 @@ formatRealityTargetResultLine() {
     local checkedAt=${14}
     local note=${15}
     local location=${16:-}
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}"
+    local certNotAfter=${17:-} cityKey=${18:-}
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}" "${certNotAfter}" "${cityKey}"
 }
 
 writeRealityTargetResultLine() {
@@ -487,7 +489,40 @@ writeRealityTargetResultLine() {
 probeRealityTargetLocationRecord() {
     local _detector=$1
     local ip=$2
-    lookupRealityTargetLocation "${ip}" 2>/dev/null || printf 'Unknown'
+    lookupRealityTargetLocation "${ip}" record 2>/dev/null || printf 'Unknown\tunknown\n'
+}
+
+probeRealityTargetCertificateExpiry() {
+    local ip=$1 sni=$2 port=$3 connect output leaf notAfter epoch
+    command -v timeout >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1 || return 1
+    [[ "${port}" =~ ^[0-9]{1,5}$ ]] && (( 10#${port} > 0 && 10#${port} <= 65535 )) || return 1
+    port=$((10#${port}))
+    if [[ "${ip}" == *:* ]]; then
+        padmIsValidIPv6Address "${ip}" || return 1
+        connect="[${ip}]:${port}"
+    else
+        [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && padmIsValidHostName "${ip}" || return 1
+        connect="${ip}:${port}"
+    fi
+    padmIsValidHostName "${sni}" || return 1
+    # 仅为入库目标补充叶证书有效期，失败不改变原有 TLS/CDN 评分。
+    output=$(timeout --foreground -k 2 5 openssl s_client -connect "${connect}" -servername "${sni}" \
+        -verify_hostname "${sni}" -verify_return_error -alpn h2,http/1.1 -showcerts </dev/null 2>/dev/null) || return 1
+    leaf=$(printf '%s\n' "${output}" | awk '/-----BEGIN CERTIFICATE-----/ {copy=1} copy {print} /-----END CERTIFICATE-----/ {exit}')
+    [[ -n "${leaf}" ]] || return 1
+    notAfter=$(printf '%s\n' "${leaf}" | openssl x509 -noout -enddate 2>/dev/null) || return 1
+    [[ "${notAfter}" == notAfter=* ]] || return 1
+    epoch=$(LC_ALL=C date -u -d "${notAfter#notAfter=}" +%s 2>/dev/null) || return 1
+    [[ "${epoch}" =~ ^[1-9][0-9]{0,11}$ ]] || return 1
+    printf '%s\n' "${epoch}"
+}
+
+probeRealityTargetCertificateRecord() {
+    local _detector=$1 record=$2 ip sni port expiry
+    IFS=$'\t' read -r ip sni port <<<"${record}"
+    expiry=$(probeRealityTargetCertificateExpiry "${ip}" "${sni}" "${port}" 2>/dev/null) || expiry=unknown
+    [[ "${expiry}" =~ ^[1-9][0-9]{0,11}$ ]] || expiry=unknown
+    printf '%s\n' "${expiry}"
 }
 
 cleanupRealityTargetJobs() {
@@ -528,18 +563,19 @@ realityTargetGeoJobs() {
 
 writeRealityTargetResultLines() {
     local linesFile=$1
-    local resultsFile mergedFile stagedFile geoDir line target parsed host ip location keepNonARanks=${PADM_REALITY_TARGET_SELECTION_SCAN:-}
+    local resultsFile mergedFile stagedFile geoDir certDir line target parsed host ip location cityKey geoRecord certNotAfter certKey keepNonARanks=${PADM_REALITY_TARGET_SELECTION_SCAN:-}
     local geoMaxJobs geoCount=0 geoIndex
     local sni name category cdnRisk asn asOrg networkMatch score pqc certLength tls13 checkedAt note
     local -a sourceFiles=() retainedLines=()
-    local -a geoIps=()
-    local -A locations=() incomingTargets=() pendingLocations=()
+    local -a geoIps=() certRecords=() certLabels=()
+    local -A locations=() cities=() incomingTargets=() pendingLocations=() certSlots=() expiries=()
     [[ -f "${linesFile}" ]] || return 0
     resultsFile=$(realityTargetManagedResultsFile) || return 1
     if [[ -f "${resultsFile}" ]]; then
-        while IFS=$'\t' read -r ip location; do
+        while IFS=$'\t' read -r ip location cityKey; do
             locations["${ip}"]=${location}
-        done < <(awk -F'\t' '$6 != "" && $16 != "" && $16 != "Unknown" {print $6 "\t" $16}' "${resultsFile}")
+            [[ -z "${cityKey}" || "${cityKey}" == unknown ]] || cities["${ip}"]=${cityKey}
+        done < <(awk -F'\t' '$6 != "" && $16 != "" && $16 != "Unknown" {print $6 "\t" $16 "\t" $18}' "${resultsFile}")
     fi
     while IFS= read -r target; do
         incomingTargets["${target}"]=1
@@ -566,14 +602,26 @@ writeRealityTargetResultLines() {
     ' "${sourceFiles[@]}" >"${mergedFile}" || { padmRemoveCleanupPath "${mergedFile}"; padmRemoveCleanupPath "${stagedFile}"; return 1; }
     geoMaxJobs=$(realityTargetGeoJobs)
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location <<<"${line//$'\t'/$'\x1f'}"
+        IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location certNotAfter cityKey <<<"${line//$'\t'/$'\x1f'}"
         parsed=$(parseHostPort "${target}" 443)
         host=${parsed%:*}
         realityTargetCandidateBlocked "${host}" && continue
         retainedLines+=("${line}")
-        [[ -z "${location}" && -n "${ip}" && "${ip}" != "unknown" ]] || continue
-        [[ -n "${locations["${ip}"]+cached}" ]] && continue
         [[ -n "${incomingTargets["${target}"]+incoming}" ]] || continue
+        [[ -n "${ip}" && "${ip}" != "unknown" ]] || continue
+        if [[ "${score}" == A && -z "${certNotAfter}" ]]; then
+            certKey="${ip}|${sni}|${parsed##*:}"
+            if [[ -z "${certSlots["${certKey}"]+pending}" ]]; then
+                certSlots["${certKey}"]=${#certRecords[@]}
+                certRecords+=("${ip}"$'\t'"${sni}"$'\t'"${parsed##*:}")
+                certLabels+=("${target}")
+            fi
+        fi
+        # 旧位置可能由省份回退而来，只有真实城市字段才可用于同城筛选。
+        # 调用方已提供完整查询结果（包括明确未知）时，本批不重复请求。
+        [[ -z "${location}" || -z "${cityKey}" ]] || continue
+        [[ -n "${cityKey}" && "${cityKey}" != unknown ]] || cityKey=${cities["${ip}"]:-}
+        [[ -z "${location:-${locations["${ip}"]:-}}" || -z "${cityKey}" ]] || continue
         [[ -n "${pendingLocations["${ip}"]+pending}" ]] && continue
         pendingLocations["${ip}"]=1
         geoIps[geoCount]=${ip}
@@ -584,19 +632,45 @@ writeRealityTargetResultLines() {
         runRealityTargetProbeJobs geoIps geoIps "${geoDir}" "${geoMaxJobs}" \
             "REALITY 地理位置查询" "$(date +%s)" probeRealityTargetLocationRecord ""
         for ((geoIndex = 0; geoIndex < geoCount; geoIndex++)); do
-            location=Unknown
-            [[ ! -s "${geoDir}/${geoIndex}.result" ]] || location=$(<"${geoDir}/${geoIndex}.result")
-            locations["${geoIps[geoIndex]}"]=${location:-Unknown}
+            geoRecord=
+            [[ ! -s "${geoDir}/${geoIndex}.result" ]] || geoRecord=$(<"${geoDir}/${geoIndex}.result")
+            IFS=$'\x1f' read -r location cityKey <<<"${geoRecord//$'\t'/$'\x1f'}"
+            if [[ -n "${location}" && "${location}" != Unknown ]]; then
+                locations["${geoIps[geoIndex]}"]=${location}
+            fi
+            if [[ -n "${cityKey}" && "${cityKey}" != unknown ]]; then
+                cities["${geoIps[geoIndex]}"]=${cityKey}
+            fi
         done
         padmRemoveCleanupPath "${geoDir}"
     fi
+    if (( ${#certRecords[@]} > 0 )); then
+        padmCreateTempPath certDir -d || { padmRemoveCleanupPath "${mergedFile}"; padmRemoveCleanupPath "${stagedFile}"; return 1; }
+        runRealityTargetProbeJobs certRecords certLabels "${certDir}" "$(realityTargetSecondaryJobs)" \
+            "REALITY 证书有效期查询" "$(date +%s)" probeRealityTargetCertificateRecord ""
+        for certKey in "${!certSlots[@]}"; do
+            certNotAfter=unknown
+            [[ ! -s "${certDir}/${certSlots["${certKey}"]}.result" ]] || certNotAfter=$(<"${certDir}/${certSlots["${certKey}"]}.result")
+            [[ "${certNotAfter}" =~ ^[1-9][0-9]{0,11}$ ]] || certNotAfter=unknown
+            expiries["${certKey}"]=${certNotAfter}
+        done
+        padmRemoveCleanupPath "${certDir}"
+    fi
     for line in "${retainedLines[@]}"; do
-        IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location <<<"${line//$'\t'/$'\x1f'}"
+        IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location certNotAfter cityKey <<<"${line//$'\t'/$'\x1f'}"
         if [[ -z "${location}" && -n "${ip}" ]]; then
             location=${locations["${ip}"]:-Unknown}
         fi
+        if [[ ( -z "${cityKey}" || "${cityKey}" == unknown ) && -n "${ip}" ]]; then
+            cityKey=${cities["${ip}"]:-unknown}
+        fi
+        if [[ -z "${certNotAfter}" ]]; then
+            parsed=$(parseHostPort "${target}" 443)
+            certKey="${ip}|${sni}|${parsed##*:}"
+            certNotAfter=${expiries["${certKey}"]:-unknown}
+        fi
         location=${location:-Unknown}
-        formatRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}" >>"${stagedFile}" || { padmRemoveCleanupPath "${mergedFile}"; padmRemoveCleanupPath "${stagedFile}"; return 1; }
+        formatRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}" "${certNotAfter}" "${cityKey:-unknown}" >>"${stagedFile}" || { padmRemoveCleanupPath "${mergedFile}"; padmRemoveCleanupPath "${stagedFile}"; return 1; }
     done
     padmRemoveCleanupPath "${mergedFile}"
     commitGeneratedFile "${stagedFile}" "${resultsFile}" 644 || { padmRemoveCleanupPath "${stagedFile}"; return 1; }
@@ -816,7 +890,7 @@ normalizeAsnOrg() {
 }
 
 lookupRealityTargetLocation() {
-    local ip=$1 response
+    local ip=$1 mode=${2:-display} response
     if [[ "${ip}" == *:* ]]; then
         padmIsValidIPv6Address "${ip}" || return 1
     else
@@ -824,7 +898,7 @@ lookupRealityTargetLocation() {
     fi
     command -v jq >/dev/null 2>&1 || return 1
     response=$(fetchUrlToStdout "https://ipwho.is/${ip}?lang=en&fields=success,city,region,country" 1 5 2>/dev/null) || return 1
-    printf '%s\n' "${response}" | jq -ers '
+    printf '%s\n' "${response}" | jq -ers --arg mode "${mode}" '
         def place:
             if type == "string" then
                 gsub("[\u0000-\u001f\u007f]"; " ") | gsub("^\\s+|\\s+$"; "") | .[0:100]
@@ -834,9 +908,24 @@ lookupRealityTargetLocation() {
         (.region | place) as $region |
         (if $city != "" then $city else $region end) as $place |
         (.country | place) as $country |
-        [$place, (if $country != $place then $country else "" end)] |
-        map(select(. != "")) | join(", ") | select(. != "")
+        ([$place, (if $country != $place then $country else "" end)] |
+            map(select(. != "")) | join(", ")) as $display |
+        select($display != "") |
+        if $mode == "record" then
+            ($display + "\t" + (if $city != "" and $country != "" then
+                ([$city, $region, $country] | map(select(. != "") | gsub("\\s+"; " ") | ascii_downcase) | join(", "))
+                else "unknown" end))
+        else $display end
     ' 2>/dev/null
+}
+
+currentRealityTargetCity() {
+    local ip geoRecord location cityKey
+    ip=$(realityTargetPublicIPv4) || return 1
+    geoRecord=$(lookupRealityTargetLocation "${ip}" record) || return 1
+    IFS=$'\x1f' read -r location cityKey <<<"${geoRecord//$'\t'/$'\x1f'}"
+    [[ -n "${cityKey}" && "${cityKey}" != unknown ]] || return 1
+    printf '%s\n' "${cityKey}"
 }
 
 lookupRealityTargetAsn() {
@@ -2843,6 +2932,7 @@ showRealityTargetQuality() {
     local target=$1
     local detector='' probeResult cdnRisk score pqc certLength tls13 note checkedAt detectStart detectSeconds
     local parsed host port sni ip asn asOrg networkProfile rest currentAsn='' currentOrg='' networkMatch=unknown color=green cachedLine='' name category location=Unknown resultsFile
+    local cityKey=unknown geoRecord cachedLocation cachedCity
     detector=$(realityTargetDetector 2>/dev/null || true)
     if [[ -z "${detector}" ]] && ! command -v openssl >/dev/null 2>&1; then
         realityTargetStatusBlock yellow "REALITY 目标站检测" "缺少 Xray/OpenSSL，无法在线检测"
@@ -2869,16 +2959,25 @@ showRealityTargetQuality() {
     IFS=$'\t' read -r cdnRisk ip asn asOrg score pqc certLength tls13 note <<<"${probeResult}"
     if [[ -n "${cachedLine}" && "$(realityTargetResultField "${cachedLine}" 6)" == "${ip}" ]]; then
         location=$(realityTargetResultField "${cachedLine}" 16)
+        cityKey=$(realityTargetResultField "${cachedLine}" 18)
     fi
-    if [[ "${location}" == "Unknown" ]]; then
+    if [[ "${location}" == Unknown || "${cityKey}" == unknown ]]; then
         resultsFile=$(realityTargetManagedResultsFile) || return 1
         if [[ -s "${resultsFile}" ]]; then
-            location=$(awk -F'\t' -v ip="${ip}" '$6 == ip && $16 != "" && $16 != "Unknown" {location = $16} END {print location}' "${resultsFile}")
-            location=${location:-Unknown}
+            geoRecord=$(awk -F'\t' -v ip="${ip}" '$6 == ip {
+                if ($16 != "" && $16 != "Unknown") location = $16
+                if ($18 != "" && $18 != "unknown") city = $18
+            } END {print location "\t" city}' "${resultsFile}")
+            IFS=$'\x1f' read -r cachedLocation cachedCity <<<"${geoRecord//$'\t'/$'\x1f'}"
+            [[ -z "${cachedLocation}" ]] || location=${cachedLocation}
+            [[ -z "${cachedCity}" ]] || cityKey=${cachedCity}
         fi
     fi
-    if [[ "${location}" == "Unknown" ]]; then
-        location=$(lookupRealityTargetLocation "${ip}" 2>/dev/null || printf 'Unknown')
+    if [[ "${location}" == Unknown || "${cityKey}" == unknown ]]; then
+        geoRecord=$(lookupRealityTargetLocation "${ip}" record 2>/dev/null || true)
+        IFS=$'\x1f' read -r cachedLocation cachedCity <<<"${geoRecord//$'\t'/$'\x1f'}"
+        [[ -z "${cachedLocation}" || "${cachedLocation}" == Unknown ]] || location=${cachedLocation}
+        [[ -z "${cachedCity}" || "${cachedCity}" == unknown ]] || cityKey=${cachedCity}
     fi
     if networkProfile=$(currentRealityNetworkProfile 2>/dev/null); then
         rest=${networkProfile#*$'\t'}
@@ -2888,7 +2987,7 @@ showRealityTargetQuality() {
     fi
     checkedAt=$(date +%s)
     detectSeconds=$((checkedAt - detectStart))
-    writeRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}" || return 1
+    writeRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${asn}" "${asOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}" "${location}" "" "${cityKey}" || return 1
     [[ "${cdnRisk}" == "no" && "${score}" != "FAIL" ]] || color=red
     [[ "${cdnRisk}" == "no" && ( "${score}" == "B" || "${score}" == "C" ) ]] && color=yellow
     realityTargetStatusBlock "${color}" "REALITY 目标站检测" "cdn_risk: ${cdnRisk}" "评分: $(realityTargetScoreStyle "${score}")" "X25519MLKEM768: ${pqc}" "TLS1.3: ${tls13}" "证书链长度: ${certLength}" "目标地址: ${ip} ${asn} ${asOrg}" "地理位置: ${location}" "网络关系: ${networkMatch}" "耗时: ${detectSeconds}s" "结论: ${note}" "仅检测告警，未自动切换配置"
@@ -2934,6 +3033,8 @@ showRealityTargetCachedQuality() {
 realityTargetFilterTitle() {
     case "$1" in
     same_asn|同ASN) printf '同 ASN\n' ;;
+    same_city|同城市) printf '同城市\n' ;;
+    same_asn_city|同ASN且同城市) printf '同 ASN 且同城市\n' ;;
     same_provider|同提供商|相近网络) printf '同提供商\n' ;;
     local_network|同网络|本机网络) printf '同网络\n' ;;
     scanner|扫描)
@@ -2947,10 +3048,17 @@ realityTargetScanResultFilterMatches() {
     local networkMatch=$2
     local filter=${3:-all}
     local category=${4:-}
+    local cityKey=${5:-} currentCityKey=${6:-}
+    local targetAsn=${7:-} currentAsn=${8:-}
     [[ "${score}" == "A" ]] || return 1
     case "${filter}" in
     same_asn|同ASN)
         [[ "${networkMatch}" == "same_asn" ]]
+        ;;
+    same_city|同城市|same_asn_city|同ASN且同城市)
+        [[ -n "${currentCityKey}" && "${currentCityKey,,}" != unknown && "${cityKey}" == "${currentCityKey}" ]] || return 1
+        [[ "${filter}" == same_city || "${filter}" == 同城市 ||
+            ( "${currentAsn}" =~ ^AS[0-9]+$ && "${targetAsn}" == "${currentAsn}" ) ]]
         ;;
     same_provider|同提供商|相近网络)
         [[ "${networkMatch}" == "same_provider" ]]
@@ -2973,8 +3081,8 @@ selectRealityTargetScanResultFilter() {
         echoContent title "\n┌─ REALITY A 级目标筛选 ─────────────────────────────"
         menuItem 1 "全部" "显示目标库内所有 A 级目标"
         menuItem 2 "同 ASN" "只看与本机 ASN 相同的 A 级目标"
-        menuItem 3 "同提供商" "只看同一提供商的 A 级目标"
-        menuItem 4 "同网络" "显示同 ASN 和同提供商的 A 级目标"
+        menuItem 3 "同城市" "只看与本机同城市的 A 级目标"
+        menuItem 4 "同 ASN 且同城市" "只看同时满足同 ASN 和同城市的 A 级目标"
         menuItem 5 "RealiTLScanner" "只看网段扫描发现的 A 级目标"
         menuReturnItem 0 "返回 A 级目标列表"
         menuClose
@@ -2984,8 +3092,8 @@ selectRealityTargetScanResultFilter() {
         case "${selected:-1}" in
         1) printf 'all\n'; return ;;
         2) printf 'same_asn\n'; return ;;
-        3) printf 'same_provider\n'; return ;;
-        4) printf 'local_network\n'; return ;;
+        3) printf 'same_city\n'; return ;;
+        4) printf 'same_asn_city\n'; return ;;
         5) printf 'scanner\n'; return ;;
         0) printf 'return\n'; return ;;
         *) errorCard "筛选条件选项无效，请重新选择" >&2 ;;
@@ -2997,7 +3105,10 @@ showRealityTargetScanResults() {
     local filter=${1:-all} nextFilter
     local mode=${2:-interactive}
     local page=${3:-1} pageSize=${REALITY_TARGET_RESULT_PAGE_SIZE:-10} total maxPage choice
-    local line itemIndex pageIndex start end target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location checkedTime titleFilter selectedLine selectedTarget selectedSni parsed selectedIndex appliedFilter=
+    local line itemIndex pageIndex start end target sni _name category _cdnRisk ip asn asOrg networkMatch score pqc certLength _tls13 checkedAt _note location certNotAfter cityKey _extra
+    local checkedTime expiryTime certSize displaySni targetHost titleFilter selectedLine selectedTarget selectedSni parsed selectedIndex appliedFilter=
+    local currentCityKey= cityLookupDone=false
+    local currentAsn= asnLookupDone=false currentProfile _profileIp _profileOrg
     local -a sortedResults=() filteredResults=()
     [[ "${pageSize}" =~ ^[1-9][0-9]{0,2}$ ]] || pageSize=10
     [[ "${page}" =~ ^[1-9][0-9]{0,8}$ ]] || page=1
@@ -3012,10 +3123,25 @@ showRealityTargetScanResults() {
     fi
     while true; do
         if [[ "${filter}" != "${appliedFilter}" ]]; then
+            case "${filter}" in
+            same_city|同城市|same_asn_city|同ASN且同城市)
+                if [[ "${cityLookupDone}" == false ]]; then
+                    currentCityKey=$(currentRealityTargetCity 2>/dev/null) || currentCityKey=
+                    cityLookupDone=true
+                fi
+                if [[ "${asnLookupDone}" == false && ( "${filter}" == same_asn_city || "${filter}" == 同ASN且同城市 ) ]]; then
+                    if currentProfile=$(currentRealityNetworkProfile 2>/dev/null); then
+                        IFS=$'\x1f' read -r _profileIp currentAsn _profileOrg <<<"${currentProfile//$'\t'/$'\x1f'}"
+                    fi
+                    asnLookupDone=true
+                fi
+                ;;
+            esac
             filteredResults=()
             for line in "${sortedResults[@]}"; do
-                IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location <<<"${line//$'\t'/$'\x1f'}"
-                realityTargetScanResultFilterMatches "${score}" "${networkMatch}" "${filter}" "${category}" && filteredResults+=("${line}")
+                IFS=$'\x1f' read -r target sni _name category _cdnRisk ip asn asOrg networkMatch score pqc certLength _tls13 checkedAt _note location certNotAfter cityKey _extra <<<"${line//$'\t'/$'\x1f'}"
+                realityTargetScanResultFilterMatches "${score}" "${networkMatch}" "${filter}" "${category}" \
+                    "${cityKey}" "${currentCityKey}" "${asn}" "${currentAsn}" && filteredResults+=("${line}")
             done
             appliedFilter=${filter}
         fi
@@ -3030,16 +3156,26 @@ showRealityTargetScanResults() {
         titleFilter=$(realityTargetFilterTitle "${filter}")
         echoContent realityTitle "\n┌─ REALITY A 级目标：${titleFilter} ───────────────────────────────"
         menuLine "筛选：${filter} · 第 ${page}/${maxPage} 页 · 共 ${total} 项"
-        menuLine "n 下一页 / p 上一页 / f 重新筛选"
+        [[ "${mode}" == "once" ]] || menuLine "n 下一页 / p 上一页 / f 重新筛选"
         pageIndex=1
         for ((itemIndex = start; itemIndex < end; itemIndex++)); do
             line=${filteredResults[itemIndex]}
-            IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location <<<"${line//$'\t'/$'\x1f'}"
-            checkedTime=$(date -d "@${checkedAt}" "+%F %T" 2>/dev/null || printf '%s' "${checkedAt}")
-            menuItem "${pageIndex}" "$(uiStyle realityDomain "${target}")" "$(uiStyle realitySuccess "${score} | X25519MLKEM768=${pqc}") | $(uiStyle realityCertificate "cert=${certLength}") | $(uiStyle realitySuccess "TLS1.3=${tls13}") | network=${networkMatch}"
-            menuLine "    $(uiStyle realityMetadata "cdn_risk=${cdnRisk} checked=${checkedTime} SNI=${sni} IP=${ip} ASN=")$(uiStyle realityAsn "${asn} ${asOrg}")"
-            menuLine "    $(uiStyle realityMetadata "name=${name} category=${category} location=")$(uiStyle realityRegion "${location:-Unknown}")"
-            [[ -n "${note}" ]] && menuLine "    $(uiStyle realityVerification "${note}")"
+            IFS=$'\x1f' read -r target sni _name category _cdnRisk ip asn asOrg networkMatch score pqc certLength _tls13 checkedAt _note location certNotAfter cityKey _extra <<<"${line//$'\t'/$'\x1f'}"
+            checkedTime=$(date -d "@${checkedAt}" '+%F %H:%M' 2>/dev/null) || checkedTime=未知
+            expiryTime=未知
+            if [[ "${certNotAfter}" =~ ^[0-9]+$ ]]; then
+                expiryTime=$(date -u -d "@${certNotAfter}" '+%F UTC' 2>/dev/null) || expiryTime=未知
+            fi
+            certSize=未知
+            [[ "${certLength}" =~ ^[0-9]+$ ]] && certSize="${certLength}B"
+            targetHost=${target%:*}
+            displaySni=
+            if [[ -n "${sni}" && "${sni,,}" != "${targetHost,,}" ]]; then
+                displaySni=" | SNI=${sni}"
+            fi
+            menuItem "${pageIndex}" "$(uiStyle realityDomain "${target}")" "$(uiStyle realitySuccess "${score} | PQC=${pqc}") | $(uiStyle realityCertificate "证书链=${certSize}")"
+            menuLine "    $(uiStyle realityRegion "${location:-Unknown}") | $(uiStyle realityAsn "${asn}${asOrg:+ ${asOrg}}") | ${ip}"
+            menuLine "    $(uiStyle realityMetadata "证书到期 ${expiryTime} | 检测 ${checkedTime}${displaySni}")"
             pageIndex=$((pageIndex + 1))
         done
         [[ "${total}" == "0" ]] && menuLine "当前筛选没有 A 级目标"

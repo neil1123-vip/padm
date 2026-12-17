@@ -99,11 +99,17 @@ Reality Vision、Reality XHTTP 和 Reality gRPC 均不申请本机 TLS 证书；
 
 内置清单维护 25 个实测为 `cdn_risk=no` 且评分为 A 的推荐候选。2026-11-23 复测时，这 25 个域名均仅返回 IPv4 地址，分属 25 个 ASN。安装时仍按部署网络的实际 DNS 和 TLS 结果筛选。已知 CDN/边缘代理域名由独立黑名单维护，用于运行时过滤、审计和黑名单展示。候选筛选统一按关键词处理，`dev`、`developer`、`开发者` 是同一筛选别名。
 
-**📊 目标库。** `/etc/padm/reality_targets_results.tsv` 使用 16 列 TSV，兼容旧 15 列记录。新增末列显示实测 IP 的英文地理位置，例如 `Los Angeles, United States`。批量写入按完整 IP 复用查询缓存，只查询缺少缓存的地址。地理位置查询由独立的 `PADM_REALITY_GEO_JOBS` 控制，默认并发 8，范围 1–16，不再沿用 `PADM_REALITY_SECONDARY_JOBS`；需要限制地理位置请求时请单独设置。城市缺失时显示区域或国家，查询失败时显示 `Unknown`，评分和切换照常进行。
+**📊 目标库。** `/etc/padm/reality_targets_results.tsv` 使用 18 列 TSV，兼容旧 15 列和 16 列记录。第 15 列为备注，第 16 列为实测 IP 的英文地理位置，例如 `Los Angeles, United States`。第 17 列为叶证书 `notAfter`（Unix 秒或 `unknown`），第 18 列为规范化的城市键或 `unknown`。刷新目标时补查旧记录缺失的到期日和城市键。
+
+批量写入时为本次写入且缺少到期日的 A 级结果补查证书，按实测 IP、SNI 和端口去重。证书查询沿用 `PADM_REALITY_SECONDARY_JOBS` 并发限制。超时或查询失败时写入 `unknown`，目标沿用本次评分。地理位置按完整 IP 复用查询缓存。缺失数据的地址通过独立的 `PADM_REALITY_GEO_JOBS` 限制查询并发，默认 8，范围 1–16。缺失城市时可显示区域或国家。生成城市键需要实际城市和国家，并纳入已有的所属地区。位置查询失败且无缓存时显示 `Unknown`。
 
 目标库仅保留最新实测仍为 `cdn_risk=no`、评分为 A 且未命中黑名单的目标。评级下降、出现风险、探测失败或结果未知时会移除旧记录，空批次也会清理旧格式的风险条目。评分考虑 TLS 1.3、`X25519MLKEM768` 和证书链长度。可选目标按网络关系（`same_asn > same_provider > different_network > unknown`）、证书链长度和检测时间排序。
 
 在 `协议与入口 → REALITY 管理 → 目标站管理` 可检测当前目标、刷新目标库、运行 RealiTLScanner、切换 A 级目标并查看 PQC / ML-DSA-65 状态。刷新时默认选择 `目标库 + 推荐候选`，也可选 `推荐候选`。切换成功后才更新当前目标状态。443 共存分流在 `REALITY 管理` 单独配置。
+
+A 级目标列表每项显示三行，分别是目标、评级、PQC 和证书链长度，地理位置、ASN 和 IP，以及证书到期日和检测时间。到期日按 UTC 日期显示，缺失时显示「未知」。列表和翻页直接读取已保存的证书到期日。SNI 与目标主机不同时额外显示。
+
+列表的筛选 `3. 同城市` 匹配本机公网 IPv4 的城市、所属地区和国家。`4. 同 ASN 且同城市` 还要求目标 ASN 等于本机当前 ASN。每次打开列表后，首次使用城市筛选时查询一次本机城市，首次使用筛选 4 时查询一次当前 ASN。所需的本机信息未知时筛选结果为空，目标缺少本项筛选所需的信息也会被排除。Docker 的 `protocol target-library` 接受 `same_city` 和 `same_asn_city`，也保留 `same_provider` 和 `local_network` 筛选参数。
 
 原生和 Docker 版都可以在启动命令前设置 `PADM_REALITY_SCANNER_JOBS`（扫描并发，默认 64，范围 1–128）和 `PADM_REALITY_SCANNER_TIMEOUT`（TCP 建连和 TLS 握手各自的超时，默认 3 秒，范围 1–30 秒）。同 ASN 抽样只扫描确认的 IP 列表，界面显示已处理数量，并分别报告扫描和二次检测耗时。下一批扫描可与上一批 TLS/CDN 二次检测同时进行。目标库刷新、自动推荐扫描和扫描结果二次检测统一由 `PADM_REALITY_SECONDARY_JOBS` 控制：原生默认并发 16，范围 1–32；Docker 每次探测需要启动临时容器，默认并发 8，范围 1–16。队列在任务完成后立即补位。目标库刷新和自动推荐时，同一目标的多个解析地址仍逐一检查并按最差结果评分。
 

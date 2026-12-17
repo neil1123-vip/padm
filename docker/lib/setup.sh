@@ -1583,7 +1583,7 @@ dockerProtocolCommand() (
         ;;
     target-library)
         [[ "$#" -le 2 ]] || return "${PADM_DOCKER_RC_USAGE}"
-        case "${1:-all}" in all|same_asn|same_provider|local_network|scanner) ;; *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
+        case "${1:-all}" in all|same_asn|same_provider|local_network|same_city|same_asn_city|scanner) ;; *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
         [[ "${2:-1}" =~ ^[1-9][0-9]{0,8}$ ]] || return "${PADM_DOCKER_RC_USAGE}"
         targetAction=library targetArgs=("${1:-all}" "${2:-1}")
         ;;
