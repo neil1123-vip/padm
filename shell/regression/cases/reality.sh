@@ -1231,7 +1231,10 @@ runRealityTargetCityFilterRegression() (
     local resultsFile="${TMP_DIR}/reality-city-filter-results.tsv"
     local pageLog="${TMP_DIR}/reality-city-filter-page.log"
     local probeLog="${TMP_DIR}/reality-city-filter-probes.log"
-    local cityProbe=success asnProbe=success
+    local publicIp=203.0.113.10 publicProbe=success cityProbe=success asnProbe=success
+    local ipWhoResponse='{"success":true,"city":"Parker","region":"Colorado","country":"United States","country_code":"US"}'
+    local preferredResponse='{"ip":"203.0.113.10","city":"Los Angeles","region":"California","country":"US"}'
+    local ipInfoResponse=${preferredResponse}
     export PADM_REALITY_TARGET_RESULTS_FILE="${resultsFile}" PADM_REALITY_TARGET_SCAN_FILE="${resultsFile}" PADM_NO_COLOR=1
     unset AUTO_REALITY_SERVER_NAME
 
@@ -1239,15 +1242,38 @@ runRealityTargetCityFilterRegression() (
         formatRealityTargetResultLine "$1:443" "$2" "" "test" "no" "$3" "$4" "ExampleNet" "$5" "A" "yes" "4096" \
             "yes" "1234567890" "" "$6" "1800489600" "$7"
     }
-    currentRealityTargetCity() {
-        printf 'city\n' >>"${probeLog}"
-        [[ "${cityProbe}" == success ]] || return 1
-        printf 'springfield, illinois, united states\n'
+    lookupRealityTargetLocation() { padmRealLookupRealityTargetLocation "$@"; }
+    fetchPublicIP() {
+        printf 'public:%s\n' "$1" >>"${probeLog}"
+        if [[ "${publicProbe}" == fail-once ]] && [[ "$(grep -cxF 'public:4' "${probeLog}")" == 1 ]]; then
+            return 1
+        fi
+        printf '%s\n' "${publicIp}"
     }
-    currentRealityNetworkProfile() {
-        printf 'asn\n' >>"${probeLog}"
-        [[ "${asnProbe}" == success ]] || return 1
-        printf '203.0.113.10\tAS64500\tExampleNet\n'
+    fetchUrlToStdout() {
+        case "$1" in
+        "https://ipwho.is/${publicIp}?lang=en&fields=success,city,region,country,country_code")
+            printf 'ipwho:%s\n' "${publicIp}" >>"${probeLog}"
+            if [[ "${cityProbe}" == fail-once ]] && [[ "$(grep -cxF "ipwho:${publicIp}" "${probeLog}")" == 1 ]]; then
+                return 1
+            fi
+            printf '%s\n' "${ipWhoResponse}"
+            ;;
+        "https://ipinfo.io/${publicIp}/json")
+            printf 'ipinfo:%s\n' "${publicIp}" >>"${probeLog}"
+            [[ -n "${ipInfoResponse}" ]] || return 1
+            printf '%s\n' "${ipInfoResponse}"
+            ;;
+        *) return 1 ;;
+        esac
+    }
+    lookupRealityTargetAsn() {
+        printf 'asn:%s\n' "$1" >>"${probeLog}"
+        [[ "$1" == "${publicIp}" ]] || return 1
+        if [[ "${asnProbe}" == fail-once ]] && [[ "$(grep -cxF "asn:${publicIp}" "${probeLog}")" == 1 ]]; then
+            return 1
+        fi
+        printf 'AS64500\tExampleNet\n'
     }
     probeRealityTargetCertificateExpiry() { printf 'expiry\n' >>"${probeLog}"; return 1; }
     menuLine() { printf '%s\n' "$*"; }
@@ -1257,12 +1283,41 @@ runRealityTargetCityFilterRegression() (
         IFS= read -r answer || return 1
         printf -v "$3" '%s' "${answer}"
     }
+
+    : >"${probeLog}"
+    [[ "$(lookupRealityTargetLocation "${publicIp}" profile)" == $'Parker, United States\tparker, colorado, united states\tUnited States\tUS' ]]
+    [[ "$(currentRealityTargetCity "${publicIp}")" == 'los angeles, california, united states' ]]
+    [[ "$(<"${probeLog}")" == $'ipwho:203.0.113.10\nipwho:203.0.113.10\nipinfo:203.0.113.10' ]]
+    : >"${probeLog}"
+    [[ "$(currentRealityTargetCity)" == 'los angeles, california, united states' ]]
+    [[ "$(<"${probeLog}")" == $'public:4\nipwho:203.0.113.10\nipinfo:203.0.113.10' ]]
+    ipInfoResponse='{"ip":"203.0.113.10","city":"Los Angeles","region":"California","country":"CA"}'
+    ! currentRealityTargetCity "${publicIp}" || return 1
+    ipInfoResponse='{"ip":"203.0.113.10","city":"Los Angeles","country":"CA"}'
+    ! currentRealityTargetCity "${publicIp}" || return 1
+    for ipInfoResponse in '' '{"ip":' \
+        '{"ip":"203.0.113.11","city":"Los Angeles","region":"California","country":"US"}' \
+        '{"ip":"203.0.113.10","region":"California","country":"US"}' \
+        '{"ip":"203.0.113.10","city":"Los Angeles","country":"US"}'; do
+        [[ "$(currentRealityTargetCity "${publicIp}")" == 'parker, colorado, united states' ]]
+    done
+    ipInfoResponse='{"ip":"203.0.113.10","city":" \u001bLos\t\nAngeles\u007f","region":"\rCali\u001f\u0000fornia\t","country":"US"}'
+    [[ "$(currentRealityTargetCity "${publicIp}")" == 'los angeles, cali fornia, united states' ]]
+    (
+        ipWhoResponse='{"success":true,"city":null,"region":"Colorado","country":"United States","country_code":"US"}'
+        ipInfoResponse=${preferredResponse}
+        [[ "$(currentRealityTargetCity "${publicIp}")" == 'los angeles, california, united states' ]]
+        ipInfoResponse='{"ip":"203.0.113.10","region":"California","country":"US"}'
+        ! currentRealityTargetCity "${publicIp}" || return 1
+    )
+    ipInfoResponse=${preferredResponse}
+
     {
-        fixtureRealityCityLine 'match-both.example.com' 'match-sni.example.com' '192.0.2.41' AS64500 different_network 'Springfield, United States' 'springfield, illinois, united states'
-        fixtureRealityCityLine 'match-city.example.com' 'match-city.example.com' '192.0.2.42' AS64501 same_asn 'Springfield, United States' 'springfield, illinois, united states'
-        fixtureRealityCityLine 'other-region.example.com' 'other-region.example.com' '192.0.2.43' AS64500 same_asn 'Springfield, United States' 'springfield, missouri, united states'
-        fixtureRealityCityLine 'other-country.example.com' 'other-country.example.com' '192.0.2.44' AS64500 same_asn 'Springfield, Canada' 'springfield, ontario, canada'
-        fixtureRealityCityLine 'unknown-city.example.com' 'unknown-city.example.com' '192.0.2.45' AS64500 same_asn 'Illinois, United States' unknown
+        fixtureRealityCityLine 'match-both.example.com' 'match-sni.example.com' '192.0.2.41' AS64500 different_network 'Los Angeles, United States' 'los angeles, california, united states'
+        fixtureRealityCityLine 'match-city.example.com' 'match-city.example.com' '192.0.2.42' AS64501 same_asn 'Los Angeles, United States' 'los angeles, california, united states'
+        fixtureRealityCityLine 'other-region.example.com' 'other-region.example.com' '192.0.2.43' AS64500 same_asn 'Los Angeles, United States' 'los angeles, texas, united states'
+        fixtureRealityCityLine 'other-country.example.com' 'other-country.example.com' '192.0.2.44' AS64500 same_asn 'Los Angeles, Canada' 'los angeles, ontario, canada'
+        fixtureRealityCityLine 'unknown-city.example.com' 'unknown-city.example.com' '192.0.2.45' AS64500 same_asn 'California, United States' unknown
     } >"${resultsFile}"
 
     : >"${probeLog}"
@@ -1273,7 +1328,11 @@ runRealityTargetCityFilterRegression() (
     grep -qF 'match-both.example.com:443' "${pageLog}"
     grep -qF 'match-city.example.com:443' "${pageLog}"
     ! grep -Eq 'other-(region|country)\.example\.com|unknown-city\.example\.com' "${pageLog}" || return 1
-    [[ "$(<"${probeLog}")" == city ]]
+    grep -qF '本机城市：los angeles, california, united states' "${pageLog}"
+    [[ "$(<"${probeLog}")" == $'public:4\nipwho:203.0.113.10\nipinfo:203.0.113.10' ]]
+    ipInfoResponse= showRealityTargetScanResults same_city once >"${pageLog}"
+    grep -qF '本机城市：parker, colorado, united states' "${pageLog}"
+    grep -qF '当前筛选没有 A 级目标' "${pageLog}"
 
     : >"${probeLog}"
     REALITY_TARGET_RESULT_PAGE_SIZE=1 regressionExpectStatus 2 showRealityTargetScanResults all interactive \
@@ -1282,21 +1341,39 @@ runRealityTargetCityFilterRegression() (
     grep -qF '4 同 ASN 且同城市' "${pageLog}"
     grep -qF '筛选：same_city · 第 2/2 页 · 共 2 项' "${pageLog}"
     grep -qF '筛选：same_asn_city · 第 1/1 页 · 共 1 项' "${pageLog}"
+    grep -qF '本机：AS64500 · los angeles, california, united states' "${pageLog}"
     [[ "${realityTargetHost}" == 'match-both.example.com' && "${realitySNI}" == 'match-sni.example.com' ]]
-    [[ "$(LC_ALL=C sort "${probeLog}")" == $'asn\ncity' ]]
+    [[ "$(<"${probeLog}")" == $'public:4\nipwho:203.0.113.10\nipinfo:203.0.113.10\nasn:203.0.113.10' ]]
 
     : >"${probeLog}"
-    cityProbe=failure
-    regressionExpectStatus 3 showRealityTargetScanResults all interactive >"${pageLog}" 2>&1 <<< $'f\n3\nf\n1\nf\n3\n0'
+    cityProbe=fail-once
+    regressionExpectStatus 3 showRealityTargetScanResults same_city interactive >"${pageLog}" 2>&1 <<< $'n\np\nf\n3\n0'
     grep -qF '筛选：same_city · 第 1/1 页 · 共 0 项' "${pageLog}"
-    [[ "$(<"${probeLog}")" == city ]]
+    grep -qF '无法确认本机城市（定位失败或来源冲突），暂不能按城市筛选' "${pageLog}"
+    grep -qF '按 f 重新选择可重试' "${pageLog}"
+    grep -qF 'match-both.example.com:443' "${pageLog}"
+    ! grep -qF '当前筛选没有 A 级目标' "${pageLog}" || return 1
+    [[ "$(<"${probeLog}")" == $'public:4\nipwho:203.0.113.10\nipwho:203.0.113.10\nipinfo:203.0.113.10' ]]
 
     : >"${probeLog}"
     cityProbe=success
-    asnProbe=failure
-    regressionExpectStatus 3 showRealityTargetScanResults all interactive >"${pageLog}" 2>&1 <<< $'f\n4\nf\n3\nf\n4\n0'
+    asnProbe=fail-once
+    regressionExpectStatus 3 showRealityTargetScanResults same_asn_city interactive >"${pageLog}" 2>&1 <<< $'n\nf\n4\n0'
     grep -qF '筛选：same_asn_city · 第 1/1 页 · 共 0 项' "${pageLog}"
-    [[ "$(LC_ALL=C sort "${probeLog}")" == $'asn\ncity' ]]
+    grep -qF '无法获取本机 ASN，暂不能按同 ASN 且同城市筛选' "${pageLog}"
+    grep -qF 'match-both.example.com:443' "${pageLog}"
+    ! grep -qF '当前筛选没有 A 级目标' "${pageLog}" || return 1
+    [[ "$(<"${probeLog}")" == $'public:4\nipwho:203.0.113.10\nipinfo:203.0.113.10\nasn:203.0.113.10\nasn:203.0.113.10' ]]
+
+    : >"${probeLog}"
+    publicProbe=fail-once
+    asnProbe=success
+    regressionExpectStatus 3 showRealityTargetScanResults same_asn_city interactive >"${pageLog}" 2>&1 <<< $'n\nf\n4\n0'
+    grep -qF '无法获取本机公网 IPv4，暂不能按城市筛选' "${pageLog}"
+    grep -qF '本机：未知 ASN · 未知城市' "${pageLog}"
+    grep -qF 'match-both.example.com:443' "${pageLog}"
+    ! grep -qF '当前筛选没有 A 级目标' "${pageLog}" || return 1
+    [[ "$(<"${probeLog}")" == $'public:4\npublic:4\nipwho:203.0.113.10\nipinfo:203.0.113.10\nasn:203.0.113.10' ]]
 )
 
 runRealityCandidateFastRegression() {

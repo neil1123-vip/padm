@@ -898,14 +898,15 @@ normalizeAsnOrg() {
 }
 
 lookupRealityTargetLocation() {
-    local ip=$1 mode=${2:-display} response
+    local ip=$1 mode=${2:-display} response fields=success,city,region,country
     if [[ "${ip}" == *:* ]]; then
         padmIsValidIPv6Address "${ip}" || return 1
     else
         [[ "${ip}" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && padmIsValidHostName "${ip}" || return 1
     fi
     command -v jq >/dev/null 2>&1 || return 1
-    response=$(fetchUrlToStdout "https://ipwho.is/${ip}?lang=en&fields=success,city,region,country" 1 5 2>/dev/null) || return 1
+    [[ "${mode}" != profile ]] || fields+=,country_code
+    response=$(fetchUrlToStdout "https://ipwho.is/${ip}?lang=en&fields=${fields}" 1 5 2>/dev/null) || return 1
     printf '%s\n' "${response}" | jq -ers --arg mode "${mode}" '
         def place:
             if type == "string" then
@@ -919,19 +920,46 @@ lookupRealityTargetLocation() {
         ([$place, (if $country != $place then $country else "" end)] |
             map(select(. != "")) | join(", ")) as $display |
         select($display != "") |
-        if $mode == "record" then
+        if $mode == "record" or $mode == "profile" then
             ($display + "\t" + (if $city != "" and $country != "" then
                 ([$city, $region, $country] | map(select(. != "") | gsub("\\s+"; " ") | ascii_downcase) | join(", "))
-                else "unknown" end))
+                else "unknown" end)) +
+            (if $mode == "profile" then
+                "\t" + $country + "\t" + (.country_code | if type == "string" and test("^[A-Za-z]{2}$") then ascii_upcase else "" end)
+                else "" end)
         else $display end
     ' 2>/dev/null
 }
 
 currentRealityTargetCity() {
-    local ip geoRecord location cityKey
-    ip=$(realityTargetPublicIPv4) || return 1
-    geoRecord=$(lookupRealityTargetLocation "${ip}" record) || return 1
-    IFS=$'\x1f' read -r location cityKey <<<"${geoRecord//$'\t'/$'\x1f'}"
+    local ip=${1:-} geoRecord location cityKey country countryCode response preferredKey status
+    [[ -n "${ip}" ]] || ip=$(realityTargetPublicIPv4) || return 1
+    geoRecord=$(lookupRealityTargetLocation "${ip}" profile) || return 1
+    IFS=$'\x1f' read -r location cityKey country countryCode <<<"${geoRecord//$'\t'/$'\x1f'}"
+    if [[ -n "${country}" && "${countryCode}" =~ ^[A-Z]{2}$ ]]; then
+        response=$(fetchUrlToStdout "https://ipinfo.io/${ip}/json" 1 5 2>/dev/null) || response=
+        # 城市优先采用 IPinfo，国家码一致后复用目标库的英文国家名，兼容已存城市键。
+        if preferredKey=$(printf '%s\n' "${response}" | jq -ers --arg ip "${ip}" --arg code "${countryCode}" --arg country "${country}" '
+            def place:
+                if type == "string" then
+                    gsub("[\u0000-\u001f\u007f]"; " ") | gsub("^\\s+|\\s+$"; "") | .[0:100]
+                else "" end;
+            select(length == 1) | .[0] | select(type == "object" and .ip == $ip) |
+            select(.country | type == "string" and test("^[A-Z]{2}$")) |
+            if .country != $code then halt_error(2) else
+                (.city | place) as $city | (.region | place) as $region |
+                select($city != "" and $region != "") |
+                [$city, $region, $country] | map(gsub("\\s+"; " ") | ascii_downcase) | join(", ")
+            end
+        ' 2>/dev/null); then
+            printf '%s\n' "${preferredKey}"
+            return 0
+        else
+            status=$?
+            # 两个来源的国家冲突时不拼接位置，也不把未知基准当成零匹配。
+            [[ "${status}" != 2 ]] || return 1
+        fi
+    fi
     [[ -n "${cityKey}" && "${cityKey}" != unknown ]] || return 1
     printf '%s\n' "${cityKey}"
 }
@@ -3139,7 +3167,8 @@ showRealityTargetScanResults() {
     local line itemIndex pageIndex start end target sni _name category _cdnRisk ip asn asOrg networkMatch score pqc certLength _tls13 checkedAt _note location certNotAfter cityKey _extra
     local checkedTime expiryTime certSize displaySni targetHost titleFilter selectedLine selectedTarget selectedSni parsed selectedIndex appliedFilter=
     local currentCityKey= cityLookupDone=false
-    local currentAsn= asnLookupDone=false currentProfile _profileIp _profileOrg
+    local currentAsn= asnLookupDone=false currentProfile _profileOrg
+    local currentIp= ipLookupDone=false filterError=
     local -a sortedResults=() filteredResults=()
     [[ "${pageSize}" =~ ^[1-9][0-9]{0,2}$ ]] || pageSize=10
     [[ "${page}" =~ ^[1-9][0-9]{0,8}$ ]] || page=1
@@ -3154,17 +3183,40 @@ showRealityTargetScanResults() {
     fi
     while true; do
         if [[ "${filter}" != "${appliedFilter}" ]]; then
+            filterError=
             case "${filter}" in
             same_city|同城市|same_asn_city|同ASN且同城市)
-                if [[ "${cityLookupDone}" == false ]]; then
-                    currentCityKey=$(currentRealityTargetCity 2>/dev/null) || currentCityKey=
-                    cityLookupDone=true
+                if [[ "${ipLookupDone}" == false ]]; then
+                    currentIp=$(realityTargetPublicIPv4 2>/dev/null) || currentIp=
+                    [[ -z "${currentIp}" ]] || ipLookupDone=true
                 fi
-                if [[ "${asnLookupDone}" == false && ( "${filter}" == same_asn_city || "${filter}" == 同ASN且同城市 ) ]]; then
-                    if currentProfile=$(currentRealityNetworkProfile 2>/dev/null); then
-                        IFS=$'\x1f' read -r _profileIp currentAsn _profileOrg <<<"${currentProfile//$'\t'/$'\x1f'}"
+                if [[ -n "${currentIp}" ]]; then
+                    if [[ "${cityLookupDone}" == false ]]; then
+                        currentCityKey=$(currentRealityTargetCity "${currentIp}" 2>/dev/null) || currentCityKey=
+                        if [[ -n "${currentCityKey}" && "${currentCityKey,,}" != unknown ]]; then
+                            cityLookupDone=true
+                        else
+                            currentCityKey=
+                        fi
                     fi
-                    asnLookupDone=true
+                    if [[ "${asnLookupDone}" == false && ( "${filter}" == same_asn_city || "${filter}" == 同ASN且同城市 ) ]]; then
+                        currentAsn=
+                        if currentProfile=$(lookupRealityTargetAsn "${currentIp}" 2>/dev/null); then
+                            IFS=$'\x1f' read -r currentAsn _profileOrg <<<"${currentProfile//$'\t'/$'\x1f'}"
+                        fi
+                        if [[ "${currentAsn}" =~ ^AS[0-9]+$ ]]; then
+                            asnLookupDone=true
+                        else
+                            currentAsn=
+                        fi
+                    fi
+                fi
+                if [[ -z "${currentIp}" ]]; then
+                    filterError='无法获取本机公网 IPv4，暂不能按城市筛选'
+                elif [[ "${cityLookupDone}" == false ]]; then
+                    filterError='无法确认本机城市（定位失败或来源冲突），暂不能按城市筛选'
+                elif [[ "${asnLookupDone}" == false && ( "${filter}" == same_asn_city || "${filter}" == 同ASN且同城市 ) ]]; then
+                    filterError='无法获取本机 ASN，暂不能按同 ASN 且同城市筛选'
                 fi
                 ;;
             esac
@@ -3187,6 +3239,14 @@ showRealityTargetScanResults() {
         titleFilter=$(realityTargetFilterTitle "${filter}")
         echoContent realityTitle "\n┌─ REALITY A 级目标：${titleFilter} ───────────────────────────────"
         menuLine "筛选：${filter} · 第 ${page}/${maxPage} 页 · 共 ${total} 项"
+        case "${filter}" in
+        same_city|同城市)
+            menuLine "本机城市：${currentCityKey:-未知}"
+            ;;
+        same_asn_city|同ASN且同城市)
+            menuLine "本机：${currentAsn:-未知 ASN} · ${currentCityKey:-未知城市}"
+            ;;
+        esac
         [[ "${mode}" == "once" ]] || menuLine "n 下一页 / p 上一页 / f 重新筛选"
         pageIndex=1
         for ((itemIndex = start; itemIndex < end; itemIndex++)); do
@@ -3209,7 +3269,12 @@ showRealityTargetScanResults() {
             menuLine "    $(uiStyle realityMetadata "证书到期 ${expiryTime} | 检测 ${checkedTime}${displaySni}")"
             pageIndex=$((pageIndex + 1))
         done
-        [[ "${total}" == "0" ]] && menuLine "当前筛选没有 A 级目标"
+        if [[ -n "${filterError}" ]]; then
+            menuLine "${filterError}"
+            [[ "${mode}" == "once" ]] || menuLine "按 f 重新选择可重试"
+        elif [[ "${total}" == "0" ]]; then
+            menuLine "当前筛选没有 A 级目标"
+        fi
         [[ "${mode}" == "once" ]] || menuReturnItem 0 "返回"
         PADM_STATUS_CARD_COLOR=realityTitle menuClose
         if [[ "${mode}" == "once" ]]; then
@@ -3227,6 +3292,8 @@ showRealityTargetScanResults() {
             nextFilter=$(selectRealityTargetScanResultFilter) || return 1
             [[ "${nextFilter}" != "return" ]] || continue
             filter=${nextFilter}
+            # 失败查询只在主动重新筛选时重试；成功基准与翻页继续共用缓存。
+            appliedFilter=
             page=1
             ;;
         0)
