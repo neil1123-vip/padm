@@ -16,7 +16,7 @@
 
 ## 快速选择
 
-原生版首次安装时，打开 `1. 安装与重装`，按域名和连接方式选择。容器部署见 [🐳 Docker 版](#docker-版)。
+原生版首次安装时，打开 `1. 安装与重装`，按域名和连接方式选择。容器部署见 [🐳 Docker 版（实验性）](#docker-版)。
 
 | 场景 | 菜单入口 | 说明 |
 | --- | --- | --- |
@@ -39,6 +39,8 @@ wget -O /root/install.sh "https://raw.githubusercontent.com/neil1123-vip/padm/ma
 系统要求、模块刷新、非交互安装和命令行参数见 [📦 原生版安装与参数](documents/native-install.md)。
 
 ## Docker 版
+
+**Docker 版目前为实验性功能。**
 
 🐳 Docker 版用容器运行 Xray / sing-box、Nginx、订阅和运维任务。通过 `install-docker.sh` 安装，日常使用 `padm-docker`。原生版与 Docker 版需择一部署，迁移需单独安排。
 

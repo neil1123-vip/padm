@@ -16,7 +16,7 @@
 
 ## Quick Choice
 
-For a first native deployment, open `1. 安装与重装` (Install & reinstall) and choose a setup based on your domain and how clients connect. For containers, see [🐳 Docker mode](#docker-mode).
+For a first native deployment, open `1. 安装与重装` (Install & reinstall) and choose a setup based on your domain and how clients connect. For containers, see [🐳 Docker mode (experimental)](#docker-mode).
 
 | Scenario | Menu entry | Notes |
 | --- | --- | --- |
@@ -39,6 +39,8 @@ wget -O /root/install.sh "https://raw.githubusercontent.com/neil1123-vip/padm/ma
 For system requirements, module refresh, non-interactive examples, and the flag reference, see the [📦 Native installation and flags guide](native-install.md).
 
 ## Docker Mode
+
+**Docker mode is currently experimental.**
 
 🐳 Docker mode runs Xray / sing-box, Nginx, subscriptions, and maintenance tasks in containers. Install it with `install-docker.sh` and manage it with `padm-docker`. Choose one mode per host and plan any migration separately.
 
