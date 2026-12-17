@@ -1144,6 +1144,46 @@ runRealityTargetCertificateExpiryRegression() (
     ! padmRealProbeRealityTargetCertificateExpiry '192.0.2.44' 'cert.example.com' 443 || return 1
 )
 
+runRealityTargetCachedCertificateExpiryRegression() (
+    local resultsFile="${TMP_DIR}/reality-certificate-cache.tsv" calls="${TMP_DIR}/reality-certificate-network.log"
+    local realityTargetHost=cache.example.com realityTargetPort=8443 realitySNI=active.example.com
+    local target="${realityTargetHost}:${realityTargetPort}" output
+    export PADM_REALITY_TARGET_RESULTS_FILE="${resultsFile}" TZ=Pacific/Honolulu
+
+    fixtureRealityCertificateLine() {
+        formatRealityTargetResultLine "$1" "$2" "" test no 192.0.2.44 AS64500 ExampleNet same_asn A \
+            yes 4096 yes 1234567890 "" Unknown "$3" unknown
+    }
+    menuLine() { printf '%s\n' "$*"; }
+    menuReadChoice() { printf -v "$3" '%s' 0; }
+    timeout() { printf 'timeout\n' >>"${calls}"; return 1; }
+    openssl() { printf 'openssl\n' >>"${calls}"; return 1; }
+    curl() { printf 'curl\n' >>"${calls}"; return 1; }
+
+    [[ "$(realityTargetCachedCertificateExpirySummary "${target}" "${realitySNI}")" == 未知 ]] || return 1
+    {
+        fixtureRealityCertificateLine "${target}" "${realitySNI}" 1800489780
+        fixtureRealityCertificateLine "${target}" alternate.example.com 1800576000
+        fixtureRealityCertificateLine "${realityTargetHost}:443" "${realitySNI}" 1800576000
+        fixtureRealityCertificateLine "${target}" legacy.example.com 1800489780 | cut -f1-16
+        fixtureRealityCertificateLine "${target}" unknown.example.com unknown
+        fixtureRealityCertificateLine "${target}" invalid.example.com invalid
+    } >"${resultsFile}"
+
+    [[ "$(realityTargetCachedCertificateExpirySummary "${target}" "${realitySNI}")" == '2027-01-21 00:03 UTC' ]] || return 1
+    [[ "$(realityTargetCachedCertificateExpirySummary "${target}" alternate.example.com)" == '2027-01-22 00:00 UTC' ]] || return 1
+    local sni
+    for sni in legacy.example.com unknown.example.com invalid.example.com missing.example.com ""; do
+        [[ "$(realityTargetCachedCertificateExpirySummary "${target}" "${sni}")" == 未知 ]] || return 1
+    done
+    output=$(manageRealityTarget true) || return 1
+    grep -qxF '证书到期时间（缓存）：2027-01-21 00:03 UTC' <<<"${output}" || return 1
+    realitySNI=missing.example.com
+    output=$(manageRealityTarget true) || return 1
+    grep -qxF '证书到期时间（缓存）：未知' <<<"${output}" || return 1
+    [[ ! -e "${calls}" ]]
+)
+
 runRealityTargetMetadataWriteRegression() (
     local resultsFile="${TMP_DIR}/reality-metadata-results.tsv"
     local incomingFile="${TMP_DIR}/reality-metadata-incoming.tsv"
@@ -1379,6 +1419,7 @@ runRealityTargetCityFilterRegression() (
 runRealityCandidateFastRegression() {
     runRealityTargetLocationRegression
     runRealityTargetCertificateExpiryRegression
+    runRealityTargetCachedCertificateExpiryRegression || return 1
     runRealityTargetMetadataWriteRegression
     runRealityTargetCityFilterRegression
     local fixtureFile="${TMP_DIR}/reality-candidates-fast.txt"

@@ -780,10 +780,11 @@ listener. Use Fail2ban menu item `20` to migrate the public port of an eligible 
 3A.3 has passed local dual-core transaction, PTY, traffic, update/rollback, and Linux permission regressions. Real signed releases,
 application images, and dual-architecture client connectivity remain unverified.
 
-Use `REALITY targets → Automatic monitoring and switching` to enable or disable checks every 5 minutes, view status, or run a check immediately. CLI equivalents are:
+Use `REALITY targets → Automatic monitoring and switching` to enable or disable checks, set the interval, view status, or run a check immediately. Choose 5, 10, 15, 30, or 60 minutes; the default is 5 minutes. Disabling monitoring preserves the interval. Target status shows whether monitoring is enabled, its current interval, and the cached certificate expiration (UTC) matching the target address, port, and SNI. It shows unknown when no record matches. CLI equivalents are:
 
 ```bash
 padm-docker protocol target-monitor status
+padm-docker protocol target-monitor interval 10
 padm-docker protocol target-monitor enable
 padm-docker protocol target-monitor run
 padm-docker protocol target-monitor disable
@@ -791,7 +792,7 @@ padm-docker protocol target-monitor disable
 
 Monitoring is disabled by default. `run` requires monitoring to be enabled and may switch targets. A single failed target check first tries backups from the existing library; only failed recovery refreshes the library and selects again. It never scans subnets. Selection prefers preserving the current SNI. When a different SNI is required, subscriptions are updated and clients must refresh them. Only the failed listener and associated configuration change; UUIDs, keys, and ports are preserved. Probes use the corresponding core's network environment. A stopped core or a failed environment check does not trigger switching. See the [protocol guide](https://github.com/neil1123-vip/padm/blob/main/documents/en/protocols.md#reality-semantics) for selection and rollback behavior.
 
-Monitoring authorization and runtime state remain local to this host. Restoring a business backup does not enable monitoring. Updates and rollbacks check whether the target bundle supports enabled monitoring; disable it first when the target lacks support. `down` removes its schedule; `up` and `restart` restore scheduling when monitoring is enabled locally.
+Monitoring authorization and runtime state remain local to this host. Restoring a business backup does not enable monitoring. Updates and rollbacks check whether the target bundle supports enabled monitoring; disable it first when the target lacks support. Before switching to an older bundle without configurable intervals, also reset the interval to 5 minutes; disabling monitoring preserves this setting. `down` removes its schedule; `up` and `restart` restore scheduling when monitoring is enabled locally.
 
 Docker menu `8 → 2. VLESS Encryption experiment` manages one existing schema 3
 Xray Reality Vision (protocol `1`) or Reality XHTTP (protocol `2`) listener:

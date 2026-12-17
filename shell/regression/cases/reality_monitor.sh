@@ -555,7 +555,9 @@ runRealityMonitorRecoveryRegression() (
 
 runRealityMonitorScheduleRegression() (
     local fixtureRoot="${TMP_DIR}/reality-monitor-schedule"
-    local crontabFile="${fixtureRoot}/crontab" once
+    local crontabFile="${fixtureRoot}/crontab" writes="${fixtureRoot}/cron-writes" once interval
+    local damage intervalFile="${fixtureRoot}/state/interval" menuLog="${fixtureRoot}/menu"
+    local originalState='{"checked_at":0,"refresh_at":0,"switches":[],"pending":"","result":"never"}'
     local untouched=$'MAILTO=ops@example.invalid\n7 2 * * * /bin/true\n17 2 * * * /opt/other/install.sh RealityMonitor\n# 保留手工注释'
     mkdir -p "${fixtureRoot}"
     export PADM_INSTALL_DIR="${fixtureRoot}/install"
@@ -564,31 +566,89 @@ runRealityMonitorScheduleRegression() (
     printf '#!/usr/bin/env bash\n' >"${PADM_INSTALL_DIR}/install.sh"
     chmod 700 "${PADM_INSTALL_DIR}/install.sh"
     printf '%s\n' "${untouched}" >"${crontabFile}"
+    : >"${writes}"
 
+    menuLine() { printf '%s\n' "$*"; }
     crontab() {
         if [[ "$1" == -l ]]; then
             cat "${crontabFile}"
         else
-            cp -- "$1" "${crontabFile}"
+            printf 'write\n' >>"${writes}"
+            cp -- "$1" "${crontabFile}" || return 1
+            if [[ -e "${fixtureRoot}/cron-fail-once" ]]; then
+                rm -f -- "${fixtureRoot}/cron-fail-once"
+                return 1
+            fi
         fi
     }
 
-    setRealityMonitorEnabled true || return 1
+    [[ "$(realityMonitorStatusLine)" == '自动巡检：已关闭（间隔 5 分钟）' ]] || return 1
+    setRealityMonitorSchedule enable || return 1
     [[ -f "${PADM_REALITY_MONITOR_STATE_DIR}/enabled" ]] || return 1
     [[ "$(grep -cF "${PADM_INSTALL_DIR}/install.sh" "${crontabFile}")" == 1 ]] || return 1
     grep -Eq '^\*/5 \* \* \* \* .*RealityMonitor([[:space:]]|$)' "${crontabFile}" || return 1
     grep -Fq "${PADM_INSTALL_DIR}/install.sh" "${crontabFile}" || return 1
     once=$(<"${crontabFile}")
-    setRealityMonitorEnabled true || return 1
+    [[ "$(realityMonitorStatusLine)" == '自动巡检：已开启（每 5 分钟）' ]] || return 1
+    setRealityMonitorSchedule enable || return 1
     [[ "$(<"${crontabFile}")" == "${once}" ]] || return 1
 
-    setRealityMonitorEnabled false || return 1
-    [[ ! -e "${PADM_REALITY_MONITOR_STATE_DIR}/enabled" ]] || return 1
-    [[ "$(<"${crontabFile}")" == "${untouched}" ]] || return 1
-    setRealityMonitorEnabled false || return 1
-    [[ "$(<"${crontabFile}")" == "${untouched}" ]] || return 1
+    (umask 077; printf '%s\n' "${originalState}" >"${PADM_REALITY_MONITOR_STATE_DIR}/state.json") || return 1
+    for interval in 10 15 30; do
+        setRealityMonitorSchedule interval "${interval}" || return 1
+        [[ "$(realityMonitorStatusLine)" == "自动巡检：已开启（每 ${interval} 分钟）" &&
+            "$(<"${crontabFile}")" == "${untouched}"$'\n'"*/${interval} * * * * ${PADM_INSTALL_DIR}/install.sh RealityMonitor >/dev/null" ]] || return 1
+    done
+    once=$(<"${crontabFile}")
+    touch "${fixtureRoot}/cron-fail-once"
+    if setRealityMonitorSchedule interval 60; then return 1; fi
+    [[ "$(<"${crontabFile}")" == "${once}" &&
+        "$(realityMonitorStatusLine)" == '自动巡检：已开启（每 30 分钟）' ]] || return 1
+    setRealityMonitorSchedule interval 60 || return 1
+    [[ "$(<"${crontabFile}")" == "${untouched}"$'\n'"0 * * * * ${PADM_INSTALL_DIR}/install.sh RealityMonitor >/dev/null" ]] || return 1
+    if setRealityMonitorSchedule interval 20; then return 1; fi
+    [[ "$(realityMonitorStatusLine)" == '自动巡检：已开启（每 60 分钟）' ]] || return 1
 
-    printf '%s\n' '*/5 * * * * /etc/padm/install.sh RealityMonitor' >>"${crontabFile}"
+    setRealityMonitorSchedule disable || return 1
+    [[ ! -e "${PADM_REALITY_MONITOR_STATE_DIR}/enabled" ]] || return 1
+    [[ "$(realityMonitorStatusLine)" == '自动巡检：已关闭（间隔 60 分钟）' ]] || return 1
+    [[ "$(<"${crontabFile}")" == "${untouched}" ]] || return 1
+    setRealityMonitorSchedule disable || return 1
+    [[ "$(<"${crontabFile}")" == "${untouched}" ]] || return 1
+    : >"${writes}"
+    setRealityMonitorSchedule interval 10 || return 1
+    [[ ! -s "${writes}" && "$(realityMonitorStatusLine)" == '自动巡检：已关闭（间隔 10 分钟）' ]] || return 1
+    setRealityMonitorSchedule enable || return 1
+    [[ "$(<"${crontabFile}")" == "${untouched}"$'\n'"*/10 * * * * ${PADM_INSTALL_DIR}/install.sh RealityMonitor >/dev/null" ]] || return 1
+    [[ "$(<"${PADM_REALITY_MONITOR_STATE_DIR}/state.json")" == "${originalState}" ]] || return 1
+    setRealityMonitorSchedule disable || return 1
+
+    for damage in empty invalid permissions; do
+        setRealityMonitorSchedule enable || return 1
+        case "${damage}" in
+        empty) : >"${intervalFile}" || return 1 ;;
+        invalid) printf '20\n' >"${intervalFile}" || return 1 ;;
+        permissions) chmod 644 "${intervalFile}" || return 1 ;;
+        esac
+        if ! AUTO_INSTALL= showRealityMonitorMenu <<<'1' >"${menuLog}" ||
+            ! grep -qF '自动巡检：已开启（间隔异常）' "${menuLog}" ||
+            [[ -e "${PADM_REALITY_MONITOR_STATE_DIR}/enabled" ||
+                "$(<"${crontabFile}")" != "${untouched}" ||
+                "$(realityMonitorStatusLine)" != '自动巡检：已关闭（间隔异常）' ]]; then
+            printf 'REALITY 巡检菜单未能关闭异常间隔的任务（%s）\n' "${damage}" >&2
+            cat -- "${menuLog}" >&2
+            return 1
+        fi
+        if setRealityMonitorSchedule enable; then return 1; fi
+        if [[ "${damage}" == permissions ]]; then
+            if setRealityMonitorSchedule interval 15; then return 1; fi
+            [[ "$(stat -c '%a' -- "${intervalFile}")" == 644 && "$(<"${intervalFile}")" == 10 ]] || return 1
+            chmod 600 "${intervalFile}" || return 1
+        fi
+        setRealityMonitorSchedule interval 10 || return 1
+        [[ "$(realityMonitorStatusLine)" == '自动巡检：已关闭（间隔 10 分钟）' ]] || return 1
+    done
+    printf '%s\n' '*/5 * * * * /etc/padm/install.sh RealityMonitor' '0 * * * * /etc/padm/install.sh RealityMonitor' >>"${crontabFile}"
     cleanupPadmCronJobsOnUninstall || return 1
     [[ "$(<"${crontabFile}")" == "${untouched}" ]] || return 1
 )

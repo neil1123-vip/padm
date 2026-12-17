@@ -5,6 +5,7 @@ if [[ "${PADM_DOCKER_REALITY_MONITOR_LOADED:-}" == 1 ]]; then
 fi
 PADM_DOCKER_REALITY_MONITOR_LOADED=1
 readonly PADM_DOCKER_REALITY_MONITOR_STATE_VERSION=1
+readonly PADM_DOCKER_REALITY_MONITOR_INTERVAL_VERSION=1
 
 DOCKER_REALITY_MONITOR_SCHEDULE_HELD=0
 DOCKER_REALITY_MONITOR_POLICY_STAGE=
@@ -21,6 +22,29 @@ dockerRealityMonitorEnabled() {
     dockerRealityMonitorFileSafe "${policy}" || return 2
     [[ -e "${policy}" ]] || return 1
     [[ "$(<"${policy}")" == '1' ]] || return 2
+}
+
+dockerRealityMonitorIntervalValid() {
+    case "$1" in 5|10|15|30|60) return 0 ;; *) return 1 ;; esac
+}
+
+dockerRealityMonitorInterval() {
+    local file="${1}/data/reality-targets/monitor.interval" interval=5
+    dockerRealityMonitorFileSafe "${file}" || return 1
+    [[ ! -e "${file}" ]] || interval=$(<"${file}")
+    dockerRealityMonitorIntervalValid "${interval}" || return 1
+    printf '%s\n' "${interval}"
+}
+
+dockerRealityMonitorStatusLine() {
+    local root=$1 interval status=0
+    interval=$(dockerRealityMonitorInterval "${root}") || return 1
+    dockerRealityMonitorEnabled "${root}" || status=$?
+    case "${status}" in
+    0) printf '自动巡检已开启（每 %s 分钟）\n' "${interval}" ;;
+    1) printf '自动巡检已关闭（间隔 %s 分钟）\n' "${interval}" ;;
+    *) return 1 ;;
+    esac
 }
 
 dockerRealityMonitorScheduleInstall() {
@@ -40,10 +64,18 @@ dockerRealityMonitorScheduleRemove() {
 }
 
 dockerRealityMonitorBundleCheck() {
-    local root=$1 bundle=$2 status=0 module
+    local root=$1 bundle=$2 status=0 module interval
     dockerRealityMonitorEnabled "${root}" || status=$?
-    case "${status}" in 0) ;; 1) return 0 ;; *) return 1 ;; esac
+    case "${status}" in 0|1) ;; *) return 1 ;; esac
+    interval=$(dockerRealityMonitorInterval "${root}") || return 1
     module="${bundle}/docker/lib/reality-monitor.sh"
+    if [[ "${interval}" != 5 ]] &&
+        { [[ ! -f "${module}" || -L "${module}" ]] ||
+            ! grep -qxF "readonly PADM_DOCKER_REALITY_MONITOR_INTERVAL_VERSION=${PADM_DOCKER_REALITY_MONITOR_INTERVAL_VERSION}" "${module}"; }; then
+        dockerError '候选控制包不支持自定义 REALITY 巡检间隔，请先设为 5 分钟再重试'
+        return 1
+    fi
+    [[ "${status}" != 1 ]] || return 0
     if [[ -f "${module}" && ! -L "${module}" ]] &&
         grep -qxF "readonly PADM_DOCKER_REALITY_MONITOR_STATE_VERSION=${PADM_DOCKER_REALITY_MONITOR_STATE_VERSION}" "${module}"; then
         return 0
@@ -53,9 +85,11 @@ dockerRealityMonitorBundleCheck() {
 }
 
 dockerRealityMonitorRollbackBundleCheck() {
-    local root=$1 backup=$2 status=0 bundle
+    local root=$1 backup=$2 status=0 bundle interval
     dockerRealityMonitorEnabled "${root}" || status=$?
-    case "${status}" in 0) ;; 1) return 0 ;; *) return 1 ;; esac
+    case "${status}" in 0|1) ;; *) return 1 ;; esac
+    interval=$(dockerRealityMonitorInterval "${root}") || return 1
+    [[ "${status}:${interval}" != 1:5 ]] || return 0
     if [[ -e "${backup}/bundle.target" || -L "${backup}/bundle.target" ]]; then
         [[ -f "${backup}/bundle.target" && ! -L "${backup}/bundle.target" && -O "${backup}/bundle.target" ]] || return 1
         bundle=$(dockerBundlePathForTarget "$(<"${backup}/bundle.target")") || return 1
@@ -69,7 +103,8 @@ dockerRealityMonitorScheduleInterrupted() {
     local stage=${DOCKER_REALITY_MONITOR_POLICY_STAGE:-} policy=${DOCKER_REALITY_MONITOR_POLICY_FILE:-} root
     if [[ -n "${stage}" && "${DOCKER_REALITY_MONITOR_SCHEDULE_HELD:-0}" == 1 ]]; then
         if [[ -f "${stage}/previous" ]]; then
-            mv -fT -- "${stage}/previous" "${policy}" || return 1
+            cp -p -- "${stage}/previous" "${stage}/restore" &&
+                mv -fT -- "${stage}/restore" "${policy}" || return 1
         else
             rm -f -- "${policy}" || return 1
         fi
@@ -81,7 +116,18 @@ dockerRealityMonitorScheduleInterrupted() {
 }
 
 dockerRealityMonitorChangeSchedule() {
-    local root=$1 action=$2 directory="${1}/data/reality-targets" stage policy="${1}/data/reality-targets/monitor.enabled"
+    local root=$1 action=$2 interval=${3:-} directory="${1}/data/reality-targets" stage policy value schedule status=0
+    case "${action}" in
+    enable) policy="${directory}/monitor.enabled" value=1 schedule=install ;;
+    disable) policy="${directory}/monitor.enabled" value= schedule=remove ;;
+    interval)
+        dockerRealityMonitorIntervalValid "${interval}" || return 1
+        dockerRealityMonitorEnabled "${root}" || status=$?
+        case "${status}" in 0) schedule=install ;; 1) schedule= ;; *) return 1 ;; esac
+        policy="${directory}/monitor.interval" value=${interval}
+        ;;
+    *) return 1 ;;
+    esac
     dockerRealityMonitorFileSafe "${policy}" && mkdir -p -m 0700 -- "${directory}" || return 1
     stage=$(mktemp -d "${directory}/.monitor-policy.XXXXXX") || return 1
     if [[ -e "${policy}" ]] && ! cp -p -- "${policy}" "${stage}/previous"; then
@@ -90,23 +136,25 @@ dockerRealityMonitorChangeSchedule() {
     fi
     DOCKER_REALITY_MONITOR_POLICY_STAGE=${stage} DOCKER_REALITY_MONITOR_POLICY_FILE=${policy}
     DOCKER_REALITY_MONITOR_SCHEDULE_HELD=1
-    if [[ "${action}" == enable ]]; then
-        (umask 077; printf '1\n' >"${stage}/next") &&
-            dockerMaintenanceScheduleApply install reality-monitor &&
-            mv -fT -- "${stage}/next" "${policy}" || return 1
-    else
-        dockerMaintenanceScheduleApply remove reality-monitor && rm -f -- "${policy}" || return 1
+    local -a scheduleArgs=()
+    [[ -z "${interval}" ]] || scheduleArgs+=("${interval}")
+    if { [[ -z "${value}" ]] || (umask 077; printf '%s\n' "${value}" >"${stage}/next"); } &&
+        { [[ -z "${schedule}" ]] || dockerMaintenanceScheduleApply "${schedule}" reality-monitor "${scheduleArgs[@]}"; } &&
+        { if [[ -n "${value}" ]]; then mv -fT -- "${stage}/next" "${policy}"; else rm -f -- "${policy}"; fi; }; then
+        dockerMaintenanceScheduleCommit reality-monitor && dockerRealityMonitorScheduleInterrupted
+        return
     fi
-    dockerMaintenanceScheduleCommit reality-monitor && dockerRealityMonitorScheduleInterrupted
+    dockerRealityMonitorScheduleInterrupted || true
+    return 1
 }
 
 dockerRealityMonitorUninstall() {
     local root=$1 file
-    dockerMaintenanceScheduleApply remove reality-monitor || return 1
-    for file in monitor.enabled monitor.json; do
+    for file in monitor.enabled monitor.interval monitor.json; do
         dockerRealityMonitorFileSafe "${root}/data/reality-targets/${file}" || return 1
     done
-    rm -f -- "${root}/data/reality-targets/monitor.enabled" "${root}/data/reality-targets/monitor.json"
+    dockerMaintenanceScheduleApply remove reality-monitor || return 1
+    rm -f -- "${root}/data/reality-targets/"{monitor.enabled,monitor.interval,monitor.json}
 }
 
 dockerRealityMonitorReadState() {
@@ -676,8 +724,12 @@ dockerRealityMonitorRun() {
 
 dockerRealityMonitorCommand() {
     local action=${1:-status} root current status stateSnapshot enabled=false schedule='{"backend":"none","installed":false,"active":false}'
-    [[ "$#" -le 1 ]] || return "${PADM_DOCKER_RC_USAGE}"
-    case "${action}" in status|enable|disable|run) ;; *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
+    local interval
+    case "${action}" in
+    status|enable|disable|run) [[ "$#" -le 1 ]] || return "${PADM_DOCKER_RC_USAGE}" ;;
+    interval) [[ "$#" == 2 ]] && dockerRealityMonitorIntervalValid "$2" || return "${PADM_DOCKER_RC_USAGE}" ;;
+    *) return "${PADM_DOCKER_RC_USAGE}" ;;
+    esac
     dockerHostPreflight || return "${PADM_DOCKER_RC_HOST}"
     if [[ "${action}" == run ]]; then
         local PADM_DOCKER_LOCK_TIMEOUT=0
@@ -688,13 +740,16 @@ dockerRealityMonitorCommand() {
     dockerRealityMonitorEnabled "${root}" || status=$?
     case "${status}" in 0) enabled=true ;; 1) ;; *) return "${PADM_DOCKER_RC_STATE}" ;; esac
     case "${action}" in
+    status|enable|run) interval=$(dockerRealityMonitorInterval "${root}") || return "${PADM_DOCKER_RC_STATE}" ;;
+    esac
+    case "${action}" in
     status)
         stateSnapshot=$(dockerRealityMonitorReadState "${root}/data/reality-targets/monitor.json") || return 1
         if [[ "${enabled}" == true ]]; then
             schedule=$(dockerMaintenanceScheduleApply check reality-monitor) || return 1
         fi
-        jq --argjson enabled "${enabled}" --argjson schedule "${schedule}" \
-            '. + {enabled:$enabled,interval_minutes:5,schedule:$schedule} | .pending=(.pending != "") | del(.pending_at)' <<<"${stateSnapshot}"
+        jq --argjson enabled "${enabled}" --argjson interval "${interval}" --argjson schedule "${schedule}" \
+            '. + {enabled:$enabled,interval_minutes:$interval,schedule:$schedule} | .pending=(.pending != "") | del(.pending_at)' <<<"${stateSnapshot}"
         ;;
     enable)
         current=$(dockerSubscriptionSpecFile) &&
@@ -703,11 +758,15 @@ dockerRealityMonitorCommand() {
             return "${PADM_DOCKER_RC_STATE}"
         }
         dockerRealityMonitorChangeSchedule "${root}" enable || return "${PADM_DOCKER_RC_STATE}"
-        printf '已启用 REALITY 自动检测与切换，每 5 分钟检测一次\n'
+        printf '已启用 REALITY 自动检测与切换，每 %s 分钟检测一次\n' "${interval}"
         ;;
     disable)
         dockerRealityMonitorChangeSchedule "${root}" disable || return "${PADM_DOCKER_RC_STATE}"
         printf '已关闭 REALITY 自动检测与切换\n'
+        ;;
+    interval)
+        dockerRealityMonitorChangeSchedule "${root}" interval "$2" || return "${PADM_DOCKER_RC_STATE}"
+        printf 'REALITY 自动巡检间隔已设为 %s 分钟\n' "$2"
         ;;
     run)
         [[ "${enabled}" == true ]] || { printf 'REALITY 自动检测未启用\n'; return 0; }

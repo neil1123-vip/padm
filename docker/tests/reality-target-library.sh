@@ -16,6 +16,8 @@ unset PADM_REALITY_GEO_JOBS PADM_REALITY_SCANNER_JOBS PADM_REALITY_SCANNER_TIMEO
 # shellcheck source=/dev/null
 source "${ROOT}/docker/lib/bootstrap.sh"
 # shellcheck source=/dev/null
+source "${ROOT}/docker/lib/services.sh"
+# shellcheck source=/dev/null
 source "${ROOT}/docker/lib/reality-targets.sh"
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 dockerPrivateFileIsRestricted() { [[ "$(stat -c %a "$1")" == 600 ]]; }
@@ -214,6 +216,9 @@ dockerRealityTargetAction "${SPEC}" status >"${TEST_ROOT}/status"
 dockerRealityTargetAction "${SPEC}" blocked >"${TEST_ROOT}/blocked"
 [[ ! -e "${STATE}" ]] || fail '只读状态创建了持久库'
 grep -q vision "${TEST_ROOT}/status" && grep -q grpc "${TEST_ROOT}/status" || fail '入口状态遗漏'
+grep -qxF '自动巡检已关闭（间隔 5 分钟）' "${TEST_ROOT}/status" || fail '目标站状态缺少旧部署的巡检默认值'
+[[ "$(grep -cxF '  证书到期时间（缓存）：未知' "${TEST_ROOT}/status")" == 2 ]] || fail '无证书缓存时未显示未知'
+[[ ! -s "${EVENTS}" ]] || fail '读取目标状态时额外联网'
 grep -q nodejs.org "${TEST_ROOT}/blocked" || fail '黑名单不含原生风险候选'
 dockerRealityTargetAction "${SPEC}" validate
 [[ ! -e "${STATE}" ]] || fail 'validate 写入库'
@@ -253,6 +258,19 @@ grep -q 'REALITY 目标库刷新 0/25 并发：8 ' "${TEST_ROOT}/refresh" || fai
 awk -F'\t' '$1 == "pgxn.org:443" && $10 == "A" && $17 == "1893456000" { valid = 1 }
     $1 == "mirrors.lug.mtu.edu:443" && $10 == "A" && $17 == "unknown" { unknown = 1 }
     END { exit !(valid && unknown) }' "${STATE}/results.tsv" || fail '证书到期成功或失败未正确写入目标库'
+certificateEvents=$(sha256sum "${EVENTS}")
+CERT_SPEC="${TEST_ROOT}/certificate-spec.json"
+jq '.core.protocols |= map(.reality.target_host = "pgxn.org" | .reality.server_name = "pgxn.org")' \
+    "${SPEC}" >"${CERT_SPEC}"
+chmod 600 "${CERT_SPEC}"
+TZ=Pacific/Honolulu dockerRealityTargetAction "${CERT_SPEC}" status >"${TEST_ROOT}/status"
+[[ "$(grep -cxF '  证书到期时间（缓存）：2030-01-01 00:00 UTC' "${TEST_ROOT}/status")" == 2 ]] || fail '目标状态未显示 UTC 证书缓存'
+jq '.core.protocols[0].reality.server_name = "other.example.com" | .core.protocols[1].reality.target_port = 8443' \
+    "${CERT_SPEC}" >"${CERT_SPEC}.mismatch"
+chmod 600 "${CERT_SPEC}.mismatch"
+dockerRealityTargetAction "${CERT_SPEC}.mismatch" status >"${TEST_ROOT}/status"
+[[ "$(grep -cxF '  证书到期时间（缓存）：未知' "${TEST_ROOT}/status")" == 2 ]] || fail '目标状态误用了其他 SNI 或端口的证书'
+[[ "${certificateEvents}" == "$(sha256sum "${EVENTS}")" ]] || fail '读取缓存证书状态时额外联网'
 for port in 443 8443; do
     printf 'old.library.test:%s\t%s\n' "${port}" $'old.library.test\tOld\tscanner\tno\t192.0.2.2\tAS64500\tFixture Network\tsame_asn\tA\tyes\t4500\tyes\t1\tfixture\tLocation' >>"${STATE}/results.tsv"
 done

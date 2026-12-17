@@ -17,12 +17,13 @@ dockerMaintenanceScheduleRestore() {
     if [[ "${systemdReady}" == 1 ]]; then
         [[ ! -f "${unitDir}/padm-docker-${job}.timer" ]] ||
             systemctl disable --now "padm-docker-${job}.timer" >/dev/null 2>&1 || return 1
-        if [[ "${job}" != control-sync || "${keepService}" != 1 ]]; then
+        if [[ "${keepService}" != 1 ]]; then
             [[ ! -f "${unitDir}/padm-docker-${job}.service" ]] ||
                 systemctl stop "padm-docker-${job}.service" >/dev/null 2>&1 || return 1
         fi
     fi
     for file in "padm-docker-${job}.service" "padm-docker-${job}.timer"; do
+        [[ "${job}:${keepService}:${file##*.}" != reality-monitor:1:service ]] || continue
         if [[ -n "${recoveryRoot}" ]]; then
             python3 -B "${DOCKER_LIB_DIR}/recovery.py" transaction-unit-publish \
                 --root "${recoveryRoot}" --project "${PADM_DOCKER_PROJECT}" --job "${job}" \
@@ -219,13 +220,15 @@ dockerMaintenanceScheduleCommit() {
 }
 
 dockerMaintenanceScheduleApply() {
-    [[ "$#" -eq 2 ]] || return 1
+    [[ "$#" == 2 || ( "$#" == 3 && "$1" == install && "$2" == reality-monitor ) ]] || return 1
     local action=$1 job=$2 root cli bashPath sleepPath unitDir file fragment snapshot= cronText= cronLine cronLegacyLine line
     local marker cronMarker command calendar cronSchedule description timerDescription expected legacyExpected
     local controlLogService= controlLogTimer= dropIns= loaded= prefix= backend=none active=false
     local timeout=1800 timerOptions='RandomizedDelaySec=300' legacy=0 syncLegacy=0 keepService=0
     local systemdReady=0 cronReady=0 timerEnabled=0 timerActive=0 haveUnits=0 haveCron=0 recoverySnapshot=0
     local pendingDevice unitDevice
+    local newInterval interval installedTimer realityCronSuffix verifiedCronMarker= scheduleChanged=0
+    local -A realityCron=() realityCalendar=() realityTimerDescription=()
     local -a unitCheck=()
     case "${action}" in install|remove) ;; check) [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]] || return 1 ;; *) return 1 ;; esac
     case "${job}" in
@@ -277,16 +280,31 @@ dockerMaintenanceScheduleApply() {
     reality-monitor)
         marker='# padm-docker REALITY 自动检测'
         command='protocol target-monitor run'
-        calendar='*-*-* *:0/5:00'
-        cronSchedule='*/5 * * * *'
         description='padm Docker REALITY target monitoring'
-        timerDescription='Check padm Docker REALITY targets every five minutes'
         timerOptions='AccuracySec=1s'
         ;;
     *) return 1 ;;
     esac
     [[ -z "${DOCKER_MAINTENANCE_SNAPSHOT:-}" ]] || return 1
     root=$(dockerInstallRoot) || return 1
+    if [[ "${job}" == reality-monitor ]]; then
+        newInterval=${3:-5}
+        if [[ "${action}" != remove && "$#" == 2 ]]; then
+            newInterval=$(dockerRealityMonitorInterval "${root}") || return 1
+        fi
+        dockerRealityMonitorIntervalValid "${newInterval}" || return 1
+        for interval in 5 10 15 30; do
+            realityCalendar[${interval}]="*-*-* *:0/${interval}:00"
+            realityCron[${interval}]="*/${interval} * * * *"
+        done
+        realityCalendar[60]='*-*-* *:00:00' realityCron[60]='0 * * * *'
+        for interval in "${!realityCalendar[@]}"; do
+            realityTimerDescription[${interval}]="Check padm Docker REALITY targets every ${interval} minutes"
+        done
+        realityTimerDescription[5]='Check padm Docker REALITY targets every five minutes'
+        calendar=${realityCalendar[${newInterval}]} cronSchedule=${realityCron[${newInterval}]}
+        timerDescription=${realityTimerDescription[${newInterval}]}
+    fi
     cli="${PADM_DOCKER_BIN_DIR:-/usr/local/bin}/padm-docker"
     bashPath=$(command -v bash) || return 1
     if [[ "${job}" == control-sync ]]; then
@@ -347,13 +365,22 @@ EOF
     else
         cronLine="${cronSchedule} PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} ${command} ${cronMarker} root=${root}"
     fi
+    realityCronSuffix=${cronLine#"${cronSchedule}"}
     # 全部来源先确认归本部署所有，不能覆盖同名外部 unit 或其它 root 的任务。
     while IFS= read -r line; do
         [[ "${line}" == *"${cronMarker}"* ]] || continue
-        if [[ "${line}" != "${cronLine}" && "${line}" != "${cronLegacyLine:-}" ]]; then
-            return 1
+        if [[ "${job}" == reality-monitor ]]; then
+            # 中断可能先写入调度，再保存所选间隔。只接受本部署的完整档位模板。
+            for interval in "${!realityCron[@]}"; do
+                [[ "${line}" != "${realityCron[${interval}]}${realityCronSuffix}" ]] || break
+            done
+            [[ "${line}" == "${realityCron[${interval}]}${realityCronSuffix}" ]] || return 1
+            [[ "${line}" == "${cronLine}" && "${haveCron}" == 0 ]] || scheduleChanged=1
+            verifiedCronMarker=${cronMarker}
+        else
+            [[ "${line}" == "${cronLine}" || "${line}" == "${cronLegacyLine:-}" ]] || return 1
+            [[ "${line}" != "${cronLegacyLine:-}" ]] || syncLegacy=1
         fi
-        [[ "${line}" != "${cronLegacyLine:-}" ]] || syncLegacy=1
         haveCron=1
     done <<<"${cronText}"
     if [[ -e "${unitDir}" || -L "${unitDir}" ]]; then
@@ -376,11 +403,19 @@ EOF
                     expected=${controlLogService}
                     [[ "$(<"${unitDir}/${file}")" == "${expected}" ]] || return 1
                 else
-                    expected=${controlLogTimer}
-                    if [[ "$(<"${unitDir}/${file}")" != "${expected}" ]]; then
-                        if [[ "${job}" == control-sync ]]; then
+                    installedTimer=$(<"${unitDir}/${file}") || return 1
+                    if [[ "${installedTimer}" != "${controlLogTimer}" ]]; then
+                        if [[ "${job}" == reality-monitor ]]; then
+                            for interval in "${!realityCalendar[@]}"; do
+                                expected=${controlLogTimer/"OnCalendar=${calendar}"/"OnCalendar=${realityCalendar[${interval}]}"}
+                                expected=${expected/"Description=${timerDescription}"/"Description=${realityTimerDescription[${interval}]}"}
+                                [[ "${installedTimer}" != "${expected}" ]] || break
+                            done
+                            [[ "${installedTimer}" == "${expected}" ]] || return 1
+                            scheduleChanged=1
+                        elif [[ "${job}" == control-sync ]]; then
                             legacyExpected=${controlLogTimer/"OnCalendar=${calendar}"/'OnCalendar=*-*-* *:0/5:00'}
-                            [[ "$(<"${unitDir}/${file}")" == "${legacyExpected}" ]] || return 1
+                            [[ "${installedTimer}" == "${legacyExpected}" ]] || return 1
                             syncLegacy=1
                         else
                             return 1
@@ -491,7 +526,8 @@ EOF
             '{backend:$backend,installed:($backend != "none"),active:$active}'
         return $?
     fi
-    if [[ "${action}" == install && ( "${job}" == control-sync || "${job}" == reality-monitor ) && "${syncLegacy}" == 0 ]]; then
+    if [[ "${action}" == install && ( "${job}" == control-sync || "${job}" == reality-monitor ) &&
+        "${syncLegacy}" == 0 && "${scheduleChanged}" == 0 ]]; then
         # 同步提交和失败恢复均会重装调度；完整核验后的原任务不得停止自身。
         if [[ "${systemdReady}" == 1 && "${haveCron}" == 0 &&
             -f "${unitDir}/padm-docker-${job}.service" && -f "${unitDir}/padm-docker-${job}.timer" &&
@@ -501,9 +537,9 @@ EOF
     fi
     dockerManagedPathIsSafe "${root}" "${root}/locks" &&
         [[ -d "${root}/locks" && ! -L "${root}/locks" && -O "${root}/locks" ]] || return 1
-    # 同 backend 的受管 service 命令未变，迁移 timer 和失败恢复都不能终止当前同步。
-    if [[ "${action}" == install && "${job}" == control-sync && "${systemdReady}" == 1 &&
-        "${haveCron}" == 0 && -f "${unitDir}/padm-docker-control-sync.service" ]]; then
+    # 受管 service 命令未变，迁移 timer 和失败恢复都不能终止当前任务。
+    if [[ "${action}" == install && "${systemdReady}" == 1 && -f "${unitDir}/padm-docker-${job}.service" &&
+        ( "${job}" == reality-monitor || ( "${job}" == control-sync && "${haveCron}" == 0 ) ) ]]; then
         keepService=1
     fi
     if [[ ( "${job}" == traffic || "${job}" == geo || "${job}" == renewal ) && "${DOCKER_RECOVERY_STARTED:-0}" == 1 ]]; then
@@ -575,7 +611,9 @@ EOF
     fi
     if [[ "${haveCron}" == 1 ]]; then
         printf '%s\n' "${cronText}" | awk -v owned="${cronLine}" -v legacy="${cronLegacyLine:-}" \
-            '$0 != owned && ($0 != legacy || legacy == "")' | crontab - || exit 1
+            -v verifiedMarker="${verifiedCronMarker}" \
+            '$0 != owned && ($0 != legacy || legacy == "") && (verifiedMarker == "" || !index($0, verifiedMarker))' |
+            crontab - || exit 1
     fi
     if [[ "${action}" == install && "${systemdReady}" == 1 ]]; then
         if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
@@ -615,7 +653,8 @@ EOF
                     --kind "${file}" || exit 1
             done
         else
-            install -m 0644 "${snapshot}/new.service" "${unitDir}/padm-docker-${job}.service" &&
+            { [[ "${job}:${keepService}" == reality-monitor:1 ]] ||
+                install -m 0644 "${snapshot}/new.service" "${unitDir}/padm-docker-${job}.service"; } &&
                 install -m 0644 "${snapshot}/new.timer" "${unitDir}/padm-docker-${job}.timer" || exit 1
         fi
         systemctl daemon-reload &&
@@ -625,7 +664,9 @@ EOF
         [[ "${systemdReady}" == 0 || "${haveUnits}" == 0 ]] || systemctl daemon-reload || exit 1
         if [[ "${action}" == install ]]; then
             { printf '%s\n' "${cronText}" | awk -v owned="${cronLine}" -v legacy="${cronLegacyLine:-}" \
-                '$0 != owned && ($0 != legacy || legacy == "")'; printf '%s\n' "${cronLine}"; } | crontab - || exit 1
+                -v verifiedMarker="${verifiedCronMarker}" \
+                '$0 != owned && ($0 != legacy || legacy == "") && (verifiedMarker == "" || !index($0, verifiedMarker))'
+              printf '%s\n' "${cronLine}"; } | crontab - || exit 1
         fi
     fi
     ); then

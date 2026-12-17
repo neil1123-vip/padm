@@ -32,6 +32,9 @@ dockerRemoveManagedTree() { [[ "$2" == "$1/"* ]] && rm -rf -- "$2"; }
     dockerRealityMonitorChangeSchedule "${PADM_DOCKER_INSTALL_ROOT}" enable
     dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${ROOT}" || fail '当前 bundle 不支持监控状态'
     if dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}"; then fail '启用时允许切换到不支持监控的 bundle'; fi
+    mkdir -p -- "${TEST_ROOT}/old-bundle/docker/lib"
+    printf 'readonly PADM_DOCKER_REALITY_MONITOR_STATE_VERSION=1\n' >"${TEST_ROOT}/old-bundle/docker/lib/reality-monitor.sh"
+    dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/old-bundle" || fail '旧控制包未兼容 5 分钟巡检'
     dockerRealityMonitorEnabled "${PADM_DOCKER_INSTALL_ROOT}" || fail '启用没有保留私有登记'
     scheduleFailure=1
     if dockerRealityMonitorChangeSchedule "${PADM_DOCKER_INSTALL_ROOT}" disable; then fail '调度失败仍宣告关闭'; fi
@@ -49,6 +52,10 @@ dockerRemoveManagedTree() { [[ "$2" == "$1/"* ]] && rm -rf -- "$2"; }
     cronFile="${TEST_ROOT}/scheduled-cron"
     printf '%s\n' '7 4 * * * /bin/true # external' >"${cronFile}"
     systemd=1
+    timer="${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.timer"
+    service="${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.service"
+    dockerHostPreflight() { :; }
+    dockerLockInstalledDeployment() { :; }
     systemctl() {
         case "$1" in
         show-environment) [[ "${systemd}" == 1 ]] ;;
@@ -58,7 +65,14 @@ dockerRemoveManagedTree() { [[ "$2" == "$1/"* ]] && rm -rf -- "$2"; }
             fi
             ;;
         is-enabled|is-active) [[ -f "${PADM_DOCKER_SYSTEMD_DIR}/${*: -1}" ]] ;;
-        enable|disable|daemon-reload|stop|start) return 0 ;;
+        enable)
+            if [[ -f "${TEST_ROOT}/timer-fail" ]]; then
+                rm -- "${TEST_ROOT}/timer-fail"
+                return 1
+            fi
+            ;;
+        stop) touch "${TEST_ROOT}/service-stopped" ;;
+        disable|daemon-reload|start) return 0 ;;
         *) fail "意外的 systemctl 调用: $*" ;;
         esac
     }
@@ -66,19 +80,98 @@ dockerRemoveManagedTree() { [[ "$2" == "$1/"* ]] && rm -rf -- "$2"; }
     dockerTrafficReadCrontab() { cat -- "${cronFile}"; }
     pgrep() { [[ "$*" == '-x cron' ]]; }
     dockerMaintenanceScheduleApply install reality-monitor
-    grep -qxF 'OnCalendar=*-*-* *:0/5:00' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.timer" || fail 'systemd 调度周期错误'
+    grep -qxF 'OnCalendar=*-*-* *:0/5:00' "${timer}" || fail 'systemd 调度周期错误'
     grep -qxE 'ExecStart=.* padm-docker protocol target-monitor run|ExecStart=.*/padm-docker protocol target-monitor run' \
-        "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.service" || fail 'systemd 执行入口错误'
-    printf '\n# external override\n' >>"${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.service"
+        "${service}" || fail 'systemd 执行入口错误'
+    cp -- "${timer}" "${TEST_ROOT}/timer-five"
+    invalidStatus=0
+    dockerRealityMonitorCommand interval 25 || invalidStatus=$?
+    [[ "${invalidStatus}" == "${PADM_DOCKER_RC_USAGE}" ]] || fail '接受了不受支持的巡检间隔'
+    dockerRealityMonitorCommand interval 15
+    [[ "$(<"${STATE}/monitor.interval")" == 15 ]] &&
+        grep -qxF 'OnCalendar=*-*-* *:0/15:00' "${timer}" || fail 'systemd 换档未同步策略和 timer'
+    dockerRealityMonitorCommand status | jq -e '.enabled and .interval_minutes==15 and .schedule.backend=="systemd"' >/dev/null ||
+        fail '状态未报告实时的 systemd 巡检间隔'
+    if dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/old-bundle"; then
+        fail '启用定制档时允许切换到旧控制包'
+    fi
+    cp -- "${timer}" "${TEST_ROOT}/timer-fifteen"
+    touch "${TEST_ROOT}/timer-fail"
+    if dockerRealityMonitorCommand interval 30; then fail 'timer 启用失败仍宣告换档成功'; fi
+    [[ "$(<"${STATE}/monitor.interval")" == 15 ]] && cmp -s "${timer}" "${TEST_ROOT}/timer-fifteen" ||
+        fail '换档失败没有恢复旧设置及 timer'
+    cp -- "${TEST_ROOT}/timer-five" "${timer}"
+    dockerRealityMonitorScheduleInstall
+    cmp -s "${timer}" "${TEST_ROOT}/timer-fifteen" || fail '旧版重新启用的精确 5 分钟 timer 未迁移'
+    # 模拟已经写入新 timer、尚未保存间隔的中断窗口。
+    sed -e 's/:0\/15:00/:0\/10:00/' -e 's/every 15 minutes/every 10 minutes/' \
+        "${TEST_ROOT}/timer-fifteen" >"${timer}"
+    dockerRealityMonitorCommand interval 15
+    cmp -s "${timer}" "${TEST_ROOT}/timer-fifteen" || fail '中断后无法用已保存的档位恢复 timer'
+    [[ ! -e "${TEST_ROOT}/service-stopped" ]] || fail '换档时无故终止了巡检 service'
+    sed 's/^AccuracySec=1s$/AccuracySec=4s/' "${TEST_ROOT}/timer-fifteen" >"${timer}"
+    if dockerMaintenanceScheduleApply install reality-monitor; then fail '改写过的 timer 被覆盖'; fi
+    cp -- "${TEST_ROOT}/timer-fifteen" "${timer}"
+    printf '\n# external override\n' >>"${service}"
     if dockerMaintenanceScheduleApply remove reality-monitor; then fail '改写过的 unit 被删除'; fi
-    sed -i '$d' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.service"
-    dockerMaintenanceScheduleApply remove reality-monitor
-    [[ ! -e "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-reality-monitor.timer" ]] || fail 'systemd 调度未移除'
+    sed -i '$d' "${service}"
+    dockerRealityMonitorCommand disable
+    [[ ! -e "${timer}" && "$(<"${STATE}/monitor.interval")" == 15 ]] || fail '关闭后未移除 timer 或丢失所选档位'
+    mkdir -p -- "${TEST_ROOT}/rollback"
+    printf 'old-bundle\n' >"${TEST_ROOT}/rollback/bundle.target"
+    dockerBundlePathForTarget() { [[ "$1" == old-bundle ]] && printf '%s\n' "${TEST_ROOT}/old-bundle"; }
+    if dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/old-bundle" ||
+        dockerRealityMonitorRollbackBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/rollback"; then
+        fail '关闭后仍保留自定义档位时允许切换到旧控制包'
+    fi
+    dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${ROOT}" || fail '新版控制包不能保留已关闭的自定义档位'
+    dockerRealityMonitorCommand interval 5
+    dockerRealityMonitorBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/old-bundle" &&
+        dockerRealityMonitorRollbackBundleCheck "${PADM_DOCKER_INSTALL_ROOT}" "${TEST_ROOT}/rollback" || fail '关闭并设回 5 分钟后不能切换到旧控制包'
     systemd=0
-    dockerMaintenanceScheduleApply install reality-monitor
-    grep -q '^\*/5 \* \* \* \* .* protocol target-monitor run # padm-docker REALITY 自动检测' "${cronFile}" || fail 'cron 备用调度周期或命令错误'
-    dockerMaintenanceScheduleApply remove reality-monitor
+    dockerRealityMonitorCommand interval 30
+    dockerRealityMonitorCommand status | jq -e '(.enabled|not) and .interval_minutes==30 and .schedule.backend=="none"' >/dev/null ||
+        fail '关闭时换档未保存，或创建了巡检任务'
+    dockerRealityMonitorChangeSchedule "${PADM_DOCKER_INSTALL_ROOT}" enable
+    grep -q '^\*/30 \* \* \* \* .* protocol target-monitor run # padm-docker REALITY 自动检测' "${cronFile}" ||
+        fail '重新启用未使用所选间隔或 cron 命令错误'
+    dockerRealityMonitorCommand interval 60
+    [[ "$(<"${STATE}/monitor.interval")" == 60 ]] && grep -q '^0 \* \* \* \* .* protocol target-monitor run' "${cronFile}" ||
+        fail '60 分钟未转换成每小时整点 cron'
+    cp -- "${cronFile}" "${TEST_ROOT}/cron-hourly"
+    sed 's/^0 /\*\/5 /' "${TEST_ROOT}/cron-hourly" >"${cronFile}"
+    dockerRealityMonitorScheduleInstall
+    cmp -s "${cronFile}" "${TEST_ROOT}/cron-hourly" || fail '旧版重新启用的精确 5 分钟 cron 未迁移'
+    mv() {
+        if [[ "${*: -2:1}" == */next && "${*: -1}" == "${STATE}/monitor.interval" ]]; then return 1; fi
+        command mv "$@"
+    }
+    if dockerRealityMonitorCommand interval 10; then fail '策略发布失败仍宣告 cron 换档成功'; fi
+    [[ "$(<"${STATE}/monitor.interval")" == 60 ]] && cmp -s "${cronFile}" "${TEST_ROOT}/cron-hourly" ||
+        fail '策略发布失败未恢复旧值和原 crontab'
+    # 较旧的策略不能阻止停止精确匹配本部署的其他档位。
+    sed 's/^0 /\*\/30 /' "${TEST_ROOT}/cron-hourly" >"${cronFile}"
+    dockerRealityMonitorCommand disable
     [[ "$(<"${cronFile}")" == '7 4 * * * /bin/true # external' ]] || fail '移除失败或覆盖外部任务'
+    [[ "$(<"${STATE}/monitor.interval")" == 60 ]] || fail '移除中断留下的 cron 时丢失所选档位'
+    unset -f mv
+    intervalFile="${STATE}/monitor.interval"
+    dockerRealityMonitorChangeSchedule "${PADM_DOCKER_INSTALL_ROOT}" enable
+    printf 'invalid\n' >"${intervalFile}"
+    dockerRealityMonitorCommand disable
+    [[ "$(<"${intervalFile}")" == invalid && "$(<"${cronFile}")" == '7 4 * * * /bin/true # external' ]] ||
+        fail '格式异常的间隔阻止关闭巡检或被关闭操作改写'
+    dockerRealityMonitorCommand interval 15
+    [[ "$(<"${intervalFile}")" == 15 ]] || fail '安全的间隔文件格式异常后不能通过指定档位修复'
+    dockerRealityMonitorChangeSchedule "${PADM_DOCKER_INSTALL_ROOT}" enable
+    mv -- "${intervalFile}" "${TEST_ROOT}/saved-interval"
+    ln -s -- "${TEST_ROOT}/saved-interval" "${intervalFile}"
+    if dockerRealityMonitorCommand interval 30; then fail '换档没有拒绝间隔文件符号链接'; fi
+    dockerRealityMonitorCommand disable
+    [[ -L "${intervalFile}" && "$(<"${TEST_ROOT}/saved-interval")" == 15 &&
+        "$(<"${cronFile}")" == '7 4 * * * /bin/true # external' ]] || fail '关闭未清除调度或改动了符号链接指向的文件'
+    rm -- "${STATE}/monitor.interval"
+    (umask 077; printf '1\n' >"${STATE}/monitor.enabled")
 )
 
 SPEC="${PADM_DOCKER_INSTALL_ROOT}/config/spec.json"

@@ -455,6 +455,26 @@ realityTargetCachedNetworkSummary() {
     esac
 }
 
+formatRealityTargetCertificateExpiry() {
+    local expiry=$1 format=${2:-'+%F UTC'}
+    if [[ "${expiry}" =~ ^[0-9]+$ ]] && date -u -d "@${expiry}" "${format}" 2>/dev/null; then
+        return 0
+    fi
+    printf '未知\n'
+}
+
+realityTargetCachedCertificateExpirySummary() {
+    local target=${1:-} sni=${2:-} resultsFile expiry=
+    if [[ -n "${target}" && -n "${sni}" ]] &&
+        resultsFile=$(realityTargetManagedResultsFile) && [[ -f "${resultsFile}" ]]; then
+        expiry=$(REALITY_CACHE_TARGET="${target}" REALITY_CACHE_SNI="${sni}" awk -F'\t' '
+          $1 == ENVIRON["REALITY_CACHE_TARGET"] && $2 == ENVIRON["REALITY_CACHE_SNI"] {expiry=$17}
+          END {print expiry}
+        ' "${resultsFile}" 2>/dev/null) || expiry=
+    fi
+    formatRealityTargetCertificateExpiry "${expiry}" '+%F %H:%M UTC'
+}
+
 formatRealityTargetResultLine() {
     local target=$1
     local sni=$2
@@ -3351,10 +3371,7 @@ showRealityTargetScanResults() {
             line=${filteredResults[itemIndex]}
             IFS=$'\x1f' read -r target sni _name category _cdnRisk ip asn asOrg networkMatch score pqc certLength _tls13 checkedAt _note location certNotAfter cityKey _extra <<<"${line//$'\t'/$'\x1f'}"
             checkedTime=$(date -d "@${checkedAt}" '+%F %H:%M' 2>/dev/null) || checkedTime=未知
-            expiryTime=未知
-            if [[ "${certNotAfter}" =~ ^[0-9]+$ ]]; then
-                expiryTime=$(date -u -d "@${certNotAfter}" '+%F UTC' 2>/dev/null) || expiryTime=未知
-            fi
+            expiryTime=$(formatRealityTargetCertificateExpiry "${certNotAfter}")
             certSize=未知
             [[ "${certLength}" =~ ^[0-9]+$ ]] && certSize="${certLength}B"
             targetHost=${target%:*}

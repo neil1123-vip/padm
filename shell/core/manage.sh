@@ -3224,6 +3224,7 @@ initRandomSalt() {
 
 manageRealityTarget() {
     local currentTarget selectTargetMenu targetInput sniInput targetAsnSummary networkMatchSummary refreshChoice
+    local certificateExpirySummary
     local stateReady=${1:-false} refreshTargetState=true
     if [[ "${stateReady}" == true ]]; then
         refreshTargetState=false
@@ -3238,17 +3239,21 @@ manageRealityTarget() {
             currentTarget=$(formatRealityTarget "${realityTargetHost}" "${realityTargetPort:-443}")
             targetAsnSummary=$(realityTargetCachedAsnSummary "${currentTarget}")
             networkMatchSummary=$(realityTargetCachedNetworkSummary "${currentTarget}")
+            certificateExpirySummary=$(realityTargetCachedCertificateExpirySummary "${currentTarget}" "${realitySNI:-}")
         else
             currentTarget="未读取到"
             targetAsnSummary="未读取到目标站"
             networkMatchSummary="未读取到目标站"
+            certificateExpirySummary=未知
         fi
 
         echoContent title "\n┌─ REALITY 目标站管理 ───────────────────────────────"
         menuLine "当前目标：${currentTarget}"
         menuLine "当前 SNI：${realitySNI:-未知}"
+        menuLine "证书到期时间（缓存）：${certificateExpirySummary}"
         menuLine "目标 ASN（缓存）：${targetAsnSummary}"
         menuLine "网络关系（缓存）：${networkMatchSummary}"
+        menuLine "$(realityMonitorStatusLine)"
         showRealityTargetPqcSummary || true
         menuItem 1 "检测当前目标" "复测 TLS/PQC、证书链、ASN 和网络关系"
         menuItem 2 "刷新目标库" "复测已有目标或推荐候选，更新评级"

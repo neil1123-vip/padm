@@ -388,6 +388,10 @@ runTargetsDriver() {
         targetReply 'Reality 目标站后续操作' $'2\n'
         targetReply '加入黑名单的 Reality 入口 ID（0 返回）' $'\n'
         targetReply '确认将该入口当前目标加入黑名单？[y/N]' $'y\n'
+        targetReply 'Docker Reality 目标站' $'8\n'
+        targetReply 'REALITY 自动检测与切换' $'4\n'
+        targetReply '请选择巡检间隔（0 返回）' $'5\n'
+        targetReply 'REALITY 自动检测与切换' $'0\n'
         ;;
     cancel)
         targetReply 'Docker Reality 目标站' $'1\n'
@@ -410,7 +414,9 @@ runTargetsDriver() {
         targetReply '请选择刷新范围 [1]' $'0\n'
         targetReply 'Docker Reality 目标站' $'8\n'
         targetReply 'REALITY 自动检测与切换' $'1\n'
-        targetReply '确认启用？[y/N]' $'n\n'
+        targetReply '每 5 分钟检查，目标失效时自动切换，必要时更新 SNI 和订阅。确认启用？[y/N]' $'n\n'
+        targetReply 'REALITY 自动检测与切换' $'4\n'
+        targetReply '请选择巡检间隔（0 返回）' $'0\n'
         targetReply 'REALITY 自动检测与切换' $'0\n'
         targetReply 'Docker Reality 目标站' $'99\n'
         targetReply 'Docker Reality 目标站' $'r\n'
@@ -3558,7 +3564,10 @@ DOCKER_BUNDLE_SOURCE_ROOT="${PROJECT_ROOT}"
 # 状态和协议查询仅使用下方夹具，不重复加载整套业务依赖。
 case "${1:-}" in
 status|protocol) ;;
-*) source "${PROJECT_ROOT}/docker/lib/services.sh" ;;
+*)
+    [[ "${1:-}" != menu ]] || source "${PROJECT_ROOT}/docker/lib/bootstrap.sh"
+    source "${PROJECT_ROOT}/docker/lib/services.sh"
+    ;;
 esac
 source "${PROJECT_ROOT}/docker/lib/setup.sh"
 source "${PROJECT_ROOT}/shell/core/locale.sh"
@@ -3600,8 +3609,7 @@ dockerEditCommand() {
     recordAction edit "$@"
     [[ "${1:-}" != --tls-migrate ]] || return "${TLS_MIGRATE_STATUS:-0}"
 }
-PADM_DOCKER_RC_STATE=15
-PADM_DOCKER_RC_USAGE=2
+: "${PADM_DOCKER_RC_STATE:=15}" "${PADM_DOCKER_RC_USAGE:=2}"
 if [[ "${SOURCE_INPUT_CHECK:-0}" == 1 && "${1:-}" != source-input-menu ]]; then
     recordAction "$@"
     [[ -t 0 ]] || exit 19
@@ -6333,6 +6341,7 @@ for targetLabel in '1. 检测当前目标' '2. 刷新目标库' '3. 扫描指定
     grep -Fq "${targetLabel}" "${CONTROL_LOG}" || fail "missing target menu item: ${targetLabel}"
 done
 expectedTargets=$'protocol list\nprotocol check-target entry-fixture\nprotocol select-target entry-fixture\ntarget-input select-target 0\nprotocol select-target entry-fixture\ntarget-input select-target selected\nprotocol refresh-targets recommended\nprotocol refresh-targets recommended_only\nprotocol scan-targets\ntarget-input scan-targets scan\nprotocol scan-targets-asn\ntarget-input scan-targets-asn scan-asn\nprotocol select-target entry-secondary\ntarget-input select-target selected-secondary\nedit --reality-target entry-fixture target.example.com 443 target.example.com\nedit --reality-target entry-secondary alt.example.com 8443 edge.example.net\nprotocol blocked-targets\nprotocol check-target\nprotocol targets entry-secondary\nprotocol check-target entry-secondary\nprotocol targets entry-secondary\nprotocol block-current-target entry-secondary'
+expectedTargets+=$'\nprotocol target-monitor status\nprotocol target-monitor interval 60\nprotocol target-monitor status'
 [[ "$(grep -v '^protocol target-status$' "${TLS_WIZARD_ACTIONS}")" == "${expectedTargets}" ]] ||
     fail 'target menu dispatched incorrect actions, listener, refresh scope or host/SNI'
 ! grep -Fq '操作失败，退出码: 3' "${CONTROL_LOG}" || fail '目标库返回被误报为操作失败'
@@ -6344,7 +6353,7 @@ for targetCase in cancel eof failed int term; do
     runPty "targets-${targetCase}" targets "${targetCase}" "${TLS_WIZARD_CLI}" menu
     expectedTargets='protocol list'
     case "${targetCase}" in
-    cancel) expectedTargets+=$'\nprotocol target-monitor status\nprotocol target-monitor status' ;;
+    cancel) expectedTargets+=$'\nprotocol target-monitor status\nprotocol target-monitor status\nprotocol target-monitor status' ;;
     failed|int|term) expectedTargets+=$'\nprotocol check-target entry-fixture' ;;
     esac
     [[ "$(grep -v '^protocol target-status$' "${TLS_WIZARD_ACTIONS}")" == "${expectedTargets}" ]] ||

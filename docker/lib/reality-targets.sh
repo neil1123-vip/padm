@@ -364,6 +364,7 @@ dockerRealityTargetAction() (
             pqc=未检测
             [[ -z "${cached}" ]] || pqc="rank=$(realityTargetResultField "${cached}" 10) X25519MLKEM768=$(realityTargetResultField "${cached}" 11) TLS1.3=$(realityTargetResultField "${cached}" 13)"
             dockerTargetPrintSafe "${id}  target=${target}  SNI=${sni}"
+            dockerTargetPrintSafe "  证书到期时间（缓存）：$(realityTargetCachedCertificateExpirySummary "${target}" "${sni}")"
             core=$(jq -r --arg id "${id}" '.core.protocols[] | select(.listener_id == $id) | .core' "${specFile}") || return 1
             mldsa=未配置
             if [[ "${core}" == xray && -f "${root}/config/xray/config.json" && ! -L "${root}/config/xray/config.json" ]]; then
@@ -379,7 +380,11 @@ dockerRealityTargetAction() (
         [(.listener_id // (.id | tostring)), .reality.target_host, (.reality.target_port | tostring), .reality.server_name]] |
         if length == 0 then "" else .[] | @tsv end' "${specFile}") || return 1
     case "${action}" in
-    status) [[ -z "${records}" ]] || dockerTargetStatus; return 0 ;;
+    status)
+        dockerRealityMonitorStatusLine "${root}" || printf '自动巡检状态读取失败\n'
+        [[ -z "${records}" ]] || dockerTargetStatus
+        return 0
+        ;;
     blocked) showRealityTargetBlockedCandidates; return 0 ;;
     library) showRealityTargetScanResults "${1:-all}" once "${2:-1}"; return $? ;;
     monitor)

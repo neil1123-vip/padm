@@ -1028,19 +1028,29 @@ dockerMenuRealityTargets() {
 }
 
 dockerMenuRealityMonitor() {
-    local choice confirm
+    local choice confirm interval root
+    local -a intervals=(5 10 15 30 60)
+    root=$(dockerInstallRoot) || return 1
     while :; do
         dockerMenuHeader 'REALITY 自动检测与切换'
         dockerMenuRun protocol target-monitor status || true
-        dockerMenuOptions '1. 启用自动检测与切换' '2. 关闭自动检测与切换' '3. 立即检测' '0. 返回'
+        dockerMenuOptions '1. 启用自动检测与切换' '2. 关闭自动检测与切换' '3. 立即检测' '4. 设置巡检间隔' '0. 返回'
         dockerSetupReadChoice choice '请选择编号（0 返回）: ' || return 0
         case "${choice}" in
         1)
-            dockerSetupRead confirm '每 5 分钟检查，目标失效时自动切换，必要时更新 SNI 和订阅。确认启用？[y/N]: ' n || continue
+            interval=$(dockerRealityMonitorInterval "${root}") || continue
+            dockerSetupRead confirm "每 ${interval} 分钟检查，目标失效时自动切换，必要时更新 SNI 和订阅。确认启用？[y/N]: " n || continue
             case "${confirm}" in y|Y|yes|YES) dockerMenuRun protocol target-monitor enable || true ;; esac
             ;;
         2) dockerMenuRun protocol target-monitor disable || true ;;
         3) dockerMenuRun protocol target-monitor run || true ;;
+        4)
+            dockerMenuOptions '1. 5 分钟' '2. 10 分钟' '3. 15 分钟' '4. 30 分钟' '5. 60 分钟' '0. 返回'
+            dockerSetupReadChoice choice '请选择巡检间隔（0 返回）: ' || continue
+            if [[ "${choice}" =~ ^[1-5]$ ]]; then
+                dockerMenuRun protocol target-monitor interval "${intervals[choice-1]}" || true
+            fi
+            ;;
         *) return 0 ;;
         esac
     done

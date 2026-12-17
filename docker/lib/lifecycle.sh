@@ -186,6 +186,7 @@ dockerUsage() {
   padm-docker edit --alpn <入口 ID> <h2,http/1.1|http/1.1,h2|http/1.1> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker protocol list
   padm-docker protocol target-monitor <status|enable|disable|run>
+  padm-docker protocol target-monitor interval <5|10|15|30|60>
   padm-docker protocol links [入口 ID]
   padm-docker protocol xhttp-status [入口 ID]
   padm-docker protocol encryption-status [入口 ID]

@@ -23,40 +23,90 @@ realityMonitorEnabled() {
     [[ "$(<"${directory}/enabled")" == 1 ]] || return 2
 }
 
-setRealityMonitorEnabled() (
-    local action=$1 directory current next entry installScript stage status=0
-    [[ "${action}" == true || "${action}" == false ]] || return 1
+realityMonitorIntervalValid() {
+    case "$1" in 5|10|15|30|60) return 0 ;; *) return 1 ;; esac
+}
+
+realityMonitorInterval() {
+    local directory=$1 interval=5
+    realityMonitorStateDirectorySafe "${directory}" && realityMonitorStateFileSafe "${directory}/interval" || return 1
+    if [[ -e "${directory}/interval" ]]; then
+        interval=$(<"${directory}/interval")
+    fi
+    realityMonitorIntervalValid "${interval}" && printf '%s\n' "${interval}"
+}
+
+realityMonitorStatusLine() {
+    local directory interval enabled=0 statusText intervalText=间隔异常
+    if ! directory=$(realityMonitorStateDirectory); then
+        printf '自动巡检：状态异常\n'
+        return
+    fi
+    realityMonitorEnabled "${directory}" || enabled=$?
+    interval=$(realityMonitorInterval "${directory}") || interval=
+    case "${enabled}" in
+    0) statusText=已开启; [[ -z "${interval}" ]] || intervalText="每 ${interval} 分钟" ;;
+    1) statusText=已关闭; [[ -z "${interval}" ]] || intervalText="间隔 ${interval} 分钟" ;;
+    *) printf '自动巡检：状态异常\n'; return ;;
+    esac
+    printf '自动巡检：%s（%s）\n' "${statusText}" "${intervalText}"
+}
+
+setRealityMonitorSchedule() (
+    local action=$1 requested=${2:-} directory current= next= installed minute installScript stage= status=0
+    local policy=enabled value=1 interval enabled=0
+    case "${action}" in
+    enable|disable) ;;
+    interval) realityMonitorIntervalValid "${requested}" || return 1 ;;
+    *) return 1 ;;
+    esac
     directory=$(realityMonitorStateDirectory) || return 1
-    installScript=$(padmResolveManagedAbsolutePath "${PADM_INSTALL_DIR:-/etc/padm}/install.sh") || return 1
-    [[ "${installScript}" =~ ^/[A-Za-z0-9_./-]+$ ]] || return 1
-    [[ "${action}" == false || -x "${installScript}" ]] || return 1
     realityMonitorStateDirectorySafe "${directory}" && (umask 077; mkdir -p -- "${directory}") &&
-        realityMonitorStateFileSafe "${directory}/lock" && realityMonitorStateFileSafe "${directory}/enabled" || return 1
+        realityMonitorStateFileSafe "${directory}/lock" || return 1
     umask 077
     exec 9>>"${directory}/lock" && flock -w 5 9 || return 1
-    current=$(readUserCrontabContent) || return 1
-    next=$(awk -v script="${installScript}" '
-      /^#/ || !($6 == script && $7 == "RealityMonitor" && ($8 == "" || $8 == ">/dev/null")) {print}
-    ' <<<"${current}") || return 1
-    stage=
-    if [[ "${action}" == true ]]; then
-        entry="*/5 * * * * ${installScript} RealityMonitor >/dev/null"
-        next=${next:+${next}$'\n'}${entry}
-        padmCreateTempPath stage "${directory}/.enabled.XXXXXX" || return 1
-        if ! printf '1\n' >"${stage}"; then
+    realityMonitorEnabled "${directory}" || enabled=$?
+    [[ "${enabled}" != 2 ]] || return 1
+    case "${action}" in
+    enable) interval=$(realityMonitorInterval "${directory}") || return 1 ;;
+    interval)
+        realityMonitorStateFileSafe "${directory}/interval" || return 1
+        policy=interval value=${requested} interval=${requested}
+        ;;
+    esac
+    if [[ "${action}" != interval || "${enabled}" == 0 ]]; then
+        installScript=$(padmResolveManagedAbsolutePath "${PADM_INSTALL_DIR:-/etc/padm}/install.sh") || return 1
+        [[ "${installScript}" =~ ^/[A-Za-z0-9_./-]+$ ]] || return 1
+        [[ "${action}" == disable || -x "${installScript}" ]] || return 1
+        current=$(readUserCrontabContent) || return 1
+        next=$(awk -v script="${installScript}" '
+          /^#/ || !($6 == script && $7 == "RealityMonitor" && ($8 == "" || $8 == ">/dev/null")) {print}
+        ' <<<"${current}") || return 1
+        if [[ "${action}" != disable ]]; then
+            minute="*/${interval}"
+            [[ "${interval}" != 60 ]] || minute=0
+            next=${next:+${next}$'\n'}"${minute} * * * * ${installScript} RealityMonitor >/dev/null"
+        fi
+    fi
+    if [[ "${action}" != disable ]]; then
+        padmCreateTempPath stage "${directory}/.${policy}.XXXXXX" || return 1
+        if ! printf '%s\n' "${value}" >"${stage}"; then
             padmRemoveCleanupPath "${stage}"
             return 1
         fi
     fi
     if [[ "${current}" != "${next}" ]] && ! installUserCrontabContent "${next}"; then
         [[ -z "${stage}" ]] || padmRemoveCleanupPath "${stage}"
+        if ! installed=$(readUserCrontabContent) || [[ "${installed}" != "${current}" ]]; then
+            installUserCrontabContent "${current}" || printf '恢复原 REALITY 巡检计划失败\n' >&2
+        fi
         return 1
     fi
-    if [[ "${action}" == true ]]; then
-        mv -fT -- "${stage}" "${directory}/enabled" || status=1
-        padmRemoveCleanupPath "${stage}"
+    if [[ "${action}" == disable ]]; then
+        rm -f -- "${directory}/${policy}" || status=1
     else
-        rm -f -- "${directory}/enabled" || status=1
+        mv -fT -- "${stage}" "${directory}/${policy}" || status=1
+        padmRemoveCleanupPath "${stage}"
     fi
     if (( status != 0 )) && [[ "${current}" != "${next}" ]]; then
         installUserCrontabContent "${current}" || return 1
@@ -586,7 +636,8 @@ runRealityMonitor() (
 )
 
 showRealityMonitorMenu() {
-    local directory enabled=false applying=false status=0 choice state checked result
+    local directory enabled=false applying=false status=0 choice state checked result interval
+    local -a intervals=(5 10 15 30 60)
     directory=$(realityMonitorStateDirectory) || return 1
     realityMonitorEnabled "${directory}" || status=$?
     case "${status}" in 0) enabled=true ;; 1) ;; *) errorCard "REALITY 巡检状态文件异常"; return 1 ;; esac
@@ -609,16 +660,16 @@ showRealityMonitorMenu() {
     *) result="自动恢复失败" ;;
     esac
     echoContent title "\n┌─ REALITY 自动巡检 ───────────────────────────────"
+    menuLine "$(realityMonitorStatusLine)"
     if [[ "${enabled}" == true ]]; then
-        menuLine "已启用，每 5 分钟检测"
         menuItem 1 "关闭自动巡检" "移除计划任务"
     else
-        menuLine "已关闭"
         menuItem 1 "启用自动巡检" "目标失效时优先用现有目标库，恢复失败再刷新"
     fi
     if [[ "${applying}" == true ]]; then
         menuItem 2 "恢复未完成切换" "使用本轮备份恢复旧配置"
     fi
+    menuItem 3 "设置巡检间隔"
     menuLine "切换时优先保留当前 SNI，必要时更新 SNI 和订阅"
     menuLine "最近检查：${checked} | ${result}"
     menuReturnItem 0 "返回目标站管理"
@@ -629,12 +680,30 @@ showRealityMonitorMenu() {
         successCard "已恢复中断前的配置"
         return 0
     fi
+    if [[ "${choice}" == 3 ]]; then
+        local index
+        echoContent title "\n┌─ 设置 REALITY 巡检间隔 ───────────────────────────"
+        for index in "${!intervals[@]}"; do
+            menuItem "$((index + 1))" "${intervals[index]} 分钟"
+        done
+        menuReturnItem 0 "返回目标站管理"
+        menuClose
+        menuReadChoice reality_monitor_interval "请选择巡检间隔：" choice true || return 0
+        case "${choice}" in
+        0) return 0 ;;
+        1|2|3|4|5) interval=${intervals[choice-1]} ;;
+        *) errorCard "巡检间隔选择错误"; return 1 ;;
+        esac
+        setRealityMonitorSchedule interval "${interval}" || { errorCard "设置 REALITY 巡检间隔失败"; return 1; }
+        successCard "已将 REALITY 巡检间隔设为 ${interval} 分钟"
+        return 0
+    fi
     [[ "${choice}" == 1 ]] || return 0
     if [[ "${enabled}" == true ]]; then
-        setRealityMonitorEnabled false || { errorCard "关闭 REALITY 巡检失败"; return 1; }
+        setRealityMonitorSchedule disable || { errorCard "关闭 REALITY 巡检失败"; return 1; }
         successCard "已关闭 REALITY 自动巡检"
     else
-        setRealityMonitorEnabled true || { errorCard "启用 REALITY 巡检失败"; return 1; }
+        setRealityMonitorSchedule enable || { errorCard "启用 REALITY 巡检失败"; return 1; }
         successCard "已启用 REALITY 自动巡检"
     fi
 }
