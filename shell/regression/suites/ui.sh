@@ -492,16 +492,15 @@ runRegressionUiSuiteRoot() {
 
 listRegressionUiSubscriptionDraftChildSelectors() {
     printf '%s\n' \
-        ui-subscription-workflow-draft-validation \
         ui-subscription-workflow-draft-editing \
+        ui-subscription-workflow-draft-recovery \
         ui-subscription-workflow-draft-conflicts \
-        ui-subscription-workflow-draft-recovery
+        ui-subscription-workflow-draft-validation
 }
 
 listRegressionUiSubscriptionWorkflowChildSelectors() {
-    printf '%s\n' ui-subscription-workflow-core
+    printf '%s\n' ui-subscription-workflow-core ui-subscription-workflow-batch
     listRegressionUiSubscriptionDraftChildSelectors
-    printf '%s\n' ui-subscription-workflow-batch
 }
 
 listRegressionUiSubscriptionWorkflowFocusedChildSelectors() {

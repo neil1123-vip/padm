@@ -2,22 +2,18 @@
 
 # 仅用于离线回归：模拟验证器仍核对固定发布身份和实际清单摘要。
 dockerConfigureTestFixture() {
-    local source="${TEST_ROOT}/configure-control" relative controlSha
+    local controlSha
     CONFIGURE_MANIFEST="${TEST_ROOT}/configure-release-manifest.json"
     CONFIGURE_BUNDLE="${TEST_ROOT}/configure-release-manifest.sigstore.json"
     CONFIGURE_CONTROL="${TEST_ROOT}/configure-control.tar.gz"
     CONFIGURE_IDENTITY=https://github.com/neil1123-vip/padm/.github/workflows/create_release.yml@refs/heads/main
     # 同一测试根中的控制源码固定；镜像变更仅重建清单和签名夹具。
     if [[ ! -f "${CONFIGURE_CONTROL}" ]]; then
-        mkdir -p "${source}/docker" "${source}/shell/core" "${source}/assets"
-        cp "${PROJECT_ROOT}/install-docker.sh" "${source}/install-docker.sh"
-        cp -R "${PROJECT_ROOT}/docker/lib" "${source}/docker/lib"
-        cp -R "${PROJECT_ROOT}/docker/contracts" "${source}/docker/contracts"
-        for relative in deployment_mode.sh stats_grpc.sh locale.sh runtime.sh reality_targets.sh reality_verify.sh cores.sh static_site_renderer.sh; do
-            cp "${PROJECT_ROOT}/shell/core/${relative}" "${source}/shell/core/${relative}"
-        done
-        cp -R "${PROJECT_ROOT}/assets/static-sites" "${source}/assets/static-sites"
-        tar -czf "${CONFIGURE_CONTROL}" -C "${source}" install-docker.sh docker shell assets
+        # 直接从本轮快照选取控制包文件，避免每个测试再复制整棵静态站点。
+        tar -czf "${CONFIGURE_CONTROL}" -C "${PROJECT_ROOT}" \
+            install-docker.sh docker/lib docker/contracts \
+            shell/core/{deployment_mode,stats_grpc,locale,runtime,reality_targets,reality_verify,cores,static_site_renderer}.sh \
+            assets/static-sites || return 1
     fi
     controlSha=$(sha256sum "${CONFIGURE_CONTROL}" | cut -d ' ' -f 1)
     jq -n --arg sha "${controlSha}" --arg digest "${IMAGE_DIGEST}" --arg ops "${OPS_IMAGE}" '

@@ -822,23 +822,25 @@ runStaticSiteNginxHttpRegression() (
 )
 
 runStaticSitesRegression() {
-    runRegressionStep static-site-assets runStaticSiteAssetsRegression
-    runRegressionStep static-site-manifest runStaticSiteManifestRegression
-    runRegressionStep static-site-tools runStaticSiteToolsRegression
-    runRegressionStep static-site-stable-install runStaticSiteStableInstallationRegression
-    runRegressionStep static-site-title runStaticSiteTitleRegression
-    runRegressionStep static-site-renderer-validation runStaticSiteRendererValidationRegression
-    runRegressionStep static-site-import runStaticSiteImportRegression
-    runRegressionStep static-site-import-boundary runStaticSiteImportBoundaryRegression
-    runRegressionStep static-site-import-rollback runStaticSiteImportRollbackRegression
-    runRegressionStep static-site-ownership runStaticSiteOwnershipRegression
-    runRegressionStep static-site-ownership-boundary runStaticSiteOwnershipBoundaryRegression
-    runRegressionStep static-site-nginx-default runStaticSiteNginxDefaultRegression
-    runRegressionStep static-site-nginx-default-boundary runStaticSiteNginxDefaultBoundaryRegression
-    runRegressionStep static-site-state-rollback runStaticSiteStateFailureRollbackRegression
-    runRegressionStep static-site-partial-rollback runStaticSitePartialRollbackRegression
-    runRegressionStep static-site-core-transaction-rollback runStaticSiteCoreTransactionRollbackRegression
-    runRegressionStep static-site-hysteria2 runStaticSiteHysteria2Regression
-    runRegressionStep static-site-signal-rollback runStaticSiteSignalRollbackRegression
-    runRegressionStep static-site-nginx-http runStaticSiteNginxHttpRegression
+    PADM_REGRESSION_PARALLEL_JOBS="${PADM_REGRESSION_PARALLEL_JOBS:-2}" \
+        runParallelRegressionRunners "${TMP_DIR}/static-sites-parallel-${BASHPID}" \
+            static-site-signal-rollback runStaticSiteSignalRollbackRegression \
+            static-site-title runStaticSiteTitleRegression \
+            static-site-nginx-http runStaticSiteNginxHttpRegression \
+            static-site-core-transaction-rollback runStaticSiteCoreTransactionRollbackRegression \
+            static-site-hysteria2 runStaticSiteHysteria2Regression \
+            static-site-assets runStaticSiteAssetsRegression \
+            static-site-manifest runStaticSiteManifestRegression \
+            static-site-tools runStaticSiteToolsRegression \
+            static-site-stable-install runStaticSiteStableInstallationRegression \
+            static-site-renderer-validation runStaticSiteRendererValidationRegression \
+            static-site-import runStaticSiteImportRegression \
+            static-site-import-boundary runStaticSiteImportBoundaryRegression \
+            static-site-import-rollback runStaticSiteImportRollbackRegression \
+            static-site-ownership runStaticSiteOwnershipRegression \
+            static-site-ownership-boundary runStaticSiteOwnershipBoundaryRegression \
+            static-site-nginx-default runStaticSiteNginxDefaultRegression \
+            static-site-nginx-default-boundary runStaticSiteNginxDefaultBoundaryRegression \
+            static-site-state-rollback runStaticSiteStateFailureRollbackRegression \
+            static-site-partial-rollback runStaticSitePartialRollbackRegression
 }

@@ -2518,25 +2518,43 @@ runXrayInstallStopFailureRegression() (
     [[ "$(<"${installLog}")" == install-tools:2 ]]
 )
 
-runAloneNginxConfigWriteTransactionRegression() {
-    local nginxRootRel="${TMP_DIR}/nginx-alone"
-    local nginxRoot targetPath
-    local oldPath="${PATH}"
-    mkdir -p "${TMP_DIR}/fake-bin" "${nginxRootRel}"
-    nginxRoot=$(cd -- "${nginxRootRel}" && pwd -P)
-    targetPath="${nginxRoot}/alone.conf"
-    nginxConfigPath="${nginxRoot}/"
-    cat >"${TMP_DIR}/fake-bin/nginx" <<'SH'
+readAloneNginxRegressionInput() {
+    local expectedKey=${nginxInputs[0]:-} input=${nginxInputs[1]:-} status=${nginxInputs[2]:-}
+
+    # 公开菜单会循环，输入用尽或遇到未预期的提示时立即终止测试。
+    if [[ "$1" != "${expectedKey}" || -z "${status}" ]]; then
+        printf 'unexpected nginx regression prompt: %s (expected: %s)\n' "$1" "${expectedKey:-none}" >&2
+        exit 97
+    fi
+    nginxInputs=("${nginxInputs[@]:3}")
+    if [[ "${status}" == 0 || -n "${input}" ]]; then
+        printf -v "$3" '%s' "${input}" || exit 97
+    fi
+    return "${status}"
+}
+
+prepareAloneNginxRegressionFixture() {
+    # 两项事务并行执行，各自在自己的目录中创建模拟程序。
+    mkdir -p "$1/bin" || return 1
+    cat >"$1/bin/nginx" <<'SH' || return 1
 #!/usr/bin/env bash
 if [[ "$1" == "-v" ]]; then
     printf 'nginx version: nginx/1.24.0\n' >&2
     exit 0
 fi
-[[ "$1" == "-t" ]]
-[[ "${PADM_FAKE_NGINX_VALIDATE_MODE:-success}" == "success" ]]
+[[ "$1" == "-t" && "${PADM_FAKE_NGINX_VALIDATE_MODE:-success}" == "success" ]]
 SH
-    chmod +x "${TMP_DIR}/fake-bin/nginx"
-    PATH="${TMP_DIR}/fake-bin:${PATH}"
+    chmod +x "$1/bin/nginx"
+}
+
+runAloneNginxConfigWriteTransactionRegression() {
+    local nginxRootRel="${TMP_DIR}/nginx-alone"
+    local nginxRoot targetPath
+    prepareAloneNginxRegressionFixture "${nginxRootRel}" || return 1
+    nginxRoot=$(cd -- "${nginxRootRel}" && pwd -P) || return 1
+    local PATH="${nginxRoot}/bin:${PATH}"
+    targetPath="${nginxRoot}/alone.conf"
+    nginxConfigPath="${nginxRoot}/"
     domain=example.com
     port=443
     currentPath=padm
@@ -2670,11 +2688,14 @@ SH
     grep -q 'listen 127.0.0.1:31302 http2 so_keepalive=on proxy_protocol;' "${targetPath}"
     (
         local protocolId
-        menuReadChoice() { printf -v "$3" '%s' 7; }
+        local -a nginxInputs=()
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         for protocolId in 21 22 23 24 25 29; do
             currentInstallProtocolType=",${protocolId},"
             coreInstallType=1
-            manageTraditionalTlsFallback 1 >/dev/null 2>&1 || return 1
+            nginxInputs=(traditional_tls_menu 0 0)
+            manageTraditionalTlsFallback 1 >/dev/null || return 1
+            [[ ${#nginxInputs[@]} == 0 ]] || return 1
             ensureTraditionalTlsFallbackNginxConfig >/dev/null 2>&1 || return 1
             grep -q 'server_name example.com;' "${targetPath}" || return 1
             grep -q '127.0.0.1:31302' "${targetPath}" || return 1
@@ -2789,21 +2810,15 @@ SH
     ) || return 1
 
     (
-        local phase signal status hadConfig wasRunning recoveryFile original menuCalls=0
+        local phase signal status hadConfig wasRunning recoveryFile original
+        local -a nginxInputs=()
         local coreInstallType=1 domain=signal.example.com
         local stateFile="${TMP_DIR}/nginx-rebuild-signal-state"
         local signalFile="${TMP_DIR}/nginx-rebuild-signal-once"
         local serviceLog="${TMP_DIR}/nginx-rebuild-signal.log"
         original=$(<"${targetPath}")
         nginxRunning() { [[ "$(<"${stateFile}")" == true ]]; }
-        menuReadChoice() {
-            menuCalls=$((menuCalls + 1))
-            if [[ "${menuCalls}" == 1 ]]; then
-                printf -v "$3" '%s' 1
-            else
-                printf -v "$3" '%s' 7
-            fi
-        }
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         nginx() {
             command nginx "$@" || return
             if [[ "$1" == -t && "${phase}" == validate && ! -f "${signalFile}" ]]; then
@@ -2841,7 +2856,8 @@ SH
                         printf '%s\n' "${wasRunning}" >"${stateFile}"
                         rm -f -- "${signalFile}"
                         : >"${serviceLog}"
-                        menuCalls=0 status=0
+                        nginxInputs=(traditional_tls_menu 1 0)
+                        status=0
                         ( manageTraditionalTlsFallback 1 ) >/dev/null 2>&1 || status=$?
                         [[ "${status}" == "$([[ "${signal}" == INT ]] && printf 130 || printf 143)" ]] || {
                             printf 'fallback-signal-status:%s:%s:%s\n' "${phase}" "${signal}" "${status}" >&2
@@ -2934,29 +2950,17 @@ SH
         [[ ! -s "${errorLog}" ]]
     )
 
-    PATH="${oldPath}"
     unset PADM_FAKE_NGINX_VALIDATE_MODE
 }
 
 runAloneNginxUpdateTransactionRegression() {
     local nginxRootRel="${TMP_DIR}/nginx-alone-update"
     local nginxRoot targetPath
-    local oldPath="${PATH}"
-    mkdir -p "${TMP_DIR}/fake-bin" "${nginxRootRel}"
-    nginxRoot=$(cd -- "${nginxRootRel}" && pwd -P)
+    prepareAloneNginxRegressionFixture "${nginxRootRel}" || return 1
+    nginxRoot=$(cd -- "${nginxRootRel}" && pwd -P) || return 1
+    local PATH="${nginxRoot}/bin:${PATH}"
     targetPath="${nginxRoot}/alone.conf"
     nginxConfigPath="${nginxRoot}/"
-    cat >"${TMP_DIR}/fake-bin/nginx" <<'SH'
-#!/usr/bin/env bash
-if [[ "$1" == "-v" ]]; then
-    printf 'nginx version: nginx/1.24.0\n' >&2
-    exit 0
-fi
-[[ "$1" == "-t" ]]
-[[ "${PADM_FAKE_NGINX_VALIDATE_MODE:-success}" == "success" ]]
-SH
-    chmod +x "${TMP_DIR}/fake-bin/nginx"
-    PATH="${TMP_DIR}/fake-bin:${PATH}"
     domain=example.com
     port=443
     currentPath=padm
@@ -3091,88 +3095,76 @@ SH
 
     (
         local actionLog="${TMP_DIR}/nginx-302-backup-failure.log"
-        menuReadChoice() { printf -v "$3" '%s' 1; }
-        autoRead() { printf -v "$3" '%s' https://new.example; }
+        local -a nginxInputs=(nginx_redirect_menu 1 0 redirect_domain https://new.example 0)
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         ensureTraditionalTlsFallbackNginxConfig() { return 0; }
         backupNginxConfig() { printf 'backup\n' >>"${actionLog}"; return 1; }
         removeNginx302() { printf 'remove\n' >>"${actionLog}"; return 0; }
-        set +e
-        manageTraditionalTlsRedirect >/dev/null 2>&1
-        local rc=$?
-        set -e
-        [[ "${rc}" == "1" ]]
-        ! grep -q '^remove$' "${actionLog}"
-    )
+        regressionExpectStatus 1 manageTraditionalTlsRedirect >/dev/null || return 1
+        [[ ${#nginxInputs[@]} == 0 && $(<"${actionLog}") == backup ]]
+    ) || return 1
+
     (
         # 输入失败（包括写值后返回失败）不得准备或修改 Nginx 配置。
-        local actionLog="${TMP_DIR}/nginx-302-input-failure.log" failMode redirectDomain=https://old.example
-        menuReadChoice() { printf -v "$3" '%s' 1; }
-        autoRead() {
-            [[ "${failMode}" != partial ]] || printf -v "$3" '%s' https://new.example
-            return 1
-        }
+        local actionLog="${TMP_DIR}/nginx-302-input-failure.log" partialInput redirectDomain=https://old.example
+        local -a nginxInputs=()
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         ensureTraditionalTlsFallbackNginxConfig() { printf 'ensure\n' >>"${actionLog}"; }
         backupNginxConfig() { printf 'backup\n' >>"${actionLog}"; }
         removeNginx302() { printf 'remove\n' >>"${actionLog}"; }
-        for failMode in eof partial; do
+        for partialInput in '' https://new.example; do
+            nginxInputs=(nginx_redirect_menu 1 0 redirect_domain "${partialInput}" 1)
             regressionExpectStatus 1 manageTraditionalTlsRedirect >/dev/null || return 1
-            [[ ! -e "${actionLog}" && "${redirectDomain}" == https://old.example ]] || return 1
+            [[ ${#nginxInputs[@]} == 0 && ! -e "${actionLog}" && "${redirectDomain}" == https://old.example ]] || return 1
         done
     ) || return 1
     (
         # 已有配置不得先被重建；非法目标和服务失败都保留原始字节。
         local original="${TMP_DIR}/nginx-302-original.conf" actionLog="${TMP_DIR}/nginx-302-preserve.log"
-        local redirectTarget menuChoice=1 applyCalls=0 menuCalls=0
+        local menuChoice applyCalls=0
+        local -a nginxInputs=()
         local PADM_ALONE_NGINX_BACKUP_FILE="${TMP_DIR}/nginx-302-preserve-backup.conf"
         printf 'server {\nadd_header X-Custom keep;\nlocation / {\nreturn 302 https://old.example;\n}\n}\n' >"${original}"
         ensureTraditionalTlsFallbackNginxConfig() {
             printf 'ensure\n' >>"${actionLog}"
             printf 'rebuilt\n' >"${targetPath}"
         }
-        menuReadChoice() {
-            menuCalls=$((menuCalls + 1))
-            printf -v "$3" '%s' "$((menuCalls == 1 ? menuChoice : 3))"
-        }
-        autoRead() { printf -v "$3" '%s' "${redirectTarget}"; }
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         serviceQueueRefresh() { :; }
         serviceQueueApply() { applyCalls=$((applyCalls + 1)); ((applyCalls > 1)); }
         pgrep() { return 1; }
 
         cp "${original}" "${targetPath}"
-        redirectTarget="https://bad.example'; add_header X-Padm injected; #"
+        nginxInputs=(nginx_redirect_menu 1 0 redirect_domain "https://bad.example'; add_header X-Padm injected; #" 0)
         regressionExpectStatus 1 manageTraditionalTlsRedirect >/dev/null || return 1
+        [[ ${#nginxInputs[@]} == 0 ]] || return 1
         cmp -s "${original}" "${targetPath}" || return 1
         [[ ! -e "${actionLog}" && ! -e "${PADM_ALONE_NGINX_BACKUP_FILE}" && "${applyCalls}" == 0 ]] || return 1
         for menuChoice in 1 2; do
             cp "${original}" "${targetPath}"
-            redirectTarget=https://new.example menuCalls=0 applyCalls=0
+            nginxInputs=(nginx_redirect_menu "${menuChoice}" 0)
+            if [[ "${menuChoice}" == 1 ]]; then
+                nginxInputs+=(redirect_domain https://new.example 0)
+            fi
+            applyCalls=0
             regressionExpectStatus 1 manageTraditionalTlsRedirect >/dev/null || return 1
+            [[ ${#nginxInputs[@]} == 0 ]] || return 1
             cmp -s "${original}" "${targetPath}" || return 1
             [[ ! -e "${actionLog}" && "${applyCalls}" == 2 ]] || return 1
         done
-        menuChoice=1 menuCalls=0 applyCalls=1
+        nginxInputs=(nginx_redirect_menu 1 0 redirect_domain https://new.example 0 nginx_redirect_menu 0 0)
+        applyCalls=1
         checkNginx302() { return 0; }
         manageTraditionalTlsRedirect >/dev/null || return 1
+        [[ ${#nginxInputs[@]} == 0 ]] || return 1
         grep -q "return 302 'https://new.example';" "${targetPath}" || return 1
         grep -q 'add_header X-Custom keep;' "${targetPath}" || return 1
         [[ ! -e "${actionLog}" ]] || return 1
     ) || return 1
     (
-        local installs=0 successes=0 installStatus=1 menuCalls=0
+        local installs=0 successes=0 installStatus=1
         local choice=notes inputValue= inputStatus=0 expectedSource=notes expectedTitle=
-        menuReadChoice() {
-            menuCalls=$((menuCalls + 1))
-            if ((menuCalls == 1)); then printf -v "$3" '%s' "${choice}"; else printf -v "$3" '%s' 4; fi
-        }
-        autoRead() {
-            if [[ "${choice}" == import ]]; then
-                [[ "$1" == nginx_site_source ]] || return 99
-            else
-                [[ "$1" == nginx_site_title ]] || return 99
-            fi
-            [[ "${inputStatus}" == 0 ]] || return "${inputStatus}"
-            printf -v "$3" '%s' "${inputValue}"
-        }
+        autoRead() { readAloneNginxRegressionInput "$@"; }
         installNginxStaticTemplate() {
             [[ "$1" == "${expectedSource}" && "$2" == true ]] || return 99
             if [[ "${choice}" == import ]]; then
@@ -3184,32 +3176,30 @@ SH
             return "${installStatus}"
         }
         successCard() { successes=$((successes + 1)); }
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 1:0 ]] || return 1
-        installStatus=0 menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 2:1 ]] || return 1
+        checkStaticSiteScenario() {
+            local promptKey=nginx_site_title
+            [[ "${choice}" != import ]] || promptKey=nginx_site_source
+            local -a nginxInputs=(nginx_blog_menu "${choice}" 0 "${promptKey}" "${inputValue}" "${inputStatus}" nginx_blog_menu 0 0)
+            manageTraditionalTlsStaticSite >/dev/null || return 1
+            [[ ${#nginxInputs[@]} == 0 && "${installs}:${successes}" == "$1" ]]
+        }
+        checkStaticSiteScenario 1:0 || return 1
+        installStatus=0
+        checkStaticSiteScenario 2:1 || return 1
         expectedTitle='个人笔记 & 路线'
-        inputValue="${expectedTitle}" menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 3:2 ]] || return 1
-        choice=import expectedSource=/srv/my-site inputValue=/srv/my-site installStatus=1 menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 4:2 ]] || return 1
-        installStatus=0 menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 5:3 ]] || return 1
-        inputStatus=1 menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 5:3 ]] || return 1
-        inputStatus=0 inputValue=relative-path menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 5:3 ]] || return 1
-        choice=notes inputStatus=1 menuCalls=0
-        manageTraditionalTlsStaticSite >/dev/null || return 1
-        [[ "${installs}:${successes}" == 5:3 ]] || return 1
+        inputValue="${expectedTitle}"
+        checkStaticSiteScenario 3:2 || return 1
+        choice=import expectedSource=/srv/my-site inputValue=/srv/my-site installStatus=1
+        checkStaticSiteScenario 4:2 || return 1
+        installStatus=0
+        checkStaticSiteScenario 5:3 || return 1
+        inputStatus=1 inputValue=
+        checkStaticSiteScenario 5:3 || return 1
+        inputStatus=0 inputValue=relative-path
+        checkStaticSiteScenario 5:3 || return 1
+        choice=notes inputStatus=1 inputValue=
+        checkStaticSiteScenario 5:3 || return 1
     ) || return 1
-    PATH="${oldPath}"
     unset PADM_FAKE_NGINX_VALIDATE_MODE
 }
 

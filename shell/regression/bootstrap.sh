@@ -126,11 +126,11 @@ regressionNowMs() {
     local epochRealtime=${EPOCHREALTIME:-}
 
     if [[ -n "${epochRealtime}" ]]; then
-        epochRealtime=${epochRealtime/./}
-        printf '%s\n' "${epochRealtime:0:${#epochRealtime}-3}"
-        return
+        epochRealtime=${epochRealtime/[.,]/}
+        printf -v "$1" '%s' "${epochRealtime:0:${#epochRealtime}-3}"
+    else
+        printf -v "$1" '%s' "$(date +%s%3N 2>/dev/null || printf '%s000\n' "$(date +%s)")"
     fi
-    date +%s%3N 2>/dev/null || printf '%s000\n' "$(date +%s)"
 }
 
 runRegressionStep() {
@@ -138,7 +138,7 @@ runRegressionStep() {
     shift
     local startMs endMs elapsedMs rc
     local thresholdMs=${PADM_REGRESSION_SLOW_THRESHOLD_MS:-5000}
-    startMs=$(regressionNowMs)
+    regressionNowMs startMs
     if [[ "${PADM_REGRESSION_VERBOSE:-}" == "1" ]]; then
         printf 'regression-start:%s\n' "${name}"
     fi
@@ -150,16 +150,14 @@ runRegressionStep() {
     )
     rc=$?
     set -e
+    regressionNowMs endMs
+    elapsedMs=$((endMs - startMs))
     if [[ "${rc}" -eq 0 ]]; then
-        endMs=$(regressionNowMs)
-        elapsedMs=$((endMs - startMs))
         if [[ "${PADM_REGRESSION_VERBOSE:-}" == "1" || "${name}" == total:* || "${elapsedMs}" -ge "${thresholdMs}" ]]; then
             printf 'regression-ok:%s:%sms\n' "${name}" "${elapsedMs}"
         fi
         return 0
     else
-        endMs=$(regressionNowMs)
-        elapsedMs=$((endMs - startMs))
         printf 'regression-fail:%s:%sms:rc=%s\n' "${name}" "${elapsedMs}" "${rc}" >&2
         return "${rc}"
     fi

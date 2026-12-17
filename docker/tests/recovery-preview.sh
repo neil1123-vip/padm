@@ -544,6 +544,8 @@ cp -- "${PROJECT_ROOT}/docker/contracts/configure.schema.json" \
 cp -- "${PROJECT_ROOT}/docker/contracts/features.json" \
     "${TEST_ROOT}/bundle/docker/contracts/features.json"
 dockerInitializeStateRoot
+# 每个场景复制一份由真实初始化函数创建的空骨架，目录和文件互不共享。
+cp -a -- "${root}" "${TEST_ROOT}/empty-target"
 mkdir -p -- "${root}/secrets/tls" "${root}/data/static" "${root}/data/traffic"
 printf 'fixture-cert\n' >"${root}/secrets/tls/${DOMAIN}.crt"
 printf 'fixture-key\n' >"${root}/secrets/tls/${DOMAIN}.key"
@@ -616,30 +618,15 @@ export_variant() {
         fail "变体归档失败: $1"
 }
 snapshot() {
-    python3 -B - "${root}" <<'PY'
-import hashlib
-import json
-import os
-import pathlib
-import stat
-import sys
-root = pathlib.Path(sys.argv[1])
-entries = []
-for path in sorted([root] + list(root.rglob("*"))):
-    relative = path.relative_to(root).as_posix()
-    if relative == "locks" or relative.startswith("locks/"):
-        continue
-    info = path.lstat()
-    payload = os.readlink(path) if path.is_symlink() else (
-        hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
-    entries.append((relative, stat.S_IMODE(info.st_mode), info.st_uid, info.st_gid, payload))
-print(json.dumps(entries, separators=(",", ":")))
-PY
+    # NUL 分隔记录，链接目标按字节长度区分，普通文件批量计算摘要。
+    find "${root}" -path "${root}/locks" -prune -o \
+        -printf '%y %m %U %G %p\0' \( -type l -printf 'link %s %p %l\0' -o \
+        -type f -exec sha256sum -z -- {} + \) | LC_ALL=C sort -z
 }
 prepare_target() {
     root="${TEST_ROOT}/target-${1}"
     export PADM_DOCKER_INSTALL_DIR="${root}"
-    dockerInitializeStateRoot
+    cp -a -- "${TEST_ROOT}/empty-target" "${root}"
     MODE=ok
     EXPECTED_GEO_DIR=
     EXPECTED_RENEWAL_DIR=
@@ -657,12 +644,12 @@ prepare_target() {
 run_case() {
     local name=$1 archive=$2 expected=$3 status=0
     shift 3
-    snapshot >"${TEST_ROOT}/before.json"
+    snapshot >"${TEST_ROOT}/before.snapshot"
     resource_snapshot >"${TEST_ROOT}/resources-before"
     (dockerMain restore preview "${archive}" "$@") >"${LOG}" 2>&1 || status=$?
     [[ "${status}" -eq "${expected}" ]] || fail "${name}: 退出码 ${status}，预期 ${expected}"
-    snapshot >"${TEST_ROOT}/after.json"
-    cmp -- "${TEST_ROOT}/before.json" "${TEST_ROOT}/after.json" ||
+    snapshot >"${TEST_ROOT}/after.snapshot"
+    cmp -- "${TEST_ROOT}/before.snapshot" "${TEST_ROOT}/after.snapshot" ||
         fail "${name}: 预览改变了目标或留下暂存"
     resource_snapshot >"${TEST_ROOT}/resources-after"
     cmp -- "${TEST_ROOT}/resources-before" "${TEST_ROOT}/resources-after" ||
@@ -672,6 +659,27 @@ run_case() {
     [[ ! -e "${TEST_ROOT}/source-compose-executed" ]] || fail "${name}: 源 Compose 被执行"
     CASES=$((CASES + 1))
 }
+
+(
+    root="${TEST_ROOT}/snapshot-test"
+    cp -a -- "${TEST_ROOT}/empty-target" "${root}"
+    ln -s 'config/a b' "${root}/link"
+    snapshot >"${TEST_ROOT}/expected.snapshot"
+    touch "${root}/locks/ignored"
+    snapshot | cmp -s - "${TEST_ROOT}/expected.snapshot"
+    for change in content mode link; do
+        case "${change}" in
+            content) printf 'native\n' >"${root}/mode" ;;
+            mode) chmod 0600 "${root}/mode" ;;
+            link) ln -sfn 'config/a c' "${root}/link" ;;
+        esac
+        snapshot >"${TEST_ROOT}/changed.snapshot"
+        if cmp -s "${TEST_ROOT}/expected.snapshot" "${TEST_ROOT}/changed.snapshot"; then
+            fail "快照未识别变更: ${change}"
+        fi
+        cp -a -- "${TEST_ROOT}/empty-target/mode" "${root}/mode"
+    done
+)
 
 prepare_target tls-static
 run_case tls-static "${ARCHIVE}" 0 --manifest "${TEST_ROOT}/trusted.json" \
@@ -1519,7 +1527,7 @@ for mode in cleanup-fail ipv6-residual kill; do
         EXPECTED_SPEC="${IPV6_SOURCE}/config/spec.json"
         recoveryArchive="${TEST_ROOT}/preview-ipv6.tar"
     fi
-    snapshot >"${TEST_ROOT}/before.json"
+    snapshot >"${TEST_ROOT}/before.snapshot"
     resource_snapshot >"${TEST_ROOT}/resources-before"
     status=0
     (dockerMain restore preview "${recoveryArchive}") >"${LOG}" 2>&1 || status=$?
@@ -1537,9 +1545,9 @@ for mode in cleanup-fail ipv6-residual kill; do
         fail "${mode}: 故障桩没有留下应由 recover 清理的资源"
     MODE=ok
     (dockerMain restore recover) >>"${LOG}" 2>&1 || fail "${mode}: restore recover 未完成精确清场"
-    snapshot >"${TEST_ROOT}/after.json"
+    snapshot >"${TEST_ROOT}/after.snapshot"
     resource_snapshot >"${TEST_ROOT}/resources-after"
-    cmp -- "${TEST_ROOT}/before.json" "${TEST_ROOT}/after.json" &&
+    cmp -- "${TEST_ROOT}/before.snapshot" "${TEST_ROOT}/after.snapshot" &&
         cmp -- "${TEST_ROOT}/resources-before" "${TEST_ROOT}/resources-after" ||
         fail "${mode}: recover 未恢复骨架、残留随机资源或改变正式网络"
     [[ ! -e "${root}/locks/deployment.lock" ]] || fail "${mode}: recover 未释放部署锁"

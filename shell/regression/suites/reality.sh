@@ -20,15 +20,15 @@ registerRegressionFunctionLeaf docker-reality-monitor-handshake-real runDockerRe
 
 listRegressionRealityConfigChildSelectors() {
     printf '%s\n' \
-        reality-config-vless-encryption \
+        reality-config-stream-split \
         reality-config-scanner \
+        reality-config-vless-encryption \
         reality-config-blocked-transaction \
         reality-config-unified-library-rollback \
         reality-config-apply \
         reality-config-change-reload-failure \
         reality-config-change-subscription-refresh-failure \
         reality-config-xhttp-download-settings \
-        reality-config-stream-split \
         reality-config-refresh-subscription \
         reality-config-controlled-refresh \
         reality-config-import-skip

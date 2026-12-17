@@ -827,7 +827,7 @@ runSingBoxLocalBuildRealRegression() (
         candidateDir="${root}/${phase}"
         mkdir -p "${candidateDir}"
         buildLog="${root}/${phase}-build.log"
-        startMs=$(regressionNowMs)
+        regressionNowMs startMs
         buildRc=0
         if [[ "${phase}" == cold ]]; then
             padmRunCancelableCommand buildSingBoxReleaseBinaryToTempDir "${version}" "${candidateDir}" \
@@ -836,7 +836,7 @@ runSingBoxLocalBuildRealRegression() (
             # 热构建复用本次已校验源码和动态库，只量测 Go 工具链及编译缓存。
             padmRunCancelableCommand buildSingBoxWarmCandidate >"${buildLog}" 2>&1 || buildRc=$?
         fi
-        endMs=$(regressionNowMs)
+        regressionNowMs endMs
         printf 'sing-box-local-build-real:%s:%s:%s:%sms:rc=%s\n' \
             "${phase}" "${version}" "${arch}" "$((endMs - startMs))" "${buildRc}"
         [[ "${buildRc}" == 0 ]] || return "${buildRc}"
@@ -2742,7 +2742,11 @@ runCorePortFileTransactionRegression() {
             core_port_menu)
                 if [[ "${mode}" == "delete" ]]; then
                     deleteMenuReads=$((deleteMenuReads + 1))
-                    [[ "${deleteMenuReads}" == "1" ]] && printf -v "$3" 3 || printf -v "$3" 4
+                    case "${deleteMenuReads}" in
+                    1) printf -v "$3" 3 ;;
+                    2) printf -v "$3" 0 ;;
+                    *) exit 1 ;;
+                    esac
                 else
                     printf -v "$3" 2
                 fi
@@ -2807,6 +2811,7 @@ runCorePortFileTransactionRegression() {
         mode=delete
         : >"${firewallLog}"
         originalAddCorePort >/dev/null 2>&1
+        [[ "${deleteMenuReads}" == 2 ]]
         grep -qx 'deny:2555:tcp' "${firewallLog}"
         grep -qx 'deny:2555:udp' "${firewallLog}"
 

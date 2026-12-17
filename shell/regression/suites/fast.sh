@@ -27,29 +27,19 @@ listRegressionFastFullChildSelectors() {
 }
 
 listRegressionCiChildSelectors() {
-    # platform-refresh 已覆盖 fast 中三项安装检查，完整性检查单独补齐，避免重复夹具并发。
-    # 先启动耗时最长的独立任务，避免服务失败回归排到队尾。
+    # 三个长任务先启动，订阅与回滚随后执行，短检查填补剩余空档。
+    # platform-refresh 已覆盖 fast 中的安装检查，清单完整性单独补齐。
     printf '%s\n' \
         core-install-service-action-failure \
-        core-install-signal-rollback \
-        subscription-state \
-        fast-smoke \
-        platform-refresh \
-        install-module-manifest \
-        static-sites \
-        subscription-output \
-        core-safety-rollback
+        core-install-signal-rollback
+    if [[ "${1:-ci}" == ci ]]; then
+        printf '%s\n' static-sites subscription-state subscription-output
+    fi
+    printf '%s\n' core-safety-rollback platform-refresh install-module-manifest fast-smoke
 }
 
 listRegressionCiPrChildSelectors() {
-    # PR 默认只跑不依赖大型状态夹具的安全门；订阅和 harness 变更由工作流按范围升级到 ci。
-    printf '%s\n' \
-        core-install-service-action-failure \
-        core-install-signal-rollback \
-        fast-smoke \
-        platform-refresh \
-        install-module-manifest \
-        core-safety-rollback
+    listRegressionCiChildSelectors ci-pr
 }
 
 listRegressionDockerTlsFocusedChildSelectors() {

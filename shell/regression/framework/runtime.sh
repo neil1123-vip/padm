@@ -6,17 +6,21 @@ fi
 PADM_REGRESSION_FRAMEWORK_RUNTIME_LOADED=1
 
 cleanupRegressionProcessGroups() {
-    local pid
+    local pid attempt
+    local -a groups=()
 
     trap - EXIT INT TERM
     for pid in "$@"; do
-        [[ -n "${pid}" ]] || continue
-        kill -TERM -- "-${pid}" >/dev/null 2>&1 || true
+        [[ -z "${pid}" ]] || groups+=("-${pid}")
     done
-    for pid in "$@"; do
-        [[ -n "${pid}" ]] || continue
-        kill -KILL -- "-${pid}" >/dev/null 2>&1 || true
+    (( ${#groups[@]} )) || return 0
+    kill -TERM -- "${groups[@]}" 2>/dev/null || true
+    # 给嵌套调度器时间向下传递 TERM，所有进程组共用一秒宽限。
+    for ((attempt = 0; attempt < 20; attempt++)); do
+        kill -0 -- "${groups[@]}" 2>/dev/null || break
+        sleep 0.05
     done
+    kill -KILL -- "${groups[@]}" 2>/dev/null || true
     for pid in "$@"; do
         [[ -n "${pid}" ]] || continue
         wait "${pid}" 2>/dev/null || true
@@ -42,20 +46,14 @@ runFrameworkParallelRegressionSelectors() (
     shift
     local -a labels=()
     local -a selectors=()
-    local -a logs=()
+    local -a outputPaths=()
     local -a pids=()
-    local -a statuses=()
-    local -a rcFiles=()
-    local -a completed=()
     local selectorRunner="${PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER:-runRegisteredRegressionMain}"
     local selectorMode="${PADM_REGRESSION_PARALLEL_SELECTOR_MODE:-selectors}"
     local status=0
     local maxJobs="${PADM_REGRESSION_PARALLEL_JOBS:-0}"
     local nextIndex=0
-    local running=0
-    local hadErrexit=0
-    local i
-    local madeProgress
+    local i rc madeProgress
 
     if [[ $# -eq 0 ]]; then
         printf 'runFrameworkParallelRegressionSelectors expects at least one selector\n' >&2
@@ -72,28 +70,18 @@ runFrameworkParallelRegressionSelectors() (
         while [[ $# -gt 0 ]]; do
             labels+=("$1")
             selectors+=("$2")
-            logs+=("${orchestrationRoot}/$1.log")
-            rcFiles+=("${orchestrationRoot}/$1.rc")
             shift 2
         done
         ;;
     selectors)
+        labels=("$@")
+        selectors=("$@")
         ;;
     *)
         printf 'unknown parallel selector mode: %s\n' "${selectorMode}" >&2
         return 2
         ;;
     esac
-
-    if [[ "${#selectors[@]}" -eq 0 ]]; then
-        while [[ $# -gt 0 ]]; do
-            labels+=("$1")
-            selectors+=("$1")
-            logs+=("${orchestrationRoot}/$1.log")
-            rcFiles+=("${orchestrationRoot}/$1.rc")
-            shift
-        done
-    fi
 
     if ! [[ "${maxJobs}" =~ ^[0-9]+$ ]] || [[ "${maxJobs}" -le 0 ]]; then
         maxJobs=${#selectors[@]}
@@ -104,69 +92,45 @@ runFrameworkParallelRegressionSelectors() (
     trap 'exit 143' TERM
     trap 'cleanupRegressionProcessGroups "${pids[@]}"' EXIT
 
-    case $- in
-    *e*) hadErrexit=1 ;;
-    esac
-
     set +e
-    while [[ "${nextIndex}" -lt "${#selectors[@]}" || "${running}" -gt 0 ]]; do
-        while [[ "${nextIndex}" -lt "${#selectors[@]}" && "${running}" -lt "${maxJobs}" ]]; do
+    while (( nextIndex < ${#selectors[@]} || ${#pids[@]} )); do
+        while (( nextIndex < ${#selectors[@]} && ${#pids[@]} < maxJobs )); do
             i=${nextIndex}
+            # 同一目录可复用，单轮内的显示标签也可能重复。
+            outputPaths[$i]="${orchestrationRoot}/${labels[$i]}.${BASHPID}.${i}"
             if [[ "${PADM_REGRESSION_VERBOSE:-}" == "1" ]]; then
                 printf 'regression-dispatch:%s\n' "${labels[$i]}"
             fi
             (
                 trap - EXIT INT TERM
                 set +m
-                rc=0
-                set +e
                 runRegressionStep "${labels[$i]}" "${selectorRunner}" "${selectors[$i]}"
                 rc=$?
-                printf '%s\n' "${rc}" >"${rcFiles[$i]}"
+                printf '%s\n' "${rc}" >"${outputPaths[$i]}.rc"
                 exit "${rc}"
-            ) >"${logs[$i]}" 2>&1 &
+            ) >"${outputPaths[$i]}.log" 2>&1 &
             pids[$i]=$!
-            completed[$i]=0
             nextIndex=$((nextIndex + 1))
-            running=$((running + 1))
         done
 
         madeProgress=
-        for ((i = 0; i < nextIndex; i++)); do
-            if [[ "${completed[$i]:-0}" -eq 0 && -f "${rcFiles[$i]}" ]]; then
-                statuses[$i]=$(<"${rcFiles[$i]}")
-                wait "${pids[$i]}" >/dev/null 2>&1
-                pids[$i]=
-                completed[$i]=1
-                [[ -f "${logs[$i]}" ]] && cat "${logs[$i]}"
-                if [[ "${statuses[$i]}" -ne 0 && "${status}" -eq 0 ]]; then
-                    status=${statuses[$i]}
-                fi
-                running=$((running - 1))
-                madeProgress=1
-            elif [[ "${completed[$i]:-0}" -eq 0 ]] && ! kill -0 "${pids[$i]}" 2>/dev/null; then
-                wait "${pids[$i]}"
-                statuses[$i]=$?
-                pids[$i]=
-                completed[$i]=1
-                [[ -f "${logs[$i]}" ]] && cat "${logs[$i]}"
-                if [[ "${statuses[$i]}" -ne 0 && "${status}" -eq 0 ]]; then
-                    status=${statuses[$i]}
-                fi
-                running=$((running - 1))
-                madeProgress=1
+        # 只检查运行中的子进程。先回收再读状态文件，避免读到刚创建的空文件。
+        for i in "${!pids[@]}"; do
+            if [[ ! -f "${outputPaths[$i]}.rc" ]] && kill -0 "${pids[$i]}" 2>/dev/null; then
+                continue
             fi
+            wait "${pids[$i]}" 2>/dev/null
+            rc=$?
+            unset 'pids[i]'
+            [[ ! -s "${outputPaths[$i]}.rc" ]] || rc=$(<"${outputPaths[$i]}.rc")
+            [[ ! -f "${outputPaths[$i]}.log" ]] || cat "${outputPaths[$i]}.log"
+            (( status == 0 )) && status=${rc}
+            madeProgress=1
         done
         if [[ -z "${madeProgress}" ]]; then
             wait -n 2>/dev/null || :
         fi
     done
-    if (( hadErrexit )); then
-        set -e
-    else
-        set +e
-    fi
-
     trap - EXIT INT TERM
     return "${status}"
 )

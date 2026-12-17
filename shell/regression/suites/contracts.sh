@@ -8,7 +8,7 @@ runRegressionRegistryRunnerArgsContract() (
     : >"${callLog}"
 
     runContractFunctionFixture() {
-        printf 'function:%s\n' "$*" >>"${callLog}"
+        printf 'function:%s\n' "$@" >>"${callLog}"
     }
 
     runContractSequentialFixture() {
@@ -19,7 +19,7 @@ runRegressionRegistryRunnerArgsContract() (
         printf 'parallel:%s\n' "$*" >>"${callLog}"
     }
 
-    registerRegressionFunctionLeaf contract-runner-args-function runContractFunctionFixture alpha beta
+    registerRegressionFunctionLeaf contract-runner-args-function runContractFunctionFixture 'alpha beta' gamma
     registerRegressionFunctionLeaf contract-runner-args-child-a true
     registerRegressionFunctionLeaf contract-runner-args-child-b true
     registerRegressionAggregateRunnerWithArgs sequential \
@@ -54,7 +54,7 @@ runRegressionRegistryRunnerArgsContract() (
     PADM_REGRESSION_SUPPRESS_DONE=1 runRegisteredRegressionMain contract-runner-args-parallel
 
     printf '%s\n' \
-        'function:alpha beta' \
+        'function:alpha beta' 'function:gamma' \
         'sequential:one two' \
         'parallel:three four' >"${expectedLog}"
     cmp -s "${expectedLog}" "${callLog}"
@@ -114,6 +114,10 @@ runFrameworkParallelInterruptCleansChildrenContract() (
     }
 
     runRegisteredRegressionMain() {
+        if [[ "$1" == fixture ]]; then
+            runFrameworkParallelRegressionSelectors "${TMP_DIR}/framework-parallel-nested" leaf
+            return
+        fi
         sleep 30 &
         printf '%s %s\n' "${BASHPID:-$$}" "$!" >"${childPidFile}"
         wait
@@ -132,7 +136,7 @@ runFrameworkParallelInterruptCleansChildrenContract() (
     [[ -s "${childPidFile}" ]]
     read -r childPid leafPid <"${childPidFile}"
     grep -qx 'regression-dispatch:fixture' "${runnerLog}"
-    ! grep -q '^regression-ok:fixture:' "${runnerLog}"
+    ! grep -q '^regression-ok:fixture:' "${runnerLog}" || return 1
 
     kill -TERM -- "-${orchestrationPid}"
     set +e
@@ -146,8 +150,8 @@ runFrameworkParallelInterruptCleansChildrenContract() (
         ! kill -0 "${childPid}" 2>/dev/null && ! kill -0 "${leafPid}" 2>/dev/null && break
         sleep 0.05
     done
-    ! kill -0 "${childPid}" 2>/dev/null
-    ! kill -0 "${leafPid}" 2>/dev/null
+    ! kill -0 "${childPid}" 2>/dev/null || return 1
+    ! kill -0 "${leafPid}" 2>/dev/null || return 1
     childPid=
     leafPid=
     trap - EXIT INT TERM
@@ -169,7 +173,7 @@ runParallelSelectorCollectsExitedChildWithoutRcContract() (
 
         printf '%s-start\n' "${selector}" >>"${callLog}"
         case "${selector}" in
-        exit-fast) exit 1 ;;
+        exit-fast) exit 23 ;;
         finish) sleep 0.1 ;;
         esac
         printf '%s-finish\n' "${selector}" >>"${callLog}"
@@ -183,9 +187,18 @@ runParallelSelectorCollectsExitedChildWithoutRcContract() (
     status=$?
     set -e
 
-    [[ "${status}" -eq 1 ]]
-    grep -q '^regression-fail:exit-fast:' "${runnerLog}"
+    [[ "${status}" -eq 23 ]]
+    grep -Eq '^regression-fail:exit-fast:[0-9]+ms:rc=23$' "${runnerLog}"
     grep -qx 'finish-finish' "${callLog}"
+
+    # 重用目录或同一轮重复标签时，前一次成功不能掩盖后续失败。
+    runRegressionAllSelector() { return 17; }
+    set +e
+    PADM_REGRESSION_PARALLEL_JOBS=1 runParallelRegressionRunners "${root}/orchestration" \
+        finish true finish runRegressionAllSelector >"${runnerLog}" 2>&1
+    status=$?
+    set -e
+    [[ "${status}" -eq 17 ]]
 )
 
 runTransactionSystemAggregateDispatchesChildrenExactlyOnceContract() (

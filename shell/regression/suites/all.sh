@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
 
-listRegressionAllParallelChildSelectors() {
+listRegressionAllChildSelectors() {
+    # 路由和运行时默认各用一个子任务，先让这两条长链与菜单回归重叠。
     printf '%s\n' \
-        subscription \
-        static-sites \
-        ui \
-        transaction-core-main \
-        routing \
         runtime \
+        routing \
+        ui \
+        static-sites \
+        subscription \
+        transaction-system \
+        transaction-core-main \
         remote-control-smoke \
         remote-control-contract-service-install \
-        remote-control-contract-server-response \
-        transaction-system
+        remote-control-contract-server-response
 }
 
 runRegressionAllSelectorSuiteRoot() (
@@ -36,8 +37,7 @@ runRegressionAllSelectorSuiteRoot() (
     childParallelJobs=$(regressionChildParallelJobsForSelector "${selector}")
     export PADM_REGRESSION_SUPPRESS_DONE=1
 
-    # Child suite roots should use their own selector runners instead of
-    # inheriting the top-level `all` helper as a nested parallel selector runner.
+    # 子套件使用各自的调度器，不能继承 all 的外层调度。
     unset PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER
     unset PADM_REGRESSION_PARALLEL_SELECTOR_MODE
 
@@ -66,20 +66,8 @@ runRegressionAllSuiteRoot() (
 
     PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=runRegressionAllSelectorSuiteRoot \
         runFrameworkParallelRegressionSelectorList "${TMP_DIR}/all-parallel-${BASHPID:-$$}" \
-        listRegressionAllParallelChildSelectors
+        listRegressionAllChildSelectors
 )
 
-listRegressionAllChildSelectors() {
-    printf '%s\n' \
-        routing \
-        subscription \
-        static-sites \
-        runtime \
-        transaction \
-        remote-control \
-        ui
-}
-
-
-registerRegressionAggregateRunner sequential all runRegressionAllSuiteRoot \
+registerRegressionAggregateRunner parallel all runRegressionAllSuiteRoot \
     $(listRegressionAllChildSelectors)

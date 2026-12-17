@@ -26,18 +26,20 @@ registerRegressionSelector() {
 registerRegressionFunctionLeaf() {
     local selector=$1
     local runner=$2
+    local IFS=$'\n'
     shift 2
 
     registerRegressionSelector "${selector}" || return 1
     PADM_REGRESSION_SELECTOR_KIND["${selector}"]=function
     PADM_REGRESSION_SELECTOR_RUNNER["${selector}"]=${runner}
-    PADM_REGRESSION_SELECTOR_RUNNER_ARGS["${selector}"]=$(printf '%s\n' "$@")
+    PADM_REGRESSION_SELECTOR_RUNNER_ARGS["${selector}"]="$*"
 }
 
 registerRegressionAggregateRunner() {
     local mode=$1
     local selector=$2
     local runner=$3
+    local IFS=$'\n'
     shift 3
 
     case "${mode}" in
@@ -52,13 +54,14 @@ registerRegressionAggregateRunner() {
     PADM_REGRESSION_SELECTOR_KIND["${selector}"]=aggregate-runner
     PADM_REGRESSION_SELECTOR_MODE["${selector}"]=${mode}
     PADM_REGRESSION_SELECTOR_RUNNER["${selector}"]=${runner}
-    PADM_REGRESSION_SELECTOR_CHILDREN["${selector}"]=$(printf '%s\n' "$@")
+    PADM_REGRESSION_SELECTOR_CHILDREN["${selector}"]="$*"
 }
 
 registerRegressionAggregateRunnerWithArgs() {
     local mode=$1
     local selector=$2
     local runner=$3
+    local IFS=$'\n'
     shift 3
     local arg
     local -a runnerArgs=()
@@ -78,7 +81,7 @@ registerRegressionAggregateRunnerWithArgs() {
     done
 
     registerRegressionAggregateRunner "${mode}" "${selector}" "${runner}" "${children[@]}" || return 1
-    PADM_REGRESSION_SELECTOR_RUNNER_ARGS["${selector}"]=$(printf '%s\n' "${runnerArgs[@]}")
+    PADM_REGRESSION_SELECTOR_RUNNER_ARGS["${selector}"]="${runnerArgs[*]}"
 }
 
 registerRegressionSequentialSelectorList() {

@@ -3,12 +3,12 @@
 listRegressionSubscriptionOutputChildSelectors() {
     printf '%s\n' \
         subscription-output-profile-and-reality \
-        subscription-output-publish-accounts-and-remote-hint \
-        subscription-output-partial-remote-sources \
-        subscription-output-remote-only-all-failed-restore \
         subscription-output-mixed-local-remote-all-failed-publishes-local \
+        subscription-output-partial-remote-sources \
+        subscription-output-tls-any-hysteria-tuic-naive \
         subscription-output-tls-vless-vmess-trojan \
-        subscription-output-tls-any-hysteria-tuic-naive
+        subscription-output-remote-only-all-failed-restore \
+        subscription-output-publish-accounts-and-remote-hint
 }
 
 listRegressionSubscriptionLightChildSelectors() {
@@ -22,10 +22,8 @@ listRegressionSubscriptionHeavyChildSelectors() {
 }
 
 listRegressionSubscriptionChildSelectors() {
-    printf '%s\n' \
-        subscription-output \
-        subscription-state \
-        subscription-safety
+    listRegressionSubscriptionLightChildSelectors
+    listRegressionSubscriptionHeavyChildSelectors
 }
 
 runSubscriptionSelectorListRegression() {
