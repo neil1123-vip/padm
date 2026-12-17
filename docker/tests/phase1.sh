@@ -392,7 +392,7 @@ copyBundleFixture() {
     fi
     cp "${PROJECT_ROOT}/shell/core/deployment_mode.sh" "${target}/shell/core/deployment_mode.sh"
     cp "${PROJECT_ROOT}/shell/core/stats_grpc.sh" "${target}/shell/core/stats_grpc.sh"
-    cp "${PROJECT_ROOT}/shell/core/"{locale.sh,runtime.sh,reality_targets.sh,cores.sh,static_site_renderer.sh} "${target}/shell/core/"
+    cp "${PROJECT_ROOT}/shell/core/"{locale.sh,runtime.sh,reality_targets.sh,reality_verify.sh,cores.sh,static_site_renderer.sh} "${target}/shell/core/"
     mkdir -p "${target}/assets"
     cp -R "${PROJECT_ROOT}/assets/static-sites" "${target}/assets/"
     find "${PROJECT_ROOT}/documents" -maxdepth 1 -type f -name 'docker*.md' -exec cp {} "${target}/documents/" \;
@@ -554,6 +554,8 @@ done
     ! -L "${DOCKER_ROOT}/bundle/shell/core/locale.sh" ]] || fail 'bundle lacks the shared menu renderer'
 [[ -f "${DOCKER_ROOT}/bundle/shell/core/reality_targets.sh" &&
     -f "${DOCKER_ROOT}/bundle/shell/core/runtime.sh" ]] || fail 'bundle lacks the shared Reality target module'
+[[ -f "${DOCKER_ROOT}/bundle/docker/lib/reality-monitor.sh" ]] || fail 'bundle lacks the Docker Reality monitor module'
+[[ -f "${DOCKER_ROOT}/bundle/shell/core/reality_verify.sh" ]] || fail 'bundle lacks the Reality handshake verification module'
 [[ -f "${DOCKER_ROOT}/bundle/shell/core/static_site_renderer.sh" &&
     -f "${DOCKER_ROOT}/bundle/assets/static-sites/sites.sha256" &&
     "$(find "${DOCKER_ROOT}/bundle/assets/static-sites/sites" -type f | wc -l)" -eq 43 ]] ||
@@ -1176,7 +1178,7 @@ runControl 13 broken-bundle "${DOCKER_ROOT}" "${NATIVE_ROOT}" "${CLI_DIR}" insta
 [[ "$(readlink "${DOCKER_ROOT}/bundle")" == "${bundleBefore}" ]] || fail 'failed bundle refresh changed the active bundle'
 [[ "$(<"${DOCKER_ROOT}/data/sentinel")" == "keep" ]] || fail 'failed bundle refresh changed persistent data'
 
-for missing in docker/lib/reality-targets.sh shell/core/runtime.sh shell/core/reality_targets.sh shell/core/cores.sh shell/core/locale.sh \
+for missing in docker/lib/reality-targets.sh docker/lib/reality-monitor.sh shell/core/runtime.sh shell/core/reality_targets.sh shell/core/reality_verify.sh shell/core/cores.sh shell/core/locale.sh \
     docker/lib/schedule.sh docker/lib/geo.sh docker/lib/control-sync.sh docker/lib/control.sh \
     docker/lib/ssh-source.py docker/lib/ssh-source-client.py docker/lib/ssh-journal.py \
     docker/lib/ssh-runtime.sh docker/lib/ssh-runtime.py docker/lib/ssh-collector.py \

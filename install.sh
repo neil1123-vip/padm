@@ -809,6 +809,9 @@ handleScriptCommand() {
     elif [[ "${cronName}" == "SyncSubscriptionGroups" ]]; then
         runSubscriptionGroupSyncCron
         exit $?
+    elif [[ "${cronName}" == "RealityMonitor" ]]; then
+        runRealityMonitor
+        exit $?
     elif [[ "${cronName}" == "SubscriptionControl" ]]; then
         shift
         handleSubscriptionControl "$@"

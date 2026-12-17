@@ -489,6 +489,12 @@ dockerEntryBundleModulesPresent() {
             [[ -f "${sourceRoot}/${required}" && ! -L "${sourceRoot}/${required}" ]] || return 1
         done
     fi
+    if grep -qF '/reality-monitor.sh"' "${sourceRoot}/docker/lib/services.sh"; then
+        [[ -f "${sourceRoot}/docker/lib/reality-monitor.sh" && ! -L "${sourceRoot}/docker/lib/reality-monitor.sh" ]] || return 1
+        if grep -qF '/shell/core/reality_verify.sh"' "${sourceRoot}/docker/lib/reality-monitor.sh"; then
+            [[ -f "${sourceRoot}/shell/core/reality_verify.sh" && ! -L "${sourceRoot}/shell/core/reality_verify.sh" ]] || return 1
+        fi
+    fi
 }
 
 dockerEntryFetchBundle() {

@@ -18,8 +18,21 @@ subscriptionAccountDisplayFunction() {
 }
 
 showAccounts() {
+    if declare -F subscriptionGroupsWithLock >/dev/null; then
+        PADM_SUBSCRIPTION_GROUPS_LOCK_TIMEOUT="${PADM_SUBSCRIPTION_GROUPS_LOCK_TIMEOUT:-0}" \
+            PADM_SUBSCRIPTION_GROUPS_LOCK_SKIP_BUSY=false subscriptionGroupsWithLock showAccountsUnlocked "$@"
+    else
+        showAccountsUnlocked "$@"
+    fi
+}
+
+showAccountsUnlocked() {
     local step=${1:-}
     local protocolId displayFn
+    if declare -F realityMonitorPublicationReady >/dev/null && ! realityMonitorPublicationReady; then
+        errorCard "REALITY 巡检恢复尚未完成，暂缓生成订阅"
+        return 1
+    fi
     readInstallType || return 1
     readInstallProtocolType || return 1
     readConfigHostPathUUID || return 1

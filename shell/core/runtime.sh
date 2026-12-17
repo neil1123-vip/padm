@@ -1050,7 +1050,7 @@ autoInstallValidateRequiredInputs() {
 showInstallArgsHelp() {
     cat <<EOF
 ┌─ padm 非交互安装参数 ──────────────────────────────
-│ 用法: bash install.sh [RenewTLS|UpdateGeo|SyncSubscriptionGroups|SubscriptionControl|InstallSubscription] [options]
+│ 用法: bash install.sh [RenewTLS|UpdateGeo|SyncSubscriptionGroups|RealityMonitor|SubscriptionControl|InstallSubscription] [options]
 ├─ 新人三步走
 │ 1. 推荐直连: bash install.sh --install-type custom --core xray --protocols 1 --entry-host node.example.com --reality-target target.example.com:443
 │ 2. 推荐 XHTTP: bash install.sh --install-type custom --core xray --protocols 2 --entry-host cdn.example.com --reality-target target.example.com:443

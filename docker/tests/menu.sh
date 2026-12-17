@@ -3473,7 +3473,7 @@ cp -R "${PROJECT_ROOT}/docker/lib" "${SOURCE_ROOT}/docker/lib"
 cp -R "${PROJECT_ROOT}/docker/contracts" "${SOURCE_ROOT}/docker/contracts"
 cp "${PROJECT_ROOT}/shell/core/deployment_mode.sh" "${SOURCE_ROOT}/shell/core/deployment_mode.sh"
 cp "${PROJECT_ROOT}/shell/core/stats_grpc.sh" "${SOURCE_ROOT}/shell/core/stats_grpc.sh"
-cp "${PROJECT_ROOT}/shell/core/"{runtime.sh,reality_targets.sh,cores.sh,static_site_renderer.sh,locale.sh} "${SOURCE_ROOT}/shell/core/"
+cp "${PROJECT_ROOT}/shell/core/"{runtime.sh,reality_targets.sh,reality_verify.sh,cores.sh,static_site_renderer.sh,locale.sh} "${SOURCE_ROOT}/shell/core/"
 mkdir -p "${SOURCE_ROOT}/assets"
 cp -R "${PROJECT_ROOT}/assets/static-sites" "${SOURCE_ROOT}/assets/"
 TEST_REF=1111111111111111111111111111111111111111

@@ -977,7 +977,7 @@ dockerMenuRealityTargets() {
         dockerMenuRun protocol target-status || true
         dockerMenuOptions '1. 检测当前目标' '2. 刷新目标库' '3. 扫描指定网段' \
             '4. 同 ASN 抽样扫描' '5. 查看/切换 A 级目标' '6. 手动设置目标站' \
-            '7. 查看目标站黑名单' '0. 返回'
+            '7. 查看目标站黑名单' '8. 自动检测与切换' '0. 返回'
         if ! dockerSetupReadChoice choice '请选择编号（0 或回车返回）: '; then
             [[ "${DOCKER_MENU_SIGNAL}" -ne 130 ]] || continue
             return 0
@@ -1021,7 +1021,27 @@ dockerMenuRealityTargets() {
             dockerMenuRun edit --reality-target "${listener}" "${host}" "${port}" "${sni}" || true
             ;;
         7) dockerMenuRun protocol blocked-targets || true ;;
+        8) dockerMenuRealityMonitor ;;
         *) printf '无效选项，请重新选择。\n' ;;
+        esac
+    done
+}
+
+dockerMenuRealityMonitor() {
+    local choice confirm
+    while :; do
+        dockerMenuHeader 'REALITY 自动检测与切换'
+        dockerMenuRun protocol target-monitor status || true
+        dockerMenuOptions '1. 启用自动检测与切换' '2. 关闭自动检测与切换' '3. 立即检测' '0. 返回'
+        dockerSetupReadChoice choice '请选择编号（0 返回）: ' || return 0
+        case "${choice}" in
+        1)
+            dockerSetupRead confirm '每 5 分钟检查，目标失效时自动切换，必要时更新 SNI 和订阅。确认启用？[y/N]: ' n || continue
+            case "${confirm}" in y|Y|yes|YES) dockerMenuRun protocol target-monitor enable || true ;; esac
+            ;;
+        2) dockerMenuRun protocol target-monitor disable || true ;;
+        3) dockerMenuRun protocol target-monitor run || true ;;
+        *) return 0 ;;
         esac
     done
 }

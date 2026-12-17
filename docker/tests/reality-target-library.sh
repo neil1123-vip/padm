@@ -171,7 +171,7 @@ EOF
 # 保留可信原生算法，下载函数只给出不会执行的扫描器占位文件。
 FIXTURE="${TEST_ROOT}/source"
 mkdir -p "${FIXTURE}/shell/core"
-cp "${ROOT}/shell/core/runtime.sh" "${ROOT}/shell/core/reality_targets.sh" "${ROOT}/shell/core/cores.sh" "${FIXTURE}/shell/core/"
+cp "${ROOT}/shell/core/runtime.sh" "${ROOT}/shell/core/reality_targets.sh" "${ROOT}/shell/core/reality_verify.sh" "${ROOT}/shell/core/cores.sh" "${FIXTURE}/shell/core/"
 cat >>"${FIXTURE}/shell/core/reality_targets.sh" <<'EOF'
 lookupRealityTargetLocation() { printf 'Fixture Location\n'; }
 currentRealityNetworkProfile() { printf '192.0.2.10\tAS64500\tFixture Network\n'; }
@@ -456,4 +456,5 @@ if dockerRealityTargetPathIsSafe "${TEST_ROOT}/linked/file"; then fail '符号�
 [[ "${TRAPS_CHECK}" == "$(trap -p EXIT INT TERM)" ]] || fail 'adapter 覆盖了父 trap'
 [[ "${SOURCE_CHECK}" == "$(sha256sum "${SPEC}")" ]] || fail '目标操作修改了部署规格'
 [[ -z "$(find "${TMPDIR}" -mindepth 1 -print -quit)" ]] || fail 'adapter 留下临时目录'
+bash "${ROOT}/docker/tests/reality-monitor.sh"
 printf 'docker Reality 目标库与原生算法对齐回归通过\n'

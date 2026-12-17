@@ -185,6 +185,7 @@ dockerUsage() {
   padm-docker edit --fail2ban-port <单个 WS 入口 ID> <新公开端口> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --alpn <入口 ID> <h2,http/1.1|http/1.1,h2|http/1.1> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker protocol list
+  padm-docker protocol target-monitor <status|enable|disable|run>
   padm-docker protocol links [入口 ID]
   padm-docker protocol xhttp-status [入口 ID]
   padm-docker protocol encryption-status [入口 ID]
@@ -2460,7 +2461,7 @@ dockerLifecycleCommand() {
         dockerTrafficRuntimeCheck || return "${PADM_DOCKER_RC_HOST}"
         dockerTrafficScheduleInstall && dockerRenewalScheduleInstall &&
             dockerGeoScheduleInstall && dockerControlLogScheduleInstall &&
-            dockerControlSyncScheduleInstall && dockerComposeRun up -d
+            dockerControlSyncScheduleInstall && dockerComposeRun up -d && dockerRealityMonitorScheduleInstall
         ;;
     down)
         [[ "$#" -eq 0 ]] || return "${PADM_DOCKER_RC_USAGE}"
@@ -2468,7 +2469,7 @@ dockerLifecycleCommand() {
         dockerControlLogScheduleRemove || return "${PADM_DOCKER_RC_STATE}"
         dockerControlSyncScheduleRemove || return "${PADM_DOCKER_RC_STATE}"
         dockerTrafficBeforeChange
-        dockerComposeRun down && dockerTrafficScheduleRemove
+        dockerComposeRun down && dockerTrafficScheduleRemove && dockerRealityMonitorScheduleRemove
         ;;
     restart)
         [[ "$#" -eq 0 ]] || return "${PADM_DOCKER_RC_USAGE}"
@@ -2490,7 +2491,7 @@ dockerLifecycleRestart() {
     dockerTrafficRuntimeCheck || return "${PADM_DOCKER_RC_HOST}"
     dockerTrafficScheduleInstall && dockerRenewalScheduleInstall &&
         dockerGeoScheduleInstall && dockerControlLogScheduleInstall &&
-        dockerControlSyncScheduleInstall && dockerComposeRun restart
+        dockerControlSyncScheduleInstall && dockerComposeRun restart && dockerRealityMonitorScheduleInstall
 }
 
 dockerPullManifestImages() {
@@ -2810,6 +2811,7 @@ dockerUpdateCommand() {
     dockerGeoBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerControlLogScheduleBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerControlSyncScheduleBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
+    dockerRealityMonitorBundleCheck "${root}" "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerPortHoppingSupervisorChangeBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" ||
         return "${PADM_DOCKER_RC_BUNDLE}"
     dockerPullManifestImages || return "${PADM_DOCKER_RC_COMPOSE}"
@@ -2848,6 +2850,7 @@ dockerUpdateCommand() {
         ! dockerGeoScheduleInstall ||
         ! dockerControlLogScheduleInstall ||
         ! dockerControlSyncScheduleInstall ||
+        ! dockerRealityMonitorScheduleInstall ||
         ! dockerPortHoppingSupervisorChangeCheck; then
         dockerError '控制脚本切换、启动或健康检查失败，正在恢复旧配置和控制脚本'
         if ! dockerRestoreConfiguration; then
@@ -3076,6 +3079,7 @@ dockerRollbackCommand() {
         dockerAcmeWebrootTransitionValidate "${backup}/config/spec.json" || return "${PADM_DOCKER_RC_STATE}"
     fi
     dockerControlSyncRollbackCheck "${backup}" || return "${PADM_DOCKER_RC_STATE}"
+    dockerRealityMonitorRollbackBundleCheck "${root}" "${backup}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerRealityStreamDeploymentCheck "${backup}/config/spec.json" "${root}/config/spec.json" ||
         return "${PADM_DOCKER_RC_STATE}"
     dockerTrafficSafePath "${root}" "${root}/secrets/renewal" &&
@@ -3103,7 +3107,7 @@ dockerRollbackCommand() {
     dockerPortHoppingSupervisorChangeCheck || return "${PADM_DOCKER_RC_STATE}"
     DOCKER_CONFIG_BACKUP=${backup}
     DOCKER_CONFIG_SWITCHED=1
-    if dockerRestoreConfiguration && dockerTrafficScheduleInstall &&
+    if dockerRestoreConfiguration && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall &&
         dockerPortHoppingSupervisorChangeCheck; then
         DOCKER_CONFIG_BACKUP=${currentBackup}
         dockerCleanupConfigurationCandidate || return "${PADM_DOCKER_RC_STATE}"
@@ -3113,7 +3117,7 @@ dockerRollbackCommand() {
     dockerError '回滚失败，正在尝试恢复当前版本'
     DOCKER_CONFIG_BACKUP=${currentBackup}
     DOCKER_CONFIG_SWITCHED=1
-    dockerRestoreConfiguration && dockerTrafficScheduleInstall ||
+    dockerRestoreConfiguration && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall ||
         dockerError "当前版本或采集调度恢复失败，请检查备份: ${currentBackup}"
     dockerCleanupConfigurationCandidate || true
     return "${PADM_DOCKER_RC_COMPOSE}"
@@ -3221,6 +3225,7 @@ dockerUninstallCommand() {
     dockerRenewalScheduleRemove || return "${PADM_DOCKER_RC_STATE}"
     dockerControlLogScheduleRemove || return "${PADM_DOCKER_RC_STATE}"
     dockerControlSyncScheduleRemove || return "${PADM_DOCKER_RC_STATE}"
+    dockerRealityMonitorUninstall "${root}" || return "${PADM_DOCKER_RC_STATE}"
     if ((composeConfigured)); then
         dockerComposeRun down || return $?
     else
@@ -3256,6 +3261,7 @@ dockerCommandInterrupted() {
     dockerMaintenanceScheduleInterrupted traffic || true
     dockerControlLogScheduleInterrupted || true
     dockerControlSyncScheduleInterrupted || true
+    dockerRealityMonitorScheduleInterrupted || true
     dockerGeoScheduleInterrupted || true
     dockerGeoInterrupted || true
     dockerRenewalScheduleInterrupted || true
@@ -3814,7 +3820,14 @@ dockerMain() {
     setup) dockerSetupCommand "$@" ;;
     reinstall) dockerReinstallCommand "$@" ;;
     edit) dockerEditCommand "$@" ;;
-    protocol) dockerProtocolCommand "$@" ;;
+    protocol)
+        if [[ "${1:-}" == target-monitor ]]; then
+            shift
+            dockerRealityMonitorCommand "$@"
+        else
+            dockerProtocolCommand "$@"
+        fi
+        ;;
     account) dockerAccountCommand "$@" ;;
     subscription | share) dockerSubscriptionCommand "$@" ;;
     business) dockerBusinessCommand "$@" ;;
@@ -3861,6 +3874,7 @@ dockerMain() {
     dockerMaintenanceScheduleInterrupted traffic || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
     dockerControlLogScheduleInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
     dockerControlSyncScheduleInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
+    dockerRealityMonitorScheduleInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
     dockerGeoScheduleInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
     dockerGeoInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}
     dockerRenewalScheduleInterrupted || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_STATE}

@@ -5,6 +5,7 @@ listRegressionRealitySuiteCandidatesChildSelectors() {
         reality-candidates-fast \
         reality-asn-scan-plan \
         reality-candidates-full \
+        reality-monitor \
         reality-public-ip
 }
 
@@ -13,6 +14,9 @@ registerRegressionFunctionLeaf reality-asn-scan-plan runRealityAsnScanPlanRegres
 registerRegressionFunctionLeaf reality-candidates-full runRealityCandidateFullRegression
 registerRegressionFunctionLeaf reality-public-ip runPublicIPIPv4FallbackRegression
 registerRegressionFunctionLeaf reality-profile-failure runRealityProfileFailureRegression
+registerRegressionFunctionLeaf reality-monitor runRealityMonitorRegression
+registerRegressionFunctionLeaf docker-reality-monitor runDockerRealityMonitorRegression
+registerRegressionFunctionLeaf docker-reality-monitor-handshake-real runDockerRealityMonitorHandshakeRealRegression
 
 listRegressionRealityConfigChildSelectors() {
     printf '%s\n' \

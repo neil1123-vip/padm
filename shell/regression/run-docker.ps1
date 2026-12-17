@@ -430,7 +430,8 @@ try {
         'docker-routing-direct-block-real', 'docker-routing-block-ips-real', 'docker-routing-block-ips-resolved-real',
         'docker-routing-block-ips-resolved-egress-real', 'docker-routing-block-bt-real',
         'docker-routing-region-real', 'docker-routing-warp-real', 'docker-http-relay-real',
-        'docker-vless-encryption-real', 'docker-vless-encryption-focused', 'docker-reality-hybrid-only-real')) {
+        'docker-vless-encryption-real', 'docker-vless-encryption-focused', 'docker-reality-hybrid-only-real',
+        'docker-reality-monitor-handshake-real')) {
         # 仅复制已有本机镜像的程序到隔离回归容器，不安装宿主工具或挂载 Docker Socket。
         $cores = Join-Path $runDir 'routing-cores'
         New-Item -ItemType Directory -Path $cores | Out-Null
@@ -443,9 +444,9 @@ try {
                 'docker-routing-block-ips-resolved-egress-real') -and
                 $entry.name -eq 'xray') { continue }
             if ($Selector -in @('docker-http-relay-real', 'docker-vless-encryption-real',
-                'docker-vless-encryption-focused', 'docker-reality-hybrid-only-real') -and
+                'docker-vless-encryption-focused', 'docker-reality-hybrid-only-real', 'docker-reality-monitor-handshake-real') -and
                 $entry.name -eq 'sing-box') { continue }
-            if ($Selector -eq 'docker-reality-hybrid-only-real') {
+            if ($Selector -in @('docker-reality-hybrid-only-real', 'docker-reality-monitor-handshake-real')) {
                 $entry.reference = 'ghcr.io/neil1123-vip/padm-xray@sha256:0f768569d91783b640b911da2956c7db5f3d4607852a8489968c3a571cd45bf7'
             }
             $info = & $docker image inspect $entry.reference

@@ -1877,7 +1877,7 @@ cleanupPadmCronJobsOnUninstall() {
         action = $(command + 1)
         nextArg = $(command + 2)
         if ($1 !~ /^#/ && $command == "/etc/padm/install.sh" &&
-            (action == "RenewTLS" || action == "UpdateGeo" || action == "SyncSubscriptionGroups") &&
+            (action == "RenewTLS" || action == "UpdateGeo" || action == "SyncSubscriptionGroups" || action == "RealityMonitor") &&
             (nextArg == "" || nextArg ~ /^(>|2>|#)/)) next
         print
       }' \
@@ -1916,6 +1916,7 @@ cleanupPadmManagedRootOnUninstall() {
         "${installRoot%/}/reality_entry_host"
         "${installRoot%/}/reality_target_blocked.tsv"
         "${installRoot%/}/reality_targets_results.tsv"
+        "${installRoot%/}/reality_monitor"
         "${installRoot%/}/reality_stream_split.json"
         "${installRoot%/}/vless_encryption.json"
         "${installRoot%/}/alone_backup.conf"
@@ -3256,6 +3257,7 @@ manageRealityTarget() {
         menuItem 5 "查看/切换 A 级目标" "浏览目标库中的 A 级目标"
         menuItem 6 "手动设置目标站" "输入 host[:port] 和可选 SNI"
         menuItem 7 "查看目标站黑名单" "查看刷新和扫描时排除的目标"
+        menuItem 8 "自动巡检" "设置目标失效时的自动恢复"
         menuReturnItem 0 "返回 REALITY 管理"
         menuClose
         menuReadChoice reality_target_manage_menu "请选择：" selectTargetMenu interactive || return 0
@@ -3298,6 +3300,9 @@ manageRealityTarget() {
             ;;
         7)
             showRealityTargetBlockedCandidates
+            ;;
+        8)
+            showRealityMonitorMenu || true
             ;;
         0)
             return 0

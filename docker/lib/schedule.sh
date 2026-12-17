@@ -13,7 +13,7 @@ DOCKER_MAINTENANCE_KEEP_SERVICE=0
 dockerMaintenanceScheduleRestore() {
     local snapshot=$1 unitDir=$2 systemdReady=$3 timerEnabled=$4 timerActive=$5 job=$6 file failed=0
     local keepService=${7:-0} recoveryRoot=${8:-}
-    case "${job}" in renewal|geo|traffic|control-log|control-sync) ;; *) return 1 ;; esac
+    case "${job}" in renewal|geo|traffic|control-log|control-sync|reality-monitor) ;; *) return 1 ;; esac
     if [[ "${systemdReady}" == 1 ]]; then
         [[ ! -f "${unitDir}/padm-docker-${job}.timer" ]] ||
             systemctl disable --now "padm-docker-${job}.timer" >/dev/null 2>&1 || return 1
@@ -211,6 +211,7 @@ dockerMaintenanceScheduleCommit() {
     geo) DOCKER_MAINTENANCE_CHANGED=0 DOCKER_GEO_SWITCHED=0 ;;
     control-log) DOCKER_MAINTENANCE_CHANGED=0 DOCKER_CONTROL_LOG_SWITCHED=0 ;;
     control-sync) DOCKER_MAINTENANCE_CHANGED=0 DOCKER_CONTROL_SYNC_SCHEDULE_SWITCHED=0 ;;
+    reality-monitor) DOCKER_MAINTENANCE_CHANGED=0 DOCKER_REALITY_MONITOR_SCHEDULE_HELD=0 ;;
     traffic) DOCKER_MAINTENANCE_CHANGED=0 ;;
     *) return 1 ;;
     esac
@@ -226,7 +227,7 @@ dockerMaintenanceScheduleApply() {
     local systemdReady=0 cronReady=0 timerEnabled=0 timerActive=0 haveUnits=0 haveCron=0 recoverySnapshot=0
     local pendingDevice unitDevice
     local -a unitCheck=()
-    case "${action}" in install|remove) ;; check) [[ "${job}" == control-log || "${job}" == control-sync ]] || return 1 ;; *) return 1 ;; esac
+    case "${action}" in install|remove) ;; check) [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]] || return 1 ;; *) return 1 ;; esac
     case "${job}" in
     renewal)
         marker='# padm-docker TLS 自动续期'
@@ -273,6 +274,15 @@ dockerMaintenanceScheduleApply() {
         timeout=0
         timerOptions='AccuracySec=1s'
         ;;
+    reality-monitor)
+        marker='# padm-docker REALITY 自动检测'
+        command='protocol target-monitor run'
+        calendar='*-*-* *:0/5:00'
+        cronSchedule='*/5 * * * *'
+        description='padm Docker REALITY target monitoring'
+        timerDescription='Check padm Docker REALITY targets every five minutes'
+        timerOptions='AccuracySec=1s'
+        ;;
     *) return 1 ;;
     esac
     [[ -z "${DOCKER_MAINTENANCE_SNAPSHOT:-}" ]] || return 1
@@ -286,7 +296,7 @@ dockerMaintenanceScheduleApply() {
     unitDir=${PADM_DOCKER_SYSTEMD_DIR:-/etc/systemd/system}
     [[ "${root}" =~ ^/[A-Za-z0-9._/-]+$ && "${cli}" =~ ^/[A-Za-z0-9._/-]+$ &&
         "${bashPath}" =~ ^/[A-Za-z0-9._/-]+$ && "${unitDir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
-    if [[ "${job}" == control-log || "${job}" == control-sync ]]; then
+    if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
         # 新任务完整核对模板，不能把同 marker 的改写任务当作受管调度。
         controlLogService=$(cat <<EOF
 ${marker}
@@ -353,14 +363,14 @@ EOF
     for file in "padm-docker-${job}.service" "padm-docker-${job}.timer"; do
         legacy=0
         [[ ! -L "${unitDir}/${file}" ]] || return 1
-        if [[ "${job}" == control-log || "${job}" == control-sync ||
+        if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ||
             ( ( "${job}" == traffic || "${job}" == geo || "${job}" == renewal ) && "${DOCKER_RECOVERY_STARTED:-0}" == 1 ) ]]; then
             [[ ! -e "${unitDir}/${file}.d" && ! -L "${unitDir}/${file}.d" ]] || return 1
         fi
         if [[ -e "${unitDir}/${file}" ]]; then
             [[ -f "${unitDir}/${file}" && -O "${unitDir}/${file}" ]] &&
                 grep -qxF "${marker}" "${unitDir}/${file}" || return 1
-            if [[ "${job}" == control-log || "${job}" == control-sync ]]; then
+            if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
                 [[ "$(stat -c '%u:%g:%a:%h' "${unitDir}/${file}")" == 0:0:644:1 ]] || return 1
                 if [[ "${file}" == *.service ]]; then
                     expected=${controlLogService}
@@ -430,7 +440,7 @@ EOF
             fragment=$(systemctl show --property=FragmentPath --value "${file}" 2>/dev/null) || return 1
             [[ -z "${fragment}" ||
                 ( "${fragment}" == "${unitDir}/${file}" && -f "${unitDir}/${file}" ) ]] || return 1
-            if [[ "${job}" == control-log || "${job}" == control-sync ||
+            if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ||
                 ( ( "${job}" == traffic || "${job}" == geo || "${job}" == renewal ) && "${DOCKER_RECOVERY_STARTED:-0}" == 1 ) ]]; then
                 dropIns=$(systemctl show --property=DropInPaths --value "${file}" 2>/dev/null) || return 1
                 [[ -z "${dropIns}" ]] || return 1
@@ -481,7 +491,7 @@ EOF
             '{backend:$backend,installed:($backend != "none"),active:$active}'
         return $?
     fi
-    if [[ "${action}" == install && "${job}" == control-sync && "${syncLegacy}" == 0 ]]; then
+    if [[ "${action}" == install && ( "${job}" == control-sync || "${job}" == reality-monitor ) && "${syncLegacy}" == 0 ]]; then
         # 同步提交和失败恢复均会重装调度；完整核验后的原任务不得停止自身。
         if [[ "${systemdReady}" == 1 && "${haveCron}" == 0 &&
             -f "${unitDir}/padm-docker-${job}.service" && -f "${unitDir}/padm-docker-${job}.timer" &&
@@ -568,7 +578,7 @@ EOF
             '$0 != owned && ($0 != legacy || legacy == "")' | crontab - || exit 1
     fi
     if [[ "${action}" == install && "${systemdReady}" == 1 ]]; then
-        if [[ "${job}" == control-log || "${job}" == control-sync ]]; then
+        if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
             printf '%s\n' "${controlLogService}" >"${snapshot}/new.service" &&
                 printf '%s\n' "${controlLogTimer}" >"${snapshot}/new.timer" || exit 1
         else
@@ -641,6 +651,10 @@ EOF
             [[ -z "${DOCKER_CONTROL_SYNC_SCHEDULE_STAGE:-}" ||
                 "${DOCKER_CONTROL_SYNC_SCHEDULE_SWITCHED:-0}" != 1 ]] || return 0
             dockerMaintenanceScheduleCommit control-sync
+            ;;
+        reality-monitor)
+            [[ "${DOCKER_REALITY_MONITOR_SCHEDULE_HELD:-0}" != 1 ]] || return 0
+            dockerMaintenanceScheduleCommit reality-monitor
             ;;
         traffic)
             [[ "${DOCKER_RECOVERY_STARTED:-0}" != 1 ]] || return 0

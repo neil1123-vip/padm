@@ -21,6 +21,10 @@ source "${CORE_DIR}/protocols.sh"
 # shellcheck source=/dev/null
 source "${CORE_DIR}/reality_targets.sh"
 # shellcheck source=/dev/null
+source "${CORE_DIR}/reality_verify.sh"
+# shellcheck source=/dev/null
+source "${CORE_DIR}/reality_monitor.sh"
+# shellcheck source=/dev/null
 source "${CORE_DIR}/services.sh"
 # shellcheck source=/dev/null
 source "${CORE_DIR}/state.sh"

@@ -137,7 +137,7 @@ dockerRealityTargetAction() (
             [[ ! -e "${state}/${commitFile}" || -f "${state}/${commitFile}" ]] || return 1
     done
     case "${action}" in
-    status | blocked | library | select | candidates | validate) ;;
+    status | blocked | library | select | candidates | validate | monitor) ;;
     check | refresh | block | scan-range | scan-asn) mutation=1 ;;
     *) dockerError "未知 REALITY 目标库动作: ${action}"; return 2 ;;
     esac
@@ -157,6 +157,9 @@ dockerRealityTargetAction() (
     trap 'status=$?; rm -rf -- "${work}"; exit "${status}"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    if [[ "${action}" == monitor ]]; then
+        trap 'status=$?; dockerRealityMonitorRunCleanup || status=1; rm -rf -- "${work}"; exit "${status}"' EXIT
+    fi
     # shellcheck source=/dev/null
     source "${DOCKER_BUNDLE_SOURCE_ROOT}/shell/core/runtime.sh" || return 1
     # shellcheck source=/dev/null
@@ -227,7 +230,7 @@ dockerRealityTargetAction() (
     fetchPublicIP() { fetchUrlToStdout https://api.ipify.org 1 5; }
     dockerTargetNetworkFile() {
         local queriedHost=$1 cache recordsFile stageFile
-        cache=$(printf '%s' "${queriedHost}" | sha256sum) || return 1
+        cache=$(printf '%s\t%s' "${dockerRealityProbeNetwork:-}" "${queriedHost}" | sha256sum) || return 1
         recordsFile="${work}/network-${cache%% *}"
         if [[ ! -f "${recordsFile}" ]]; then
             # 同一主机可以并行复测，ASN 查询只遍历已发布的 network-*。
@@ -242,7 +245,7 @@ dockerRealityTargetAction() (
     }
     dockerTargetCnameFile() {
         local queriedHost=$1 cache cnameFile stageFile
-        cache=$(printf '%s' "${queriedHost}" | sha256sum) || return 1
+        cache=$(printf '%s\t%s' "${dockerRealityProbeNetwork:-}" "${queriedHost}" | sha256sum) || return 1
         cnameFile="${work}/cname-${cache%% *}"
         if [[ ! -f "${cnameFile}" ]]; then
             stageFile=$(mktemp "${work}/.cname.XXXXXX") || return 1
@@ -379,6 +382,10 @@ dockerRealityTargetAction() (
     status) [[ -z "${records}" ]] || dockerTargetStatus; return 0 ;;
     blocked) showRealityTargetBlockedCandidates; return 0 ;;
     library) showRealityTargetScanResults "${1:-all}" once "${2:-1}"; return $? ;;
+    monitor)
+        dockerRealityMonitorRun "${specFile}" "${work}"
+        return $?
+        ;;
     select | candidates)
         selectedFile=${1:-}
         dockerRealityTargetPathIsSafe "${selectedFile}" &&
@@ -447,7 +454,7 @@ dockerRealityTargetAction() (
         commitFile=results.tsv
         ;;
     refresh)
-        case "${1:-recommended}" in recommended | recommended_only | all) ;; *) return 2 ;; esac
+        case "${1:-recommended}" in recommended | recommended_only | all | library_only) ;; *) return 2 ;; esac
         scanLocalAsnRealityTargets "${1:-recommended}" || return 1
         commitFile=results.tsv
         ;;

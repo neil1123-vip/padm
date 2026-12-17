@@ -689,11 +689,11 @@ realityTargetRefreshRecords() {
     local resultsFile line target parsed host port candidateKey sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note _location
     local -A seenTargets=()
     case "${scope}" in
-    recommended | recommended_only | all) ;;
+    recommended | recommended_only | library_only | all) ;;
     *) return 1 ;;
     esac
     resultsFile=$(realityTargetManagedResultsFile) || return 1
-    if [[ "${scope}" == "recommended" && -s "${resultsFile}" ]]; then
+    if [[ "${scope}" == @(recommended|library_only) && -s "${resultsFile}" ]]; then
         while IFS= read -r line; do
             IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note _location <<<"${line//$'\t'/$'\x1f'}"
             [[ -n "${target}" ]] || continue
@@ -702,7 +702,7 @@ realityTargetRefreshRecords() {
             host=${host,,}
             port=${parsed##*:}
             seenTargets["$(formatRealityTarget "${host}" "${port}")"]=1
-            [[ "${cdnRisk}" == "no" && "${score}" == "A" ]] || continue
+            [[ "${scope}" == "library_only" || ( "${cdnRisk}" == "no" && "${score}" == "A" ) ]] || continue
             realityTargetCandidateBlocked "${host}" && continue
             printf '%s\n' "${line}"
         done < <(awk -F'\t' '
@@ -710,6 +710,7 @@ realityTargetRefreshRecords() {
           END {for (i = 1; i <= count; i++) print line[order[i]]}
         ' "${resultsFile}")
     fi
+    [[ "${scope}" != "library_only" ]] || return 0
     while IFS='|' read -r candidateHost sni name _region category cdnRisk _rank _recommended note; do
         [[ "${scope}" == "all" || "${_recommended}" == "yes" ]] || continue
         target=$(formatRealityTarget "${candidateHost}" 443)
@@ -1777,6 +1778,103 @@ validateRealityTargetSelection() {
     else
         realityTargetStatusBlock green "REALITY 目标站" "已通过安全校验: ${target}" "cdn_risk=no，评分=${score}"
     fi
+}
+
+realityMonitorRefreshDue() {
+    (( $2 == 0 || $1 - $2 >= 1800 ))
+}
+
+realityMonitorSwitchAllowed() {
+    (( $2 == 0 || $1 - $2 >= 3600 ))
+}
+
+realityMonitorWithinBudget() {
+    local remaining
+    if [[ -z "${realityMonitorDeadline:-}" ]]; then
+        "$@"
+        return
+    fi
+    remaining=$((realityMonitorDeadline - $(date +%s)))
+    (( remaining > 0 )) || return 124
+    padmRunCancelableCommand --timeout "${remaining}" "$@"
+}
+
+realityMonitorCandidateHealthy() {
+    local detector=$1 target=$2 sni=$3 parsed host port probe risk score tls13
+    local _ip _asn _org _pqc _certLength _note
+    [[ -n "${detector}" ]] || return 1
+    parsed=$(parseHostPort "${target}" 443)
+    host=${parsed%:*} port=${parsed##*:}
+    validateRealityTarget "${host}" "${port}" && padmIsValidHostName "${sni}" || return 1
+    ! realityTargetCandidateBlocked "${host}" || return 1
+    probe=$(realityMonitorWithinBudget probeRealityTargetEndpoint "${detector}" "${target}" "${sni}") || return $?
+    IFS=$'\t' read -r risk _ip _asn _org score _pqc _certLength tls13 _note <<<"${probe}"
+    [[ "${risk}" == no && "${score}" == A && "${tls13}" == yes ]]
+}
+
+realityMonitorTryCandidates() {
+    local oldTarget=$1 oldSni=$2 applyCandidate=$3 results detector profile currentIp currentAsn cityKey ordered
+    local phase target cachedSni checkedAt sni status _org key attempts
+    local candidateDeadline=${realityMonitorDeadline:-} realityMonitorDeadline=${realityMonitorDeadline:-}
+    local metadataDeadline
+    local -A seen=()
+    results=$(realityTargetManagedResultsFile) || return 4
+    [[ -s "${results}" ]] || return 1
+    detector=$(realityTargetDetector) || return 4
+    if [[ -n "${candidateDeadline}" ]]; then
+        metadataDeadline=$(( $(date +%s) + 10 ))
+        (( metadataDeadline <= candidateDeadline )) || metadataDeadline=${candidateDeadline}
+        realityMonitorDeadline=${metadataDeadline}
+    fi
+    profile=$(realityMonitorWithinBudget currentRealityNetworkProfile 2>/dev/null) || profile=
+    IFS=$'\t' read -r currentIp currentAsn _org <<<"${profile}"
+    cityKey=$(realityMonitorWithinBudget currentRealityTargetCity "${currentIp}" 2>/dev/null) || cityKey=
+    ordered=$(awk -F '\t' -v asn="${currentAsn}" -v city="${cityKey}" -v now="$(date +%s)" '
+      $1 != "" && $2 != "" && $5 == "no" && $10 == "A" && $13 == "yes" {
+        if ($17 ~ /^[0-9]+$/ && ($17 + 0) <= now) next
+        sameAsn = (asn != "" && asn != "unknown" && $7 == asn)
+        sameCity = (city != "" && city != "unknown" && $18 == city)
+        print 4 - (2 * sameAsn + sameCity) "\t" $1 "\t" $2 "\t" $14
+      }
+    ' "${results}" | LC_ALL=C sort -s -t $'\t' -k1,1n | cut -f2-) || return 4
+    # 即使档案 SNI 不同，也先验证每个候选是否兼容当前订阅的 SNI。
+    for phase in preserve recorded; do
+        attempts=0
+        realityMonitorDeadline=${candidateDeadline}
+        if [[ "${phase}" == preserve && -n "${candidateDeadline}" ]]; then
+            realityMonitorDeadline=$(date +%s)
+            realityMonitorDeadline=$((realityMonitorDeadline + (candidateDeadline - realityMonitorDeadline) / 2))
+        fi
+        while IFS=$'\t' read -r target cachedSni checkedAt; do
+            [[ -n "${target}" && -n "${cachedSni}" ]] || continue
+            sni=${oldSni}
+            [[ "${phase}" == preserve ]] || sni=${cachedSni}
+            [[ "${target,,}" != "${oldTarget,,}" || "${sni,,}" != "${oldSni,,}" ]] || continue
+            key="${target,,}|${sni,,}"
+            [[ -z "${seen[${key}]:-}" ]] || continue
+            seen["${key}"]=1
+            (( attempts < 10 )) || break
+            attempts=$((attempts + 1))
+            [[ -z "${realityMonitorDeadline}" ]] || (( $(date +%s) < realityMonitorDeadline )) || break
+            status=0
+            if [[ "${sni,,}" != "${cachedSni,,}" || ! "${checkedAt}" =~ ^[1-9][0-9]{0,9}$ ]] ||
+                (( ${realityMonitorRefreshedAt:-0} == 0 || checkedAt < realityMonitorRefreshedAt )); then
+                realityMonitorCandidateHealthy "${detector}" "${target}" "${sni}" || status=$?
+            else
+                local parsed host port
+                parsed=$(parseHostPort "${target}" 443)
+                host=${parsed%:*} port=${parsed##*:}
+                validateRealityTarget "${host}" "${port}" && padmIsValidHostName "${sni}" &&
+                    ! realityTargetCandidateBlocked "${host}" || status=1
+            fi
+            [[ "${status}" != 124 ]] || break
+            [[ "${status}" == 0 ]] || continue
+            status=0
+            "${applyCandidate}" "${target}" "${sni}" || status=$?
+            [[ "${status}" == 1 ]] || return "${status}"
+        done <<<"${ordered}"
+    done
+    return 1
 }
 
 formatRealityTarget() {
@@ -3375,7 +3473,7 @@ scanLocalAsnRealityTargets() {
     local slot resolved=0 failed=0 sameAsn=0 sameProvider=0 differentNetwork=0 unknownNetwork=0 commitStatus=0
     local -a candidates=() jobHosts=()
     case "${refreshScope}" in
-    recommended | recommended_only | all) ;;
+    recommended | recommended_only | library_only | all) ;;
     *) return 1 ;;
     esac
     scanStart=$(date +%s)
@@ -3395,6 +3493,8 @@ scanLocalAsnRealityTargets() {
         refreshSource="全部候选清单（不含目标库）"
     elif [[ "${refreshScope}" == "recommended_only" ]]; then
         refreshSource="推荐候选（不含目标库）"
+    elif [[ "${refreshScope}" == "library_only" ]]; then
+        refreshSource="目标库"
     elif [[ -s "${resultsFile}" ]]; then
         refreshSource="目标库 + 推荐候选"
     else
@@ -3527,6 +3627,7 @@ realitySingBoxGrpcConfigPath() {
 applyRealityTargetToInstalledConfigs() {
     local target=$1
     local sni=$2
+    shift 2
     local parsed host port changed=false
     local applyLog configFile configIndex filter
     local -a configFiles=(
@@ -3536,6 +3637,8 @@ applyRealityTargetToInstalledConfigs() {
         "$(realitySingBoxVisionConfigPath)"
         "$(realitySingBoxGrpcConfigPath)"
     )
+    local -a selectedIndexes=("${@}")
+    (( $# > 0 )) || selectedIndexes=("${!configFiles[@]}")
     REALITY_TARGET_APPLY_FAILURE_LOG=
     REALITY_TARGET_APPLY_FAILURE_PATH=
     applyLog=$(realityTargetTmpPath padm-reality-target-apply.log)
@@ -3553,7 +3656,8 @@ applyRealityTargetToInstalledConfigs() {
         return 1
     fi
 
-    for configIndex in "${!configFiles[@]}"; do
+    for configIndex in "${selectedIndexes[@]}"; do
+        [[ "${configIndex}" =~ ^[0-4]$ ]] || return 1
         configFile=${configFiles[configIndex]}
         [[ -f "${configFile}" ]] || continue
         case "${configIndex}" in
@@ -3612,6 +3716,7 @@ applyRealityTargetToInstalledConfigs() {
     fi
 
     rm -f "${applyLog}" >/dev/null 2>&1 || true
+    (( $# == 0 )) || return 0
     realityTargetHost=${host}
     realityTargetPort=${port}
     realitySNI=${sni}
@@ -3635,14 +3740,16 @@ restoreRealityTargetRuntimeState() {
 }
 
 validateRealityTargetConfigAfterChange() {
-    local logFile
-    if [[ -f "$(realityXrayVisionConfigPath)" || -f "$(realityXrayGrpcConfigPath)" || -f "$(realityXrayXhttpConfigPath)" ]]; then
+    local logFile scope=" ${*} "
+    if [[ ( $# == 0 || "${scope}" == *' xray '* ) &&
+        ( -f "$(realityXrayVisionConfigPath)" || -f "$(realityXrayGrpcConfigPath)" || -f "$(realityXrayXhttpConfigPath)" ) ]]; then
         if [[ -f "$(coreXrayBinaryPath)" && -x "$(coreXrayBinaryPath)" ]]; then
             logFile=$(realityTargetTmpPath padm-reality-target-xray-test.log)
             "$(coreXrayBinaryPath)" -test -confdir "$(coreXrayConfigDir)" >"${logFile}" 2>&1 || return 1
         fi
     fi
-    if [[ -f "$(realitySingBoxVisionConfigPath)" || -f "$(realitySingBoxGrpcConfigPath)" ]]; then
+    if [[ ( $# == 0 || "${scope}" == *' sing-box '* ) &&
+        ( -f "$(realitySingBoxVisionConfigPath)" || -f "$(realitySingBoxGrpcConfigPath)" ) ]]; then
         if [[ -f "$(coreSingBoxBinaryPath)" && -x "$(coreSingBoxBinaryPath)" ]]; then
             logFile=$(realityTargetTmpPath padm-reality-target-sing-box-test.log)
             singBoxMergeConfigForValidation "$(coreSingBoxBinaryPath)" "${logFile}" check || return 1

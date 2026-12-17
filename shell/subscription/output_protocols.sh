@@ -10,18 +10,28 @@ vlessEncryptionForConfig() {
     local configFile=$1
     local inboundIndex=$2
     local stateFile=${PADM_VLESS_ENCRYPTION_STATE_FILE:-/etc/padm/xray/vless_encryption.json}
-    local configDecryption encryption
+    local enabled
 
     if [[ "${coreInstallType}" != "1" || ! -f "${configFile}" ]]; then
         printf 'none\n'
         return
     fi
-    configDecryption=$(jq -ser "select(length == 1 and (.[0] | type) == \"object\") | .[0].inbounds[${inboundIndex}].settings.decryption | if . == null then \"none\" else . end | select(type == \"string\" and (any(explode[]; . < 32 or . == 127) | not))" "${configFile}" 2>/dev/null) || return 1
-    if [[ -z "${configDecryption}" || "${configDecryption}" == "none" ]]; then
+    enabled=$(jq -ser --argjson index "${inboundIndex}" '
+        select(length == 1 and (.[0] | type) == "object") |
+        (.[0].inbounds[$index].settings.decryption | if . == null then "none" else . end) |
+        select(type == "string" and (any(explode[]; . < 32 or . == 127) | not)) |
+        if . == "" or . == "none" then "no" else "yes" end
+    ' "${configFile}" 2>/dev/null) || return 1
+    if [[ "${enabled}" == no ]]; then
         printf 'none\n'
         return
     fi
-    encryption=$(jq -ser --arg decryption "${configDecryption}" '
+    # 服务端私密解密材料只在 jq 内比较，命令行仅包含文件路径和入站索引。
+    jq -ser --slurpfile config "${configFile}" --argjson index "${inboundIndex}" '
+        select(($config | length) == 1 and ($config[0] | type) == "object") |
+        $config[0].inbounds[$index].settings.decryption as $decryption |
+        select($decryption | type == "string" and . != "" and . != "none" and
+            (any(explode[]; . < 32 or . == 127) | not)) |
         select(length == 1 and (.[0] | type) == "object") | .[0] |
         select(.enabled == true and
             .decryption == $decryption and
@@ -30,8 +40,7 @@ vlessEncryptionForConfig() {
             .encryption != "" and
             .encryption != "none") |
         .encryption
-    ' "${stateFile}" 2>/dev/null) || return 1
-    printf '%s\n' "${encryption}"
+    ' "${stateFile}" 2>/dev/null
 }
 
 emitVlessTcpSubscribeOutput() {

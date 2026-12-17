@@ -7,6 +7,8 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/renewal.sh" || return 1
 # shellcheck source=/dev/null
 source "$(dirname -- "${BASH_SOURCE[0]}")/schedule.sh" || return 1
 # shellcheck source=/dev/null
+source "$(dirname -- "${BASH_SOURCE[0]}")/reality-monitor.sh" || return 1
+# shellcheck source=/dev/null
 source "$(dirname -- "${BASH_SOURCE[0]}")/geo.sh" || return 1
 # shellcheck source=/dev/null
 source "$(dirname -- "${BASH_SOURCE[0]}")/control-sync.sh" || return 1
@@ -1783,7 +1785,12 @@ dockerFallbackAlpnStatus() {
 
 dockerRealityProbeRun() (
     local seconds=$1 directory cidFile status=0 cid=
+    local -a network=()
     shift
+    if [[ -n "${dockerRealityProbeNetwork:-}" ]]; then
+        [[ "${dockerRealityProbeNetwork}" == host || "${dockerRealityProbeNetwork}" =~ ^container:[0-9a-f]{64}$ ]] || return 1
+        network=(--network "${dockerRealityProbeNetwork}")
+    fi
     directory=$(mktemp -d "${TMPDIR:-/tmp}/padm-reality-probe.XXXXXX") || return 1
     cidFile="${directory}/cid"
     trap 'status=$?; if [[ -f "${cidFile}" && ! -L "${cidFile}" ]]; then cid=$(<"${cidFile}"); fi; if [[ "${cid}" =~ ^[a-f0-9]{64}$ ]]; then docker rm -f "${cid}" >/dev/null 2>&1 || true; fi; rm -f -- "${cidFile}"; rmdir -- "${directory}"; exit "${status}"' EXIT
@@ -1791,12 +1798,13 @@ dockerRealityProbeRun() (
     trap 'exit 143' TERM
     # 保留终端信号组；私有 cidfile 仅用于退出时清理本次容器。
     timeout --foreground -k 2 "${seconds}" docker run --rm --cidfile "${cidFile}" --read-only \
-        --cap-drop ALL --security-opt no-new-privileges "$@" || status=$?
+        --cap-drop ALL --security-opt no-new-privileges "${network[@]}" "$@" || status=$?
     return "${status}"
 )
 
 dockerRealityTargetNetworkRecords() {
     local opsImage=$1 host=$2
+    shift 2
     dockerRealityProbeRun 60 --entrypoint python3 "${opsImage}" -c '
 import json
 import socket
@@ -1822,6 +1830,9 @@ for family in (socket.AF_INET, socket.AF_INET6):
             addresses.append(ip)
 if not addresses:
     raise SystemExit(2)
+if len(sys.argv) > 2 and sys.argv[2] == "addresses":
+    print("\n".join(addresses))
+    raise SystemExit(0)
 
 for ip in addresses:
     asn = org = ""
@@ -1857,7 +1868,7 @@ for ip in addresses:
     org = " ".join(org.split())
     org = "".join(char for char in org if ord(char) >= 32 and ord(char) != 127)[:256]
     print(ip, asn or "unknown", org or "unknown", sep="\t")
-' "${host}"
+' "${host}" "$@"
 }
 
 dockerRealityTargetTlsPing() {
@@ -7435,11 +7446,12 @@ dockerValidateUpdateCandidate() {
 }
 
 dockerRemoveConfigurationTargets() {
-    local root relative target includeStatic=${1:-1}
+    local root relative target includeStatic=${1:-1} deferSubscription=${2:-0}
     local -a targets=()
     root=$(dockerInstallRoot) || return 1
     while IFS= read -r relative; do
         [[ "${relative}" != data/static || "${includeStatic}" == 1 ]] || continue
+        [[ "${relative}" != data/subscription || "${deferSubscription}" == 0 ]] || continue
         target="${root}/${relative}"
         [[ -e "${target}" || -L "${target}" ]] || continue
         [[ ! -L "${target}" ]] &&
@@ -7466,7 +7478,7 @@ EOF
 }
 
 dockerInstallCandidate() {
-    local candidate=$1 backup=$2 root relative source target
+    local candidate=$1 backup=$2 deferSubscription=${3:-0} root relative source target
     local intTrap termTrap pending=0 prepareStatus=1 integrationInput
     root=$(dockerInstallRoot) || return 1
     dockerRealityStreamDeploymentCheck "${candidate}/config/spec.json" "${root}/config/spec.json" || return 1
@@ -7561,7 +7573,7 @@ dockerInstallCandidate() {
             dockerWireGuardMigrationInstall "${candidate}" || return 1
         fi
     fi
-    dockerRemoveConfigurationTargets || return 1
+    dockerRemoveConfigurationTargets 1 "${deferSubscription}" || return 1
     if grep -qxF deployment.json "${backup}/present"; then
         cp -- "${backup}/deployment.json" "${root}/deployment.previous.json" || return 1
         chmod 0640 "${root}/deployment.previous.json" || return 1
@@ -7569,8 +7581,10 @@ dockerInstallCandidate() {
     # 各目标已清理；同一父目录一起移动，任何失败仍进入原恢复流程。
     mkdir -p -- "${root}/config" "${root}/data" "${root}/secrets" &&
         mv -- "${candidate}/config/"{xray,sing-box,nginx,net,control} "${root}/config/" &&
-        mv -- "${candidate}/data/"{subscription,static,acme} "${root}/data/" &&
+        mv -- "${candidate}/data/"{static,acme} "${root}/data/" &&
         mv -- "${candidate}/secrets/tls" "${root}/secrets/" || return 1
+    [[ "${deferSubscription}" == 1 ]] ||
+        mv -- "${candidate}/data/subscription" "${root}/data/" || return 1
     if [[ -f "${candidate}/config/spec.json" && ! -L "${candidate}/config/spec.json" ]]; then
         mv -- "${candidate}/config/spec.json" "${root}/config/spec.json" || return 1
     fi
@@ -7738,9 +7752,9 @@ dockerEnsureRuntimeDataPermissions() {
 dockerRestoreConfiguration() {
     local root backup=${DOCKER_CONFIG_BACKUP:-} relative core bundleTarget= savedTraffic currentTraffic restoredTraffic includeStatic=0
     local alpnListener=${DOCKER_CONFIG_RESTORE_ALPN_LISTENER:-} alpnTemporary= ipv6Cleanup=0
-    local legacyCompose=0 expectedCompose= parent bundlePath=
+    local legacyCompose=0 expectedCompose= parent bundlePath= mode=${1:-} profile profiles
     local DOCKER_WIREGUARD_INPUT=
-    local -a restorePaths=() restoreParents=()
+    local -a restorePaths=() restoreParents=() backupCompose=()
     [[ "${DOCKER_CONFIG_SWITCHED:-0}" == "1" && -n "${backup}" ]] || return 0
     root=$(dockerInstallRoot) || return 1
     if grep -qxF secrets/net/wireguard "${backup}/present"; then
@@ -7763,7 +7777,7 @@ dockerRestoreConfiguration() {
         bundlePath=$(dockerBundlePathForTarget "${bundleTarget}") || return 1
     fi
     # 已配置快照须先验证完整输入，损坏恢复点不能先停止现有服务。
-    if [[ -e "${backup}/deployment.json" || -L "${backup}/deployment.json" ]] ||
+    if [[ "${mode}" == monitor-recovery || -e "${backup}/deployment.json" || -L "${backup}/deployment.json" ]] ||
         grep -qxF deployment.json "${backup}/present"; then
         dockerValidateConfigurationBackup "${backup}" || return 1
     fi
@@ -7884,6 +7898,20 @@ dockerRestoreConfiguration() {
         else
             dockerRealityStreamStopServices nginx xray || return 1
         fi
+    elif [[ "${mode}" == monitor-recovery ]]; then
+        # 巡检可能中断在部署元数据换入之前，以已验证的旧快照定位同一受管项目。
+        if jq -e '.networks.ipv6 != null' "${backup}/compose.json" >/dev/null; then
+            dockerIPv6NetworkManage check || return 1
+        fi
+        profiles=$(jq -r '.compose.profiles[]' "${backup}/deployment.json") || return 1
+        backupCompose=(env -u PADM_DOCKER_ROOT -u PADM_NET_ROOT
+            -u PADM_XRAY_IMAGE -u PADM_SINGBOX_IMAGE -u PADM_NGINX_IMAGE
+            -u PADM_OPS_IMAGE -u PADM_NET_IMAGE docker compose --project-name "${PADM_DOCKER_PROJECT}"
+            --project-directory "${root}" --env-file "${backup}/images.env" --file "${backup}/compose.json")
+        while IFS= read -r profile; do
+            [[ -z "${profile}" ]] || backupCompose+=(--profile "${profile}")
+        done <<<"${profiles}"
+        "${backupCompose[@]}" down --remove-orphans </dev/null >/dev/null || return 1
     else
         # 同次恢复已完成 owner 门禁，停止不能再依赖可能损坏的当前规格。
         dockerComposeExecute down >/dev/null || return 1
@@ -8109,7 +8137,7 @@ dockerRealityStreamTransitionPrepare() {
 dockerConfigureApply() {
     local sourceSpec=$1 tlsSource=${2:-} acmeSource=${3:-} mode=${4:-configure} businessSource=${5:-} siteSource=${6:-} siteTemplate=${7:-} sharesSource=${8:-} siteTitle=${9:-}
     local specFile candidate backup answer root managedFile wireguardRole backupPrefix=configure geoEnabled=false renewalEnabled=false
-    local wireguardContainer= recreateServices
+    local wireguardContainer= recreateServices realityMonitorApply=0
     local -a recreateTargets=()
     local DOCKER_WIREGUARD_INPUT=${10:-}
     local DOCKER_CONTROL_TRANSACTION=${DOCKER_CONTROL_TRANSACTION:-0}
@@ -8232,7 +8260,10 @@ dockerConfigureApply() {
         return "${PADM_DOCKER_RC_MANIFEST}"
     }
     # 精确撤销不依赖未改动目标在线；冻结后再次比较，不能夹带其它规格变更。
-    if [[ "${FUNCNAME[1]:-}" == dockerEditCommand &&
+    if [[ "${FUNCNAME[1]:-}" == dockerRealityMonitorApplyCandidate ]]; then
+        realityMonitorApply=1
+        dockerRealityMonitorValidateDraft "${sourceSpec}" "${specFile}"
+    elif [[ "${FUNCNAME[1]:-}" == dockerEditCommand &&
         ( "${tproxyAction:-}" == off || "${tunAction:-}" == off ) ]]; then
         dockerEditCompatibilityValidate "${normalized:-}" "${specFile}"
     else
@@ -8371,6 +8402,12 @@ dockerConfigureApply() {
         return "${PADM_DOCKER_RC_STATE}"
     }
     backup=${DOCKER_CONFIG_BACKUP}
+    if [[ "${realityMonitorApply}" == 1 ]]; then
+        dockerRealityMonitorRecordBackup "${backup}" || {
+            dockerCleanupConfigurationCandidate || true
+            return "${PADM_DOCKER_RC_STATE}"
+        }
+    fi
     # A controlled peer can rely on an endpoint learned by the live WireGuard interface.
     if [[ "${DOCKER_CONTROL_SYNC_TRANSACTION}" == 1 && -z "${DOCKER_WIREGUARD_INPUT}" ]] &&
         cmp -s -- "${root}/compose.json" "${candidate}/compose.json" &&
@@ -8389,7 +8426,7 @@ dockerConfigureApply() {
         wireguardContainer=$(dockerWireGuardContainer running 2>/dev/null); then
         mapfile -t recreateTargets <<<"${recreateServices}"
     fi
-    if ! dockerInstallCandidate "${candidate}" "${backup}" ||
+    if ! dockerInstallCandidate "${candidate}" "${backup}" "${realityMonitorApply}" ||
         ! dockerEnsureRuntimeDataPermissions ||
         ! dockerComposeRun up -d --force-recreate --wait --wait-timeout "${PADM_DOCKER_HEALTH_TIMEOUT:-60}" "${recreateTargets[@]}" ||
         { [[ -n "${wireguardContainer}" ]] && [[ "$(dockerWireGuardContainer running)" != "${wireguardContainer}" ]]; } ||
@@ -8397,9 +8434,11 @@ dockerConfigureApply() {
         ! dockerRenewalScheduleInstall ||
         ! dockerGeoScheduleInstall ||
         ! dockerControlLogScheduleInstall ||
-        ! dockerControlSyncScheduleInstall; then
+        ! dockerControlSyncScheduleInstall ||
+        { [[ "${realityMonitorApply}" == 1 ]] &&
+            ! dockerRealityMonitorVerifyCommit "${root}" "${candidate}"; }; then
         if [[ "${DOCKER_CONFIG_SWITCHED:-0}" == 1 ]]; then
-            dockerError '候选部署启动或健康检查失败，正在恢复旧配置'
+            dockerError '候选部署启动或提交前验证失败，正在恢复旧配置'
             if ! dockerRestoreConfiguration; then
                 dockerError "旧配置恢复失败，请检查备份: ${backup}"
             fi

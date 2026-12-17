@@ -1154,6 +1154,19 @@ padm-docker edit --regenerate-reality <入口ID> --confirm PADM-DOCKER-EDIT
 预览不提交，确认前的候选参数不会保留到下一次命令；普通 `edit --spec` 仍禁止手工改密钥。
 失败或中断使用配置快照恢复；公开 `rollback` 仍只回滚更新快照，不是编辑撤销命令。
 
+在 `REALITY 目标站 → 自动检测与切换` 中可启停每 5 分钟的目标巡检、查看状态或立即检测。也可使用：
+
+```bash
+padm-docker protocol target-monitor status
+padm-docker protocol target-monitor enable
+padm-docker protocol target-monitor run
+padm-docker protocol target-monitor disable
+```
+
+默认关闭；`run` 仅在已启用时执行，同样可能触发自动切换。一次目标检测失败即先尝试现有目标库，恢复失败才刷新库再选取，不扫描网段。候选优先保留当前 SNI；确需更换 SNI 时更新订阅，客户端需刷新订阅。只修改故障入口及关联配置，保留 UUID、密钥和端口。探测从对应核心的网络环境发起，核心停止或环境检查失败时不换站。完整选择与回滚规则见 [协议指南](https://github.com/neil1123-vip/padm/blob/main/documents/protocols.md#reality-语义)。
+
+自动巡检授权和运行状态仅保存在本机，业务备份恢复不会自动启用。部署更新及回滚会检查目标版本是否支持已启用的巡检；目标版本不支持时需先关闭。`down` 移除调度，`up` / `restart` 按本机启用状态恢复调度。
+
 v3 Xray 的 Reality `1/2/26` 在参数重生成时，还按原生 `target_host:port`
 探测中带 SNI 的握手结果决定 ML-DSA-65：TLS 1.3、X25519MLKEM768 且证书链
 超过 3500 字节时生成或复用已有配对；成功探测不满足条件时清除，探测失败中止。

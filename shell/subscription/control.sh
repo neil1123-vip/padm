@@ -346,6 +346,7 @@ subscriptionControlRefreshAuthorized() {
 }
 
 subscriptionNotifyControllerRefresh() {
+    local delivery=${1:-best_effort}
     declare -F subscriptionCurrentRoleNormalized >/dev/null 2>&1 || return 0
     [[ "$(subscriptionCurrentRoleNormalized 2>/dev/null || true)" == "controlled" ]] || return 0
     if ! declare -F subscriptionWireGuardReadState >/dev/null 2>&1 ||
@@ -353,7 +354,8 @@ subscriptionNotifyControllerRefresh() {
         ! declare -F subscriptionRemoteControlRequest >/dev/null 2>&1; then
         declare -F realityTargetStatusBlock >/dev/null 2>&1 &&
             realityTargetStatusBlock yellow "订阅同步" "被控端刷新依赖未完整加载，已跳过主控通知"
-        return 0
+        [[ "${delivery}" != strict ]]
+        return
     fi
     local controlledState mainAddress mainHost mainToken mainSource refreshResponse
     controlledState=$(subscriptionWireGuardReadState) || return 1
@@ -368,6 +370,7 @@ subscriptionNotifyControllerRefresh() {
         if jq -e '.skipped == "automatic_sync_disabled"' <<<"${refreshResponse}" >/dev/null 2>&1; then
             declare -F realityTargetStatusBlock >/dev/null 2>&1 &&
                 realityTargetStatusBlock yellow "订阅同步" "已通知主控，但主控自动同步已关闭" "请在主控执行立即完整同步"
+            [[ "${delivery}" != strict ]] || return 1
         else
             declare -F realityTargetStatusBlock >/dev/null 2>&1 &&
                 realityTargetStatusBlock green "订阅同步" "已通知主控刷新订阅"

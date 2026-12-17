@@ -114,6 +114,11 @@ dockerBundleDefaultPayloadPaths() {
             printf '%s\n' "${path}"
         done
     fi
+    if [[ -f "${sourceRoot}/docker/lib/reality-monitor.sh" ]] &&
+        grep -qF '/shell/core/reality_verify.sh"' "${sourceRoot}/docker/lib/reality-monitor.sh"; then
+        [[ -f "${sourceRoot}/shell/core/reality_verify.sh" && ! -L "${sourceRoot}/shell/core/reality_verify.sh" ]] || return 1
+        printf 'shell/core/reality_verify.sh\n'
+    fi
     if jq -e '."x-padm-site-templates" == true' \
         "${sourceRoot}/docker/contracts/configure.schema.json" >/dev/null 2>&1; then
         templatePaths=$(dockerBundleSiteTemplatePaths "${sourceRoot}") || return 1
@@ -163,9 +168,9 @@ dockerBundleSourceIsComplete() {
         -e '/renewal.sh"' -e '/schedule.sh"' -e '/geo.sh"' \
         -e '/control-sync.sh"' -e '/control.sh"' -e '/ssh-runtime.sh"' -e '/wireguard.sh"' \
         -e '/docker/lib/ssh-source.py"' -e '/docker/lib/ssh-journal.py"' \
-        -e '/reality-targets.sh"' "${sourceRoot}/docker/lib/services.sh") || status=$?
+        -e '/reality-targets.sh"' -e '/reality-monitor.sh"' "${sourceRoot}/docker/lib/services.sh") || status=$?
     ((status <= 1)) || return 1
-    for required in renewal schedule geo control-sync control ssh-runtime wireguard; do
+    for required in renewal schedule geo control-sync control ssh-runtime wireguard reality-monitor; do
         if [[ "${serviceReferences}" == *"/${required}.sh\""* ]]; then
             [[ -f "${sourceRoot}/docker/lib/${required}.sh" &&
                 ! -L "${sourceRoot}/docker/lib/${required}.sh" ]] || return 1
@@ -206,6 +211,10 @@ dockerBundleSourceIsComplete() {
         for required in docker/lib/reality-targets.sh shell/core/runtime.sh shell/core/reality_targets.sh; do
             [[ -f "${sourceRoot}/${required}" && ! -L "${sourceRoot}/${required}" ]] || return 1
         done
+    fi
+    if [[ -f "${sourceRoot}/docker/lib/reality-monitor.sh" ]] &&
+        grep -qF '/shell/core/reality_verify.sh"' "${sourceRoot}/docker/lib/reality-monitor.sh"; then
+        [[ -f "${sourceRoot}/shell/core/reality_verify.sh" && ! -L "${sourceRoot}/shell/core/reality_verify.sh" ]] || return 1
     fi
     # 模板标记开启时，同时核实资源；调用方可复用本次已校验的路径清单。
     dockerBundlePayloadPaths "${sourceRoot}" >"${payloadOutput}"
