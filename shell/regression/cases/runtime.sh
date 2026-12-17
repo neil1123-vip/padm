@@ -2650,6 +2650,17 @@ runInstallWorkflowRegression() (
                 return 1
             }
         done
+        (
+            # 依赖 Nginx 的协议应在包事务前失败，直连 Reality 不依赖该程序。
+            nginx() { printf 'nginx: CPU ISA level is lower than required\n' >&2; return 127; }
+            errorCard() { events+="error:$1"$'\n'; }
+            events= selectCustomInstallType=,27,
+            regressionExpectStatus 1 installTools 1 </dev/null
+            [[ "${events}" == $'error:Nginx 所需 CPU 指令集不可用\n' ]] || return 1
+            events= selectCustomInstallType=,1,
+            installTools 1 </dev/null
+            [[ "${events}" == $'begin\nbase\nend\n' ]]
+        )
         events= acmeReady=false
         checkHysteria2InstallDNS() { events+="dns:$1"$'\n'; return 1; }
         regressionExpectStatus 1 installTools 1 missing.h2.example </dev/null
@@ -2952,12 +2963,32 @@ runInstallWorkflowRegression() (
     (
         # 两个 apt 发行版共用源准备，探测失败回退系统源，提交失败不继续安装。
         local release packageManager=apt repoAvailable=true commitFails=false calls= output
+        local codename=fixture-code arch=amd64 cpuV3=true aptPolicyStatus=0 upstreamUrl=
+        local upgrading expectedNginxPackage
         local repoRoot="${TMP_DIR}/install-nginx-apt" repoFile pinFile
         mkdir -p "${repoRoot}"
         beginPackageInstallTransaction() { calls+=$'begin\n'; PADM_PACKAGE_TRANSACTION_STARTED=true; }
         endPackageInstallTransaction() { calls+="end:$1"$'\n'; }
         installPackageTracked() { calls+="package:$*"$'\n'; }
-        lsb_release() { printf 'fixture-code\n'; }
+        lsb_release() { printf '%s\n' "${codename}"; }
+        dpkg() {
+            if [[ "$*" == --print-architecture ]]; then
+                printf '%s\n' "${arch}"
+            else
+                command dpkg "$@"
+            fi
+        }
+        nginxCpuSupportsX86_64V3() { [[ "${cpuV3}" == true ]]; }
+        nginx() { [[ "$*" == -v ]] && printf 'nginx version: nginx/1.28.3 (Ubuntu)\n' >&2; }
+        apt-cache() {
+            [[ "$*" == 'policy nginx' ]] || return 2
+            (( aptPolicyStatus == 0 )) || return "${aptPolicyStatus}"
+            printf 'nginx:\n  Candidate: 1.28.3-2ubuntu1\n  Version table:\n     1.28.3-2ubuntu1 500\n'
+            printf '        500 http://archive.ubuntu.com/ubuntu resolute/main amd64 Packages\n'
+            if [[ -n "${upstreamUrl}" ]]; then
+                printf '     1.29.8-1~resolute 900\n        900 %s resolute/nginx amd64 Packages\n' "${upstreamUrl}"
+            fi
+        }
         curl() { calls+="probe:${*: -1}"$'\n'; [[ "${repoAvailable}" == true ]]; }
         adapterNginxAptKeyringFile() { printf '%s/key' "${repoRoot}"; }
         adapterNginxAptRepoFile() { printf '%s/repo' "${repoRoot}"; }
@@ -2989,6 +3020,58 @@ runInstallWorkflowRegression() (
                 "${output}" != *package:nginx* && "${output}" != *unexpected-continue* ]]
             commitFails=false
         done
+
+        release=ubuntu codename=resolute cpuV3=false calls=
+        repoRoot="${TMP_DIR}/install-nginx-apt-cpu"
+        mkdir -p "${repoRoot}"
+        for upgrading in false true; do
+            calls=
+            expectedNginxPackage='nginx nginx libnginx-mod-stream'
+            [[ "${upgrading}" != true ]] || expectedNginxPackage='nginx --upgrade nginx libnginx-mod-stream'
+            installNginxTools "${upgrading}"
+            [[ "${calls}" != *probe:* && "${calls}" == *"package:${expectedNginxPackage}"$'\nboot:nginx\nend:true\n' ]]
+            [[ ! -e "${repoRoot}/repo" && ! -e "${repoRoot}/pin" ]]
+
+            calls=
+            for upstreamUrl in 'https://nginx.org/packages/mainline/ubuntu' 'https://packages.nginx.org/ubuntu'; do
+                output=$(
+                    (installNginxTools "${upgrading}"; printf 'unexpected-continue\n') || printf 'result:1\n'
+                )
+                [[ "${output}" == *'仍有已启用的 nginx.org 软件源'* && "${output}" == *result:1 &&
+                    "${output}" != *package:nginx* && "${output}" != *boot:nginx* && "${output}" != *unexpected-continue* ]]
+            done
+            upstreamUrl= aptPolicyStatus=100
+            output=$(
+                (installNginxTools "${upgrading}"; printf 'unexpected-continue\n') || printf 'result:1\n'
+            )
+            [[ "${output}" == *'无法检查 Nginx apt 软件源'* && "${output}" == *result:1 &&
+                "${output}" != *package:nginx* && "${output}" != *boot:nginx* && "${output}" != *unexpected-continue* ]]
+            aptPolicyStatus=0
+        done
+
+        for arch in arm64 amd64; do
+            [[ "${arch}" != amd64 ]] || cpuV3=true
+            calls=
+            installNginxTools
+            [[ "${calls}" == *'probe:https://nginx.org/packages/mainline/ubuntu/dists/resolute/Release'* ]]
+            grep -qxF 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/ubuntu resolute nginx' "${repoRoot}/repo"
+        done
+
+        cpuV3=false calls=
+        installNginxTools
+        [[ ! -e "${repoRoot}/repo" && "${calls}" != *probe:* ]]
+        [[ "${calls}" == *"backup:${repoRoot}/repo"$'\n'"register:${repoRoot}/backup"$'\nrefresh\npackage:nginx nginx libnginx-mod-stream\n'* ]]
+
+        ensureSubscriptionWireGuardNginx
+        calls=
+        errorCard() { calls+="error:$1"$'\n'; }
+        nginx() {
+            [[ "$*" == -v ]] || return 2
+            printf 'nginx: CPU ISA level is lower than required\n' >&2
+            return 127
+        }
+        regressionExpectFailure ensureSubscriptionWireGuardNginx
+        [[ "${calls}" == $'error:Nginx 所需 CPU 指令集不可用\n' ]]
     )
 
     (

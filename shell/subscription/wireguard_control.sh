@@ -977,7 +977,8 @@ removeSubscriptionWireGuardNginxConfig() {
 
 ensureSubscriptionWireGuardNginx() {
     if command -v nginx >/dev/null 2>&1; then
-        return 0
+        checkNginxExecutable
+        return
     fi
     (installNginxTools) || return 1
 }

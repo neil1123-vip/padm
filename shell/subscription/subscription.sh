@@ -616,7 +616,7 @@ installSubscribeApply() {
             return 1
         fi
     fi
-    nginx -v >/dev/null 2>&1 || return 1
+    checkNginxExecutable || return 1
     subscribePublicBase=$(padmResolveManagedAbsolutePath "$(subscribePublicBaseDir)") || return 1
     subscribePublicBase="${subscribePublicBase%/}"
     padmEnsureSafeDirectory "${subscribePublicBase}" || return 1

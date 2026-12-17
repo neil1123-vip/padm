@@ -675,6 +675,7 @@ configureRealityStreamSplitApply() {
             return 1
         fi
     fi
+    checkNginxExecutable || return 1
     if ! realityStreamNginxSupportsStream; then
         statusCard "Nginx stream 模块缺失" "当前 Nginx 未检测到 stream 模块，无法配置 SNI 分流" "可选方案：改用 Reality 8443/高位端口" "或安装带 stream 模块的 Nginx"
         return 1

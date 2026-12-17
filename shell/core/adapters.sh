@@ -887,6 +887,20 @@ installAcmeTool() {
     endPackageInstallTransaction "${packageTransactionOwner}"
 }
 
+# 检查二进制能否运行，不读取或修改 Nginx 配置。
+checkNginxExecutable() {
+    local output
+    if output=$(LC_ALL=C nginx -v 2>&1); then
+        return 0
+    fi
+    if [[ "${output}" == *'CPU ISA level is lower than required'* ]]; then
+        errorCard "Nginx 所需 CPU 指令集不可用" "请切换到当前发行版提供的 Nginx 软件包，然后重试"
+    else
+        errorCard "Nginx 无法执行" "${output}"
+    fi
+    return 1
+}
+
 # 安装工具包
 installTools() {
     padmAssertNativeInstallAllowed || return 1
@@ -899,6 +913,9 @@ installTools() {
         return 1
     fi
     progressCard "$1" "安装工具"
+    if ! protocolSelectionSkipsNginx "${selectCustomInstallType}" && command -v nginx >/dev/null 2>&1; then
+        checkNginxExecutable || return 1
+    fi
     local reinstallNginx=false nginxReinstallChoice=
     if { [[ -z "${selectCustomInstallType}" && "${selectCoreType:-1}" == 1 ]] ||
         protocolSelectionHasAny "${selectCustomInstallType}" 24 25; } && command -v nginx >/dev/null 2>&1; then
@@ -1013,9 +1030,17 @@ bootStartup() {
     fi
 }
 
+# glibc 探测来宾实际可用的指令集和操作系统支持。
+nginxCpuSupportsX86_64V3() {
+    local loaderInfo
+    loaderInfo=$(LC_ALL=C /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null) || return 1
+    [[ "${loaderInfo}" == *'x86-64-v3 (supported, searched)'* ]]
+}
+
 # 安装 Nginx
 installNginxTools() {
     local upgradeNginx=${1:-false}
+    local useDistroNginx=false
     local PADM_EXIT_ROLLBACK_OWNER=${PADM_EXIT_ROLLBACK_OWNER:-}
     local -a PADM_EXIT_ROLLBACKS=("${PADM_EXIT_ROLLBACKS[@]}")
     beginPackageInstallTransaction
@@ -1023,19 +1048,38 @@ installNginxTools() {
 
     if [[ "${release}" == "debian" || "${release}" == "ubuntu" ]]; then
         installPackageTracked "Nginx依赖" gnupg2 ca-certificates lsb-release || return 1
-        local nginxRepoCodename
+        local nginxRepoCodename nginxRepoLine
         local nginxKeyringFile nginxRepoTarget nginxPinTarget repoBackupDir
         nginxRepoCodename=$(lsb_release -cs)
-        if curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 1048576 "https://nginx.org/packages/mainline/${release}/dists/${nginxRepoCodename}/Release" >/dev/null 2>&1; then
+        nginxRepoTarget=$(adapterNginxAptRepoFile)
+        printf -v nginxRepoLine 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/%s %s nginx' "${release}" "${nginxRepoCodename}"
+        # nginx.org 的 Ubuntu 26.04 amd64 包要求 x86-64-v3。
+        if [[ "${release}" == ubuntu && "${nginxRepoCodename}" == resolute && "$(dpkg --print-architecture)" == amd64 ]] &&
+            ! nginxCpuSupportsX86_64V3; then
+            useDistroNginx=true
+            statusCard "Nginx 源" "当前 CPU 缺少 x86-64-v3 指令集支持，使用 Ubuntu 软件源"
+            # 文件内容与 PADM 生成的源完全一致时，才停用残留的上游源。
+            if [[ -f "${nginxRepoTarget}" && ! -L "${nginxRepoTarget}" && "$(<"${nginxRepoTarget}")" == "${nginxRepoLine}" ]]; then
+                adapterCreateManagedRollbackBackup repoBackupDir "${nginxRepoTarget}" || failPackageInstallTransaction "Nginx apt 源备份失败"
+                adapterRegisterPackageManagedRollback "${repoBackupDir}"
+                removeManagedFileIfPresent "${nginxRepoTarget}" || failPackageInstallTransaction "停用不兼容的 Nginx apt 源失败"
+                refreshAptAfterRepoChange || failPackageInstallTransaction "Nginx apt 源刷新失败"
+            fi
+            # 新装同样可能被用户自建的源或 pin 引向不兼容包，必须在安装前拒绝。
+            local nginxAptPolicy
+            nginxAptPolicy=$(LC_ALL=C apt-cache policy nginx) || failPackageInstallTransaction "无法检查 Nginx apt 软件源"
+            if [[ "${nginxAptPolicy}" =~ https?://([[:alnum:]-]+\.)*nginx\.org(/|:|[[:space:]]|$) ]]; then
+                failPackageInstallTransaction "仍有已启用的 nginx.org 软件源，请停用后再安装 Nginx"
+            fi
+        elif curl -fsSL --connect-timeout 10 --max-time 30 --max-filesize 1048576 "https://nginx.org/packages/mainline/${release}/dists/${nginxRepoCodename}/Release" >/dev/null 2>&1; then
             nginxKeyringFile=$(adapterNginxAptKeyringFile)
-            nginxRepoTarget=$(adapterNginxAptRepoFile)
             nginxPinTarget=$(adapterNginxAptPinFile)
             adapterCreateManagedRollbackBackup repoBackupDir "${nginxKeyringFile}" "${nginxRepoTarget}" "${nginxPinTarget}" || failPackageInstallTransaction "Nginx apt 源备份失败"
             adapterRegisterPackageManagedRollback "${repoBackupDir}"
             installAptKeyringFromUrl "${PADM_NGINX_SIGNING_KEY_URL}" "${nginxKeyringFile}" Nginx "${PADM_NGINX_SIGNING_KEY_SHA256}"
             local repoFile
             padmCreateTempPath repoFile "$(adapterNginxRepoTemplate)" || failPackageInstallTransaction "Nginx apt 源临时文件创建失败"
-            printf 'deb [signed-by=/usr/share/keyrings/nginx-archive-keyring.gpg] https://nginx.org/packages/mainline/%s %s nginx\n' "${release}" "${nginxRepoCodename}" >"${repoFile}"
+            printf '%s\n' "${nginxRepoLine}" >"${repoFile}"
             commitRepoFile "${repoFile}" "${nginxRepoTarget}" || failPackageInstallTransaction "Nginx apt 源提交失败"
             local pinFile
             padmCreateTempPath pinFile "$(adapterNginxPinTemplate)" || failPackageInstallTransaction "Nginx apt pin 临时文件创建失败"
@@ -1086,7 +1130,12 @@ EOF
     fi
     local -a nginxPackages=(nginx)
     [[ "${upgradeNginx}" != true ]] || nginxPackages=(--upgrade nginx)
+    # Ubuntu 将 stream 拆为独立模块，回退后仍需支持 Reality 443 共存。
+    [[ "${useDistroNginx}" != true ]] || nginxPackages+=(libnginx-mod-stream)
     installPackageTracked "nginx" "${nginxPackages[@]}" || return 1
+    if [[ "${useDistroNginx}" == true ]] && ! checkNginxExecutable; then
+        failPackageInstallTransaction "Nginx 安装结果校验失败，请检查 nginx.org 软件源和 APT 优先级"
+    fi
     if [[ "${upgradeNginx}" == true ]] && ! nginxVersionAtLeast 1.14.0; then
         failPackageInstallTransaction "Nginx更新后仍不支持gRPC"
     fi
