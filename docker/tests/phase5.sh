@@ -1220,6 +1220,8 @@ planDefinition=$(awk '
 for requirement in \
     '    needs: static' \
     '      contents: read' \
+    "      deferred: \${{ steps.revision.outputs.deferred == 'true' }}" \
+    "      skip: \${{ steps.revision.outputs.deferred == 'true' || steps.scope.outputs.changed != 'true' || steps.existing.outputs.result == 'true' }}" \
     '      needs_bump: ${{ steps.resolve.outputs.needs_bump }}'; do
     grep -Fxq "${requirement}" <<<"${planDefinition}" ||
         fail "Release 只读计划合同缺失: ${requirement}"
@@ -1235,8 +1237,8 @@ prepareDefinition=$(awk '
 ' "${RELEASE_WORKFLOW}")
 grep -Fxq '    needs: [static, native, tls, long_contracts, contracts, plan]' <<<"${prepareDefinition}" ||
     fail 'Release resolution can bypass its read-only plan or regression gates'
-grep -Fxq "    if: github.ref == 'refs/heads/main'" <<<"${prepareDefinition}" ||
-    fail 'Release resolution overrides the dependency success guard'
+grep -Fxq "    if: github.ref == 'refs/heads/main' && (needs.plan.outputs.deferred == 'true' || needs.plan.outputs.skip == 'false')" <<<"${prepareDefinition}" ||
+    fail 'Release 必须在门禁通过后按需执行版本解析或工作流移交'
 for requirement in \
     '      release_version: ${{ needs.plan.outputs.release_version }}' \
     '      deferred: ${{ needs.plan.outputs.deferred }}' \

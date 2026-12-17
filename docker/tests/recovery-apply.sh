@@ -4,8 +4,15 @@ trap 'printf "docker-recovery-apply-fail: line %s, rc=%s\n" "${LINENO}" "$?" >&2
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
 export PYTHONDONTWRITEBYTECODE=1 PADM_DOCKER_SKIP_CHOWN=0 PADM_DOCKER_LOCK_TIMEOUT=1
+# 生成归档和执行恢复共用同一组续期方式。
 case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
-all|core|atomic|variants|wireguard|webroot|alpn|dns|controller) ;;
+all) renewal_providers=(standalone webroot alpn dns_acmedns) ;;
+core|webroot) renewal_providers=(webroot) ;;
+atomic) renewal_providers=(alpn dns_acmedns) ;;
+variants) renewal_providers=(standalone) ;;
+alpn) renewal_providers=(alpn) ;;
+dns) renewal_providers=(dns_acmedns) ;;
+wireguard|controller) renewal_providers=() ;;
 *) exit 2 ;;
 esac
 if [[ "${1:-}" != --child ]]; then
@@ -834,11 +841,8 @@ python3 -B "${DOCKER_LIB_DIR}/recovery.py" export --root "${NO_RENEWAL_SOURCE}" 
     --output "${TEST_ROOT}/no-renewal.tar" >/dev/null || fail '无续期登记归档导出失败'
 fi
 
-for challenge_provider in webroot alpn dns_acmedns; do
-    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${challenge_provider}" in
-    all:*|core:webroot|atomic:alpn|atomic:dns_acmedns|webroot:webroot|alpn:alpn|dns:dns_acmedns) ;;
-    *) continue ;;
-    esac
+for challenge_provider in "${renewal_providers[@]}"; do
+    [[ "${challenge_provider}" != standalone ]] || continue
 CHALLENGE_SOURCE="${TEST_ROOT}/source-${challenge_provider}-enabled"
 cp -a -- "${RENEWAL_ENABLED_SOURCE}" "${CHALLENGE_SOURCE}"
 python3 -B - "${PROJECT_ROOT}/docker/tests/acme_recovery.py" "${CHALLENGE_SOURCE}" "${DOMAIN}" "${challenge_provider}" <<'PY'
@@ -1388,7 +1392,7 @@ assert_hopping_deployed() {
     ' <<<"${status}" >/dev/null || fail "${protocol}: 跳跃没有保持 stopped 及保存的 tuple"
 }
 
-# 两组共用只读归档，各用不同的目标、模拟后端、日志和计数文件。
+# 各组共用只读归档，分别使用独立的目标、模拟后端、日志和计数文件。
 run_recovery_worker() {
     CASES=0
     LOG="${TEST_ROOT}/$1.command.log"
@@ -1396,12 +1400,14 @@ run_recovery_worker() {
     schedule) run_core_schedule_regressions ;;
     recovery) run_core_recovery_regressions ;;
     before|after) run_atomic_unit_regressions "$1" ;;
+    webroot|alpn|dns_acmedns) run_renewal_regressions "$1" ;;
     *) return 2 ;;
     esac
     printf '%s\n' "${CASES}" >"${TEST_ROOT}/$1.cases"
 }
 
-run_recovery_pair() {
+run_recovery_workers() {
+    local worker
     # shellcheck source=/dev/null
     source "${PROJECT_ROOT}/shell/regression/framework/runtime.sh"
     runRegressionStep() (
@@ -1412,8 +1418,10 @@ run_recovery_pair() {
     PADM_REGRESSION_PARALLEL_JOBS=2 \
         PADM_REGRESSION_PARALLEL_SELECTOR_MODE=selectors \
         PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=run_recovery_worker \
-        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/pair-$1-$2" "$1" "$2"
-    CASES=$((CASES + $(<"${TEST_ROOT}/$1.cases") + $(<"${TEST_ROOT}/$2.cases")))
+        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/workers-$1" "$@"
+    for worker in "$@"; do
+        CASES=$((CASES + $(<"${TEST_ROOT}/${worker}.cases")))
+    done
 }
 
 run_core_schedule_regressions() {
@@ -1718,7 +1726,7 @@ run_atomic_unit_regressions() {
 
 if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == atomic &&
     "${PADM_REGRESSION_PARALLEL_JOBS:-1}" == [2-8] ]]; then
-    run_recovery_pair before after
+    run_recovery_workers before after
 else
     run_atomic_unit_regressions before after
 fi
@@ -1937,23 +1945,8 @@ run_child recover ok 0
 assert_empty
 }
 
-case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
-all) run_core_recovery_regressions ;;
-core)
-    if [[ "${PADM_REGRESSION_PARALLEL_JOBS:-1}" == [2-8] ]]; then
-        run_recovery_pair schedule recovery
-    else
-        run_core_schedule_regressions
-        run_core_recovery_regressions
-    fi
-    ;;
-esac
-for renewal_provider in standalone webroot alpn dns_acmedns; do
-    # 续期矩阵分散到现有三个 worker，避免新增挑战方式拖长 variants。
-    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${renewal_provider}" in
-    all:*|core:webroot|atomic:alpn|atomic:dns_acmedns|variants:standalone|webroot:webroot|alpn:alpn|dns:dns_acmedns) ;;
-    *) continue ;;
-    esac
+run_renewal_regressions() {
+    local renewal_provider=$1
     RENEWAL_ARCHIVE="${TEST_ROOT}/renewal-enabled.tar"
     RENEWAL_SOURCE="${RENEWAL_ENABLED_SOURCE}"
     if [[ "${renewal_provider}" != standalone ]]; then
@@ -2076,7 +2069,22 @@ run_child apply health failure
 assert_empty
 ! grep -q '^systemctl:enable --now ' "${MOCK_BACKEND}/events" ||
     fail '健康失败后仍安装了恢复调度'
-done
+}
+
+# 复用已有的两个 worker，空闲的一路可直接开始续期恢复。
+case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${PADM_REGRESSION_PARALLEL_JOBS:-1}" in
+core:[2-8]) run_recovery_workers schedule recovery "${renewal_providers[@]}" ;;
+atomic:[2-8]) run_recovery_workers "${renewal_providers[@]}" ;;
+*)
+    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
+    all) run_core_recovery_regressions ;;
+    core) run_core_schedule_regressions; run_core_recovery_regressions ;;
+    esac
+    for provider in "${renewal_providers[@]}"; do
+        run_renewal_regressions "${provider}"
+    done
+    ;;
+esac
 
 if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
     "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == variants ]]; then

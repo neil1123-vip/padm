@@ -3,12 +3,14 @@ set -euo pipefail
 
 MENU_SCOPE=${PADM_DOCKER_MENU_SCOPE:-full}
 MENU_SKIP_ROUTING=0
-if [[ "${MENU_SCOPE}" == non-routing ]]; then
-    MENU_SCOPE=full
-    MENU_SKIP_ROUTING=1
-fi
+# 聚合回归只用两路 PTY，信号、维护和 Fail2ban 与路由共用较短的一路。
+MENU_RUN_MAINTENANCE=0
 case "${MENU_SCOPE}" in
-full|routing|port-alias|tun|block-ips-resolved|xhttp|control|maintenance) ;;
+full|maintenance) MENU_RUN_MAINTENANCE=1 ;;
+non-routing) MENU_SCOPE=full; MENU_SKIP_ROUTING=1; MENU_RUN_MAINTENANCE=1 ;;
+ci-main) MENU_SCOPE=full; MENU_SKIP_ROUTING=1 ;;
+ci-routing) MENU_SCOPE=routing; MENU_RUN_MAINTENANCE=1 ;;
+routing|port-alias|tun|block-ips-resolved|xhttp|control) ;;
 *) printf 'docker-menu-regression-fail: invalid scope: %s\n' "${MENU_SCOPE}" >&2; exit 1 ;;
 esac
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -32,7 +34,7 @@ fail() {
 
 command -v script >/dev/null 2>&1 || fail 'util-linux script is required for real PTY checks'
 command -v timeout >/dev/null 2>&1 || fail 'timeout is required for bounded PTY checks'
-if [[ "${MENU_SCOPE}" == full ]]; then
+if [[ "${MENU_RUN_MAINTENANCE}" == 1 && "${MENU_SCOPE}" != maintenance ]]; then
     bash "${PROJECT_ROOT}/docker/tests/menu-signals.sh"
 fi
 
@@ -118,8 +120,12 @@ waitForText() {
     local pattern=$1 file=$2 count=${3:-1} deadline=$((SECONDS + 15))
     [[ "${pattern}" != 'Docker 管理菜单' ]] || pattern=${MAIN_MENU_TITLE}
     while ((SECONDS < deadline)); do
-        if [[ -f "${file}" ]] && [[ "$(grep -Fc "${pattern}" "${file}" || true)" -ge "${count}" ]]; then
-            return 0
+        if [[ -f "${file}" ]]; then
+            if ((count == 1)); then
+                grep -Fq -- "${pattern}" "${file}" && return 0
+            elif [[ "$(grep -Fcm "${count}" -- "${pattern}" "${file}" || true)" -eq "${count}" ]]; then
+                return 0
+            fi
         fi
         sleep 0.01
     done
@@ -4329,7 +4335,7 @@ runPty core-assessment menu $'13\n0\n' "${TLS_WIZARD_CLI}" menu
 [[ "$(<"${TLS_WIZARD_ACTIONS}")" == assess ]] || fail 'core assessment menu dispatched incorrect arguments'
 fi
 
-if [[ "${MENU_SCOPE}" == full || "${MENU_SCOPE}" == maintenance ]]; then
+if [[ "${MENU_RUN_MAINTENANCE}" == 1 ]]; then
 expectedReleaseAssets=' --manifest /root/historical release/release-manifest.json --bundle /root/historical release/release-manifest.sigstore.json --control-bundle /root/historical release/control-bundle.tar.gz'
 for maintenanceCase in flow cancel update-eof uninstall-eof failed update rollback uninstall \
     backup-flow backup-cancel backup-eof backup-failed restore-flow restore-cancel restore-eof restore-failed \
@@ -4447,7 +4453,7 @@ if [[ "${MENU_SCOPE}" == maintenance ]]; then
     exit 0
 fi
 
-if [[ "${MENU_SCOPE}" == full ]]; then
+if [[ "${MENU_RUN_MAINTENANCE}" == 1 ]]; then
 for fail2banCase in flow cancel menu-eof invalid failed int term disable disable-failed disable-int disable-term \
     verify verify-cancel verify-list-failed verify-invalid verify-failed verify-int verify-term \
     enable enable-cancel enable-invalid enable-failed enable-list-failed enable-int enable-term \
@@ -4638,7 +4644,9 @@ for fail2banCase in flow cancel menu-eof disable enable settings enable-cancel s
 done
 unset FAIL2BAN_STATUS FAIL2BAN_UNBAN_STATUS FAIL2BAN_DISABLE_STATUS \
     FAIL2BAN_VERIFY_STATUS FAIL2BAN_EDIT_STATUS FAIL2BAN_PROTOCOL_LIST_STATUS FAIL2BAN_WAIT FAIL2BAN_PID
+fi
 
+if [[ "${MENU_SCOPE}" == full ]]; then
 export SITE_MENU_RECORD_STATUS=1
 for siteCase in flow title cancel static-eof redirect-eof template-eof title-eof alpn-diagnose-eof alpn-recommended-eof \
     alpn-manual-id-eof alpn-manual-order-eof failed; do

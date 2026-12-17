@@ -276,7 +276,8 @@ jobs:
   prepare:
     name: Resolve release
     needs: [static, native, tls, long_contracts, contracts, plan]
-    if: github.ref == 'refs/heads/main'
+    # 工作流版本过时也会设置 skip，仍需移交给最新版本。
+    if: github.ref == 'refs/heads/main' && (needs.plan.outputs.deferred == 'true' || needs.plan.outputs.skip == 'false')
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

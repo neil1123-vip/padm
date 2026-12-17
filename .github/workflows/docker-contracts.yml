@@ -139,5 +139,5 @@ jobs:
       fail-fast: true
       matrix:
         selector:
-          - docker-contracts-setup-transports
+          - docker-contracts-transports-tls
     steps: *contract-steps

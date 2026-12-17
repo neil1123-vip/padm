@@ -318,13 +318,17 @@ listRegressionDockerRoutingDnsCsvChildSelectors() {
 
 # CI 将单路任务与有空闲 worker 的分片同批执行，保留原来的定向入口。
 listRegressionDockerContractsRecoveryTopologyChildSelectors() {
-    printf '%s\n' docker-recovery-apply-core
-    listRegressionDockerContractsPhase3TopologyChildSelectors
+    printf '%s\n' docker-recovery-apply-core docker-phase3-entries-topology docker-phase1 docker-http-relay
 }
 
 listRegressionDockerContractsRecoveryTlsChildSelectors() {
-    printf '%s\n' docker-recovery-apply-atomic
-    listRegressionDockerContractsPhase3TlsChildSelectors
+    printf '%s\n' docker-recovery-apply-atomic docker-phase3-entries-management-tls-reinstall
+}
+
+# 较短的 TLS 管理用例与传输安装同跑，避免和重装、原子恢复争用同一台 runner。
+listRegressionDockerContractsTransportsTlsChildSelectors() {
+    printf '%s\n' docker-phase3-entries-management-tls
+    listRegressionDockerContractsSetupTransportsChildSelectors
 }
 
 listRegressionDockerContractsRecoveryPolicyChildSelectors() {
@@ -338,7 +342,7 @@ listRegressionDockerContractsRoutingUdpChildSelectors() {
 }
 
 listRegressionDockerContractsRealityMigrationChildSelectors() {
-    printf '%s\n' docker-contracts-phase3-protocol-migrate
+    printf '%s\n' docker-reality-targets-direct docker-contracts-phase3-protocol-migrate
     listRegressionDockerContractsRealityMetadataChildSelectors
 }
 
@@ -1668,7 +1672,9 @@ registerRegressionParallelSelectorList docker-routing-dns-csv runFrameworkParall
 registerRegressionParallelSelectorList docker-contracts-recovery-topology runRegressionDockerContracts \
     "${TMP_DIR}/docker-contracts-recovery-topology-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTopologyChildSelectors 4
 registerRegressionParallelSelectorList docker-contracts-recovery-tls runRegressionDockerContracts \
-    "${TMP_DIR}/docker-contracts-recovery-tls-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTlsChildSelectors 3
+    "${TMP_DIR}/docker-contracts-recovery-tls-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTlsChildSelectors 2
+registerRegressionParallelSelectorList docker-contracts-transports-tls runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-transports-tls-${BASHPID:-$$}" listRegressionDockerContractsTransportsTlsChildSelectors 3
 registerRegressionParallelSelectorList docker-contracts-recovery-policy runRegressionDockerContracts \
     "${TMP_DIR}/docker-contracts-recovery-policy-${BASHPID:-$$}" listRegressionDockerContractsRecoveryPolicyChildSelectors 3
 registerRegressionParallelSelectorList docker-contracts-routing-udp runRegressionDockerContracts \

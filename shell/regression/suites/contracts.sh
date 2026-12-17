@@ -350,7 +350,7 @@ runRegressionDockerContractsAggregateContract() (
         case "${batch}" in
         long) longCount=$((longCount + 1)) ;;
         remaining)
-            [[ "${selector}" == docker-contracts-setup-transports ]] || return 1
+            [[ "${selector}" == docker-contracts-transports-tls ]] || return 1
             remainingCount=$((remainingCount + 1))
             ;;
         *) return 1 ;;
@@ -408,14 +408,14 @@ runRegressionDockerContractsAggregateContract() (
         printf '%s\n' "$@" >"${callLog}"
     }
     for selector in docker-phase3-entries docker-contracts-reality-metadata docker-contracts-reality-rotation \
-        docker-contracts-recovery docker-contracts-fast-heavy docker-contracts-fast-sites \
+        docker-contracts-recovery docker-contracts-fast-heavy docker-contracts-fast-sites docker-contracts-setup-transports \
         docker-contracts-phase3-tls docker-contracts-phase3-protocol docker-contracts-phase3-protocol-commands \
         docker-contracts-phase3-topology docker-contracts-policy docker-routing-ip-ownership \
         "${workflowAggregates[@]}"; do
         expectedJobs=2
         case "${selector}" in
         docker-contracts-reality-metadata|docker-contracts-setup-basic|docker-contracts-system-light|docker-routing-dns-csv|\
-        docker-contracts-recovery-tls|docker-contracts-recovery-policy|docker-contracts-routing-udp|\
+        docker-contracts-transports-tls|docker-contracts-recovery-policy|docker-contracts-routing-udp|\
         docker-contracts-reality-ports|docker-contracts-phase3-protocol-[ab]) expectedJobs=3 ;;
         docker-contracts-recovery-topology|docker-contracts-reality-migration|\
         docker-contracts-fast-rest|docker-contracts-fast-state|docker-contracts-fast-menu) expectedJobs=4 ;;
@@ -509,7 +509,7 @@ runRegressionDockerContractsAggregateContract() (
         }
         : >"${callLog}"
         PADM_DOCKER_CONTRACTS_SHARED_CHECKS=1 runDockerMenuRegression
-        printf '%s\n' non-routing:menu.sh routing:menu.sh >"${expectedLog}"
+        printf '%s\n' ci-main:menu.sh ci-routing:menu.sh >"${expectedLog}"
         cmp -s "${expectedLog}" "${callLog}"
     )
     [[ "${PADM_REGRESSION_SELECTOR_KIND[docker-menu-routing]}" == function ]]
