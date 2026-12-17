@@ -1337,7 +1337,7 @@ runRealityCandidateFastRegression() {
         validateRealityTargetSelection manual "network-fixture.example.com:443" "network-fixture.example.com"
         [[ "${observedNetworkMatch}" == unknown ]]
         record=$(formatRealityTargetResultLine "network-fixture.example.com:443" "network-fixture.example.com" Fixture test no unknown unknown unknown unknown unknown unknown unknown unknown 0 fixture)
-        recordOutput=$(probeRealityTargetRecord "" "${record}" unknown unknown)
+        recordOutput=$(probeRealityTargetRecord "" "${record}")
         [[ "$(realityTargetResultField "${recordOutput#*$'\t'}" 9)" == unknown ]]
         [[ "$(scannerRealityNetworkProfile 192.0.2.1 unknown unknown)" == $'unknown\tunknown\tscanner_local' ]]
     )
@@ -1638,6 +1638,7 @@ EOF
                 builtin printf '192.0.2.1\tAS64500\tpersist-failure.example.com\tExample CA\tUS\n'
             }
             runRealityTargetProbeJobs() {
+                [[ "$1" != --network-profile ]] || shift 2
                 case "${probeCase}" in
                 result) builtin printf 'OK\t%s\n' "${collectionRecord}" >"$3/0.result" ;;
                 empty) builtin printf 'OK\t\n' >"$3/0.result" ;;
@@ -1647,7 +1648,8 @@ EOF
             }
             # 模拟结果或失败目标追加失败，不影响探测输出及菜单提示。
             printf() {
-                if [[ "$1" == '%s\n' && ( "${2:-}" == "${collectionRecord}" || "${2:-}" == "${collectionTarget}" ) ]]; then
+                if [[ ( "$1" == '%s\n' && ( "${2:-}" == "${collectionRecord}" || "${2:-}" == "${collectionTarget}" ) ) ||
+                    ( "$1" == '%s\t%s\t'* && "${2:-}" == "${collectionTarget}" && "${4:-}" == 'Collection Failure' ) ]]; then
                     return 1
                 fi
                 builtin printf "$@"
@@ -2279,6 +2281,7 @@ JSON
 
 runRealityProbeQueueRegression() (
     local queueRoot="${TMP_DIR}/reality-probe-queue" consumer cancelMode monitorMode writerPid workerPid retries rc oldResults monitorTraps
+    local workerLog expectedNetworkPids
     mkdir -p "${queueRoot}/tmp"
     export TMPDIR="${queueRoot}/tmp"
     export PADM_REALITY_TARGET_RESULTS_FILE="${queueRoot}/results.tsv"
@@ -2288,22 +2291,36 @@ runRealityProbeQueueRegression() (
     oldResults=$(formatRealityTargetResultLine "queue.example.com:443" "queue.example.com" "Queue" "test" "no" \
         "192.0.2.1" "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "original" "London, United Kingdom")
     realityTargetDetector() { printf 'fake-xray\n'; }
-    currentRealityNetworkProfile() { printf '192.0.2.10\tunknown\tunknown\n'; }
+    currentRealityNetworkProfile() {
+        if [[ "${cancelMode}" == term ]]; then
+            # 模拟 ASN 下载在命令替换中启动独立的超时进程组。
+            local response
+            printf '%s\n' "${BASHPID}" >>"${queueRoot}/network-workers"
+            response=$(padmRunCancelableCommand --timeout 5 cancelProbe "${queueRoot}/network-workers") || return 1
+            printf '%s\n' "${response}"
+            return 0
+        fi
+        [[ "${monitorMode:-}" != on ]] || return 1
+        printf '192.0.2.10\tunknown\tunknown\n'
+    }
     realityTargetRefreshRecords() { printf '%s\n' "${oldResults}"; }
     realityTargetProgressLine() { return 0; }
     realityTargetStatusBlock() { printf '%s\n' "$@" >>"${queueRoot}/status.log"; }
     cancelProbe() {
-        printf '%s\n' "${BASHPID}" >>"${queueRoot}/workers"
+        local pidLog=${1:-${queueRoot}/workers}
+        # 下载卡住时即使忽略 TERM，也应在刷新退出前回收。
+        [[ -z "${1:-}" ]] || trap '' TERM
+        printf '%s\n' "${BASHPID}" >>"${pidLog}"
         mktemp "${TMPDIR}/probe-download.XXXXXX" >/dev/null
         command sleep 30 &
-        printf '%s\n' "$!" >>"${queueRoot}/workers"
+        printf '%s\n' "$!" >>"${pidLog}"
         wait "$!"
     }
     probeRealityTargetRecord() {
         if [[ "${cancelMode}" != normal ]]; then cancelProbe; return; fi
         printf 'OK\t'
         formatRealityTargetResultLine "queue.example.com:443" "queue.example.com" "Queue" "test" "no" \
-            "192.0.2.1" "AS64500" "ExampleNet" "$(realityTargetNetworkMatch "$3" "$4" AS64500 ExampleNet)" \
+            "192.0.2.1" "AS64500" "ExampleNet" "unknown" \
             "A" "yes" "4096" "yes" "1234567891" "updated"
     }
     probeRealityScannerCandidate() {
@@ -2324,6 +2341,7 @@ runRealityProbeQueueRegression() (
         for cancelMode in term early; do
             printf '%s\n' "${oldResults}" >"${PADM_REALITY_TARGET_RESULTS_FILE}"
             : >"${queueRoot}/workers"
+            : >"${queueRoot}/network-workers"
             rc=0
             (
                 PADM_CLEANUP_PATHS=()
@@ -2336,19 +2354,33 @@ runRealityProbeQueueRegression() (
             ) >"${queueRoot}/${consumer}-${cancelMode}.output" 2>&1 &
             writerPid=$!
             if [[ "${cancelMode}" == term ]]; then
+                expectedNetworkPids=0
+                [[ "${consumer}" != refresh ]] || expectedNetworkPids=3
                 retries=0
-                while [[ "$(wc -l <"${queueRoot}/workers")" -lt 2 && "${retries}" -lt 200 ]]; do
+                while [[ "${retries}" -lt 200 ]]; do
+                    if [[ "$(wc -l <"${queueRoot}/workers")" -eq 2 &&
+                        "$(wc -l <"${queueRoot}/network-workers")" -eq "${expectedNetworkPids}" ]]; then
+                        break
+                    fi
                     command sleep 0.01
                     retries=$((retries + 1))
                 done
-                [[ "$(wc -l <"${queueRoot}/workers")" -eq 2 ]]
                 kill -TERM "${writerPid}"
             fi
             wait "${writerPid}" || rc=$?
             [[ "${rc}" == 143 ]]
-            while IFS= read -r workerPid; do
-                ! kill -0 "${workerPid}" 2>/dev/null
-            done <"${queueRoot}/workers"
+            if [[ "${cancelMode}" == term ]]; then
+                [[ "$(wc -l <"${queueRoot}/workers")" -eq 2 ]]
+                [[ "$(wc -l <"${queueRoot}/network-workers")" -eq "${expectedNetworkPids}" ]]
+            fi
+            for workerLog in workers network-workers; do
+                while IFS= read -r workerPid; do
+                    if kill -0 "${workerPid}" 2>/dev/null; then
+                        printf '取消 %s 后 %s 中的进程 %s 仍在运行\n' "${consumer}" "${workerLog}" "${workerPid}" >&2
+                        return 1
+                    fi
+                done <"${queueRoot}/${workerLog}"
+            done
             [[ "$(<"${PADM_REALITY_TARGET_RESULTS_FILE}")" == "${oldResults}" ]]
             [[ -z "$(find "${queueRoot}/tmp" -mindepth 1 -print -quit)" ]]
         done
@@ -2706,8 +2738,8 @@ EOF
         local rollingDir="${TMP_DIR}/reality-refresh-rolling"
         local rollingProgressLog="${rollingDir}/progress.log"
         mkdir -p "${rollingDir}"
-        rm -f "${rollingDir}/slow-active" "${rollingDir}/last-started" "${rollingDir}/rolling-observed" \
-            "${rollingProgressLog}" "${rollingDir}/results.tsv"
+        rm -f "${rollingDir}/slow-active" "${rollingDir}/last-started" "${rollingDir}/rolling-observed" "${rollingDir}/heartbeat" \
+            "${rollingDir}/waiting-profile" "${rollingProgressLog}" "${rollingDir}/results.tsv"
         export PADM_REALITY_TARGET_RESULTS_FILE="${rollingDir}/results.tsv"
         export PADM_REALITY_TARGET_SCAN_FILE="${PADM_REALITY_TARGET_RESULTS_FILE}"
         unset PADM_REALITY_SECONDARY_JOBS
@@ -2719,10 +2751,34 @@ EOF
                     "same_asn" "A" "yes" "4096" "yes" "1234567890" "rolling fixture"
             done
         }
-        realityTargetProgressLine() { printf '%s\n' "$*" >>"${rollingProgressLog}"; }
+        realityTargetProgressLine() {
+            printf '%s\n' "$*" >>"${rollingProgressLog}"
+            case "$1" in
+            'REALITY 目标库刷新 0/17 并发：16 '*) SECONDS=$((SECONDS + 10)) ;;
+            'REALITY 目标库刷新 0/17 等待首个结果 '*) : >"${rollingDir}/heartbeat" ;;
+            'REALITY 目标库刷新 17/17 等待本机公网 IP 和 ASN '*) : >"${rollingDir}/waiting-profile" ;;
+            esac
+        }
+        currentRealityNetworkProfile() {
+            local attempt
+            # 所有目标完成后才返回本机 ASN，复测结果应补齐网络关系。
+            for ((attempt = 0; attempt < 200; attempt++)); do
+                if [[ -f "${rollingDir}/waiting-profile" ]]; then
+                    printf '203.0.113.10\tAS64500\tExampleNet\n'
+                    return 0
+                fi
+                command sleep 0.01
+            done
+            return 1
+        }
         probeRealityTargetRecord() {
             local record=$2 target sni name category _rest attempt
             IFS=$'\t' read -r target sni name category _rest <<<"${record}"
+            for ((attempt = 0; attempt < 200; attempt++)); do
+                [[ ! -f "${rollingDir}/heartbeat" ]] || break
+                command sleep 0.01
+            done
+            [[ -f "${rollingDir}/heartbeat" ]] || return 1
             case "${target}" in
             rolling-0.example.com:443)
                 : >"${rollingDir}/slow-active"
@@ -2748,12 +2804,14 @@ EOF
             esac
             printf 'OK\t'
             formatRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "no" "192.0.2.1" \
-                "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "rolling fixture"
+                "AS64500" "ExampleNet" "unknown" "A" "yes" "4096" "yes" "1234567890" "rolling fixture"
         }
         scanLocalAsnRealityTargets >/dev/null
+        [[ "$(head -n 1 "${rollingProgressLog}")" == 'REALITY 目标库刷新 正在准备候选和检测工具' ]]
         grep -qF 'REALITY 目标库刷新 0/17 并发：16' "${rollingProgressLog}"
+        grep -qF 'REALITY 目标库刷新 17/17 检测完成' "${rollingProgressLog}"
         [[ -f "${rollingDir}/rolling-observed" ]]
-        [[ "$(wc -l <"${PADM_REALITY_TARGET_RESULTS_FILE}" | tr -d ' ')" == "17" ]]
+        awk -F '\t' '$9 != "same_asn" {exit 1} END {if (NR != 17) exit 1}' "${PADM_REALITY_TARGET_RESULTS_FILE}"
     )
 
     (

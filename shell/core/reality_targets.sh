@@ -526,14 +526,22 @@ probeRealityTargetCertificateRecord() {
 }
 
 cleanupRealityTargetJobs() {
-    local status=$? signal=$1 previousPid=$2 pid
+    local status=$? signal=$1 previousPid=$2 pid profilePid=
     shift 2
+    if [[ "${1:-}" == --network-profile ]]; then
+        profilePid=$2
+        shift 2
+    fi
     # 二次检测期间仍需回收正在预取的下一批扫描。
     set -- "$@" "${realityScannerPendingPid:-}"
     for pid in "$@"; do
         [[ -n "${pid}" && ( "${pid}" != "${previousPid}" || "${pid}" == "${realityScannerPendingPid:-}" ) ]] || continue
         kill -TERM -- "-${pid}" 2>/dev/null || true
     done
+    # 公网查询中的下载由子 shell 另起进程组，等它完成回收再清理临时目录。
+    if [[ -n "${profilePid}" ]]; then
+        padmStopCommandGroup "${profilePid}"
+    fi
     for pid in "$@"; do
         [[ -n "${pid}" && ( "${pid}" != "${previousPid}" || "${pid}" == "${realityScannerPendingPid:-}" ) ]] || continue
         wait "${pid}" 2>/dev/null || true
@@ -2184,23 +2192,40 @@ probeRealityScannerRecord() {
 }
 
 runRealityTargetProbeJobs() {
+    local profileFile= profilePid=
+    if [[ "${1:-}" == --network-profile ]]; then
+        profileFile=$2
+        shift 2
+    fi
     local -n probeRecords=$1 probeLabels=$2
     local probeDir=$3 maxJobs=$4 progressTitle=$5 startedAt=$6 probeFunction=$7 detector=$8
     shift 8
     local total=${#probeRecords[@]} jobIndex=0 activeIndex slot pid running=0 processed=0 madeProgress
-    local currentLabel= lastProgressAt=${startedAt} now jobTraps jobMonitor= jobPreviousPid
+    local progressDetail='等待首个结果' startedSeconds=${SECONDS} lastProgressAt=${SECONDS} now elapsedBeforeJobs
+    local jobTraps jobMonitor= jobPreviousPid
     local -a activeSlots=() jobPids=()
     (( total > 0 )) || return 0
+    elapsedBeforeJobs=$(( $(date +%s) - startedAt ))
     jobTraps=$(trap -p EXIT INT TERM)
     [[ $- != *m* ]] || jobMonitor=1
     jobPreviousPid=${!:-}
     set -m
     # 最后的后台 PID 同时覆盖 fork 到登记之间的取消窗口。
-    trap 'cleanupRealityTargetJobs "" "${jobPreviousPid}" "${jobPids[@]}" "${!:-}"' EXIT
-    trap 'cleanupRealityTargetJobs INT "${jobPreviousPid}" "${jobPids[@]}" "${!:-}"' INT
-    trap 'cleanupRealityTargetJobs TERM "${jobPreviousPid}" "${jobPids[@]}" "${!:-}"' TERM
-    realityTargetProgressLine "${progressTitle} 0/${total} 并发：${maxJobs} 已耗时：0s"
-    while (( jobIndex < total || running > 0 )); do
+    trap 'cleanupRealityTargetJobs "" "${jobPreviousPid}" --network-profile "${profilePid}" "${jobPids[@]}" "${!:-}"' EXIT
+    trap 'cleanupRealityTargetJobs INT "${jobPreviousPid}" --network-profile "${profilePid}" "${jobPids[@]}" "${!:-}"' INT
+    trap 'cleanupRealityTargetJobs TERM "${jobPreviousPid}" --network-profile "${profilePid}" "${jobPids[@]}" "${!:-}"' TERM
+    realityTargetProgressLine "${progressTitle} 0/${total} 并发：${maxJobs} 已耗时：${elapsedBeforeJobs}s"
+    if [[ -n "${profileFile}" ]]; then
+        (
+            trap - EXIT INT TERM
+            set +m
+            export TMPDIR="${probeDir}"
+            local PADM_CANCELABLE_COMMAND_WORKER=true
+            currentRealityNetworkProfile 2>/dev/null || true
+        ) >"${profileFile}" &
+        profilePid=$!
+    fi
+    while (( jobIndex < total || running > 0 )) || [[ -n "${profilePid}" ]]; do
         while (( jobIndex < total && running < maxJobs )); do
             (
                 trap - EXIT INT TERM
@@ -2225,21 +2250,27 @@ runRealityTargetProbeJobs() {
                 unset "activeSlots[${activeIndex}]"
                 running=$((running - 1))
                 processed=$((processed + 1))
-                currentLabel=${probeLabels[slot]}
+                progressDetail="最近完成：${probeLabels[slot]}"
                 madeProgress=true
             fi
         done
         activeSlots=("${activeSlots[@]}")
-        if [[ "${madeProgress}" == false && "${running}" -gt 0 ]]; then
-            command sleep 0.05
-            continue
+        if [[ -n "${profilePid}" ]] && ! kill -0 "${profilePid}" 2>/dev/null; then
+            wait "${profilePid}" 2>/dev/null || true
+            profilePid=
+            madeProgress=true
         fi
-        if [[ "${madeProgress}" == true ]]; then
-            now=$(date +%s)
-            if (( now - lastProgressAt >= 10 || processed == total )); then
-                realityTargetProgressLine "${progressTitle} ${processed}/${total} 当前：${currentLabel} 并发：${maxJobs} 已耗时：$((now - startedAt))s"
-                lastProgressAt=${now}
+        now=${SECONDS}
+        if (( now - lastProgressAt >= 10 )) || [[ "${madeProgress}" == true && "${processed}" -eq "${total}" ]]; then
+            if (( processed == total )); then
+                progressDetail='检测完成'
+                [[ -z "${profilePid}" ]] || progressDetail='等待本机公网 IP 和 ASN'
             fi
+            realityTargetProgressLine "${progressTitle} ${processed}/${total} ${progressDetail} 并发：${maxJobs} 已耗时：$((elapsedBeforeJobs + now - startedSeconds))s"
+            lastProgressAt=${now}
+        fi
+        if [[ "${madeProgress}" == false ]]; then
+            command sleep 0.05
         fi
     done
     [[ -n "${jobMonitor}" ]] || set +m
@@ -3248,11 +3279,9 @@ changeRealityTargetFromScanResults() {
 probeRealityTargetRecord() {
     local detector=$1
     local record=$2
-    local currentAsn=$3
-    local currentOrg=$4
-    local asnCacheFile=${5:-}
+    local asnCacheFile=${3:-}
     local target sni name category cdnRisk _oldIp _oldAsn _oldAsOrg _oldNetworkMatch _oldScore _oldPqc _oldCertLength _oldTls13 _oldCheckedAt _oldNote _oldLocation
-    local endpointResult ip candidateAsn candidateOrg score pqc certLength tls13 note networkMatch checkedAt
+    local endpointResult ip candidateAsn candidateOrg score pqc certLength tls13 note checkedAt
 
     trap - EXIT INT TERM
     IFS=$'\x1f' read -r target sni name category cdnRisk _oldIp _oldAsn _oldAsOrg _oldNetworkMatch _oldScore _oldPqc _oldCertLength _oldTls13 _oldCheckedAt _oldNote _oldLocation <<<"${record//$'\t'/$'\x1f'}"
@@ -3264,23 +3293,26 @@ probeRealityTargetRecord() {
     if [[ "${category}" == "scanner" && "${_oldNote}" == RealiTLScanner:* ]]; then
         note="${_oldNote%%; *}; ${note}"
     fi
-    networkMatch=$(realityTargetNetworkMatch "${currentAsn}" "${currentOrg}" "${candidateAsn}" "${candidateOrg}")
     checkedAt=$(date +%s)
     printf 'OK\t'
-    formatRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${candidateAsn}" "${candidateOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}"
+    formatRealityTargetResultLine "${target}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" "${candidateAsn}" "${candidateOrg}" unknown "${score}" "${pqc}" "${certLength}" "${tls13}" "${checkedAt}" "${note}"
 }
 
 scanLocalAsnRealityTargets() {
     local refreshScope=${1:-recommended}
-    local detector networkProfile currentIp currentAsn currentOrg rest line parsed host target networkMatch score cdnRisk scanStart scanSeconds totalCandidates
+    local detector networkProfile= currentIp currentAsn currentOrg line parsed host target scanStart scanSeconds totalCandidates
     local maxJobs
-    local resultsFile refreshSource resultLinesFile failedTargetsFile probeDir asnCacheFile probeRecord probeStatus probePayload
+    local resultsFile refreshSource resultLinesFile failedTargetsFile probeDir asnCacheFile profileFile probeRecord probeStatus probePayload
+    local resultTarget sni name category cdnRisk ip candidateAsn candidateOrg _networkMatch networkMatch
+    local score pqc certLength tls13 checkedAt note location certNotAfter cityKey
     local slot resolved=0 failed=0 sameAsn=0 sameProvider=0 differentNetwork=0 unknownNetwork=0 commitStatus=0
     local -a candidates=() jobHosts=()
     case "${refreshScope}" in
     recommended | recommended_only | all) ;;
     *) return 1 ;;
     esac
+    scanStart=$(date +%s)
+    realityTargetProgressLine 'REALITY 目标库刷新 正在准备候选和检测工具'
     detector=$(realityTargetDetector 2>/dev/null || true)
     if [[ -z "${detector}" ]] && ! command -v openssl >/dev/null 2>&1; then
         realityTargetStatusBlock yellow "REALITY 目标站扫描" "未找到 Xray/OpenSSL，无法扫描目标质量" "安装核心或 OpenSSL 后再执行扫描"
@@ -3290,7 +3322,6 @@ scanLocalAsnRealityTargets() {
         realityTargetStatusBlock yellow "REALITY 目标站扫描" "未找到 timeout，无法安全限制 TLS 检测时长"
         return 1
     fi
-    networkProfile=$(currentRealityNetworkProfile 2>/dev/null || true)
     maxJobs=$(realityTargetSecondaryJobs)
     resultsFile=$(realityTargetManagedResultsFile) || return 1
     if [[ "${refreshScope}" == "all" ]]; then
@@ -3308,22 +3339,20 @@ scanLocalAsnRealityTargets() {
         host=${parsed%:*}
         jobHosts+=("${host}")
     done < <(realityTargetRefreshRecords "${refreshScope}")
-    scanStart=$(date +%s)
     totalCandidates=${#candidates[@]}
     padmCreateTempPath resultLinesFile || return 1
     padmCreateTempPath failedTargetsFile || { padmRemoveCleanupPath "${resultLinesFile}"; return 1; }
     padmCreateTempPath probeDir -d || { padmRemoveCleanupPath "${resultLinesFile}"; padmRemoveCleanupPath "${failedTargetsFile}"; return 1; }
     asnCacheFile="${probeDir}/asn-cache.tsv"
+    profileFile="${probeDir}/local-network.tsv"
     : >"${asnCacheFile}"
-    currentIp=${networkProfile%%$'\t'*}
-    rest=${networkProfile#*$'\t'}
-    currentAsn=${rest%%$'\t'*}
-    currentOrg=${rest#*$'\t'}
+    realityTargetStatusBlock yellow "REALITY 目标库刷新" "检测来源: ${refreshSource}" "目标库文件: ${resultsFile}"
+    # 本机 ASN 与目标探测并行，收集结果时再确定网络关系。
+    runRealityTargetProbeJobs --network-profile "${profileFile}" candidates jobHosts "${probeDir}" "${maxJobs}" \
+        "REALITY 目标库刷新" "${scanStart}" probeRealityTargetRecord "${detector}" "${asnCacheFile}"
+    [[ ! -s "${profileFile}" ]] || networkProfile=$(<"${profileFile}")
+    IFS=$'\x1f' read -r currentIp currentAsn currentOrg <<<"${networkProfile//$'\t'/$'\x1f'}"
     currentIp=${currentIp:-unknown}
-    realityTargetStatusBlock yellow "REALITY 目标库刷新" "本机公网网络: ${currentIp} ${currentAsn} ${currentOrg}" "检测来源: ${refreshSource}" "目标库文件: ${resultsFile}"
-    runRealityTargetProbeJobs candidates jobHosts "${probeDir}" "${maxJobs}" \
-        "REALITY 目标库刷新" "${scanStart}" probeRealityTargetRecord \
-        "${detector}" "${currentAsn}" "${currentOrg}" "${asnCacheFile}"
 
     for ((slot = 0; slot < totalCandidates; slot++)); do
         target=${candidates[slot]%%$'\t'*}
@@ -3334,11 +3363,13 @@ scanLocalAsnRealityTargets() {
         case "${probeStatus}" in
         OK)
             if [[ -n "${probePayload}" ]]; then
-                printf '%s\n' "${probePayload}" >>"${resultLinesFile}" || { commitStatus=1; break; }
-                score=$(realityTargetResultField "${probePayload}" 10)
-                cdnRisk=$(realityTargetResultField "${probePayload}" 5)
+                IFS=$'\x1f' read -r resultTarget sni name category cdnRisk ip candidateAsn candidateOrg _networkMatch \
+                    score pqc certLength tls13 checkedAt note location certNotAfter cityKey <<<"${probePayload//$'\t'/$'\x1f'}"
+                networkMatch=$(realityTargetNetworkMatch "${currentAsn}" "${currentOrg}" "${candidateAsn}" "${candidateOrg}")
+                formatRealityTargetResultLine "${resultTarget}" "${sni}" "${name}" "${category}" "${cdnRisk}" "${ip}" \
+                    "${candidateAsn}" "${candidateOrg}" "${networkMatch}" "${score}" "${pqc}" "${certLength}" "${tls13}" \
+                    "${checkedAt}" "${note}" "${location}" "${certNotAfter}" "${cityKey}" >>"${resultLinesFile}" || { commitStatus=1; break; }
                 if [[ "${cdnRisk}" == "no" && "${score}" == "A" ]]; then
-                    networkMatch=$(realityTargetResultField "${probePayload}" 9)
                     case "${networkMatch}" in
                     same_asn) sameAsn=$((sameAsn + 1)) ;;
                     same_provider) sameProvider=$((sameProvider + 1)) ;;
@@ -3376,7 +3407,7 @@ scanLocalAsnRealityTargets() {
         return 1
     fi
     scanSeconds=$(( $(date +%s) - scanStart ))
-    realityTargetStatusBlock green "REALITY 目标库刷新" "复测完成" "目标: ${totalCandidates}" "并发: ${maxJobs}" "A 级目标: ${resolved}" "same_asn: ${sameAsn}" "same_provider: ${sameProvider}" "different_network: ${differentNetwork}" "unknown: ${unknownNetwork}" "非候选/失败: ${failed}" "耗时: ${scanSeconds}s"
+    realityTargetStatusBlock green "REALITY 目标库刷新" "复测完成" "本机公网网络: ${currentIp} ${currentAsn} ${currentOrg}" "目标: ${totalCandidates}" "并发: ${maxJobs}" "A 级目标: ${resolved}" "same_asn: ${sameAsn}" "same_provider: ${sameProvider}" "different_network: ${differentNetwork}" "unknown: ${unknownNetwork}" "非候选/失败: ${failed}" "耗时: ${scanSeconds}s"
     if [[ "$(realityTargetResultCount)" -gt 0 ]]; then
         realityTargetStatusBlock green "REALITY 目标库刷新" "候选列表仅展示 cdn_risk=no 的 A 级目标"
     else
