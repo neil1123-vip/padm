@@ -493,12 +493,14 @@ probeRealityTargetLocationRecord() {
 cleanupRealityTargetJobs() {
     local status=$? signal=$1 previousPid=$2 pid
     shift 2
+    # 二次检测期间仍需回收正在预取的下一批扫描。
+    set -- "$@" "${realityScannerPendingPid:-}"
     for pid in "$@"; do
-        [[ -n "${pid}" && "${pid}" != "${previousPid}" ]] || continue
+        [[ -n "${pid}" && ( "${pid}" != "${previousPid}" || "${pid}" == "${realityScannerPendingPid:-}" ) ]] || continue
         kill -TERM -- "-${pid}" 2>/dev/null || true
     done
     for pid in "$@"; do
-        [[ -n "${pid}" && "${pid}" != "${previousPid}" ]] || continue
+        [[ -n "${pid}" && ( "${pid}" != "${previousPid}" || "${pid}" == "${realityScannerPendingPid:-}" ) ]] || continue
         wait "${pid}" 2>/dev/null || true
     done
     if [[ -z "${signal}" ]]; then
@@ -2408,6 +2410,53 @@ ensureRealityScannerBinary() {
     padmRemoveCleanupPath "${stageDir}"
 }
 
+realityScannerJobs() {
+    local jobs=${PADM_REALITY_SCANNER_JOBS:-64}
+    [[ "${jobs}" =~ ^[1-9][0-9]{0,5}$ ]] || jobs=64
+    (( jobs <= 128 )) || jobs=128
+    printf '%s\n' "${jobs}"
+}
+
+realityScannerTimeout() {
+    local timeout=${PADM_REALITY_SCANNER_TIMEOUT:-3}
+    [[ "${timeout}" =~ ^[1-9][0-9]{0,5}$ ]] || timeout=3
+    (( timeout <= 30 )) || timeout=30
+    printf '%s\n' "${timeout}"
+}
+
+realityScannerLogCounts() {
+    local logFile=$1
+    if [[ ! -f "${logFile}" ]]; then
+        printf '0\t0\t0\t0\t0\n'
+        return
+    fi
+    # 只识别 slog 主消息，避免证书字段、Geo 错误或完成提示重复计数。
+    LC_ALL=C awk '
+        /^time=[^[:space:]]+[[:space:]]+level=(DEBUG|INFO|ERROR)[[:space:]]+msg="/ {
+            message=$0
+            sub(/^time=[^[:space:]]+[[:space:]]+level=(DEBUG|INFO|ERROR)[[:space:]]+msg="/, "", message)
+            if (message ~ /^Cannot dial"([[:space:]]|$)/) tcp++
+            else if (message ~ /^TLS handshake failed"([[:space:]]|$)/) tls++
+            else if (message ~ /^Connected to target"([[:space:]]|$)/) connected++
+            else if (message ~ /^(Error setting deadline|Failed to get IP from the origin)"([[:space:]]|$)/) other++
+        }
+        END { printf "%d\t%d\t%d\t%d\t%d\n", tcp+tls+connected+other, tcp, tls, connected, other }
+    ' "${logFile}"
+}
+
+showRealityScannerProgress() {
+    local startedAt=$1 label=$2 logFile=$3
+    local elapsed completed tcpFailed tlsFailed connected otherFailed rate
+    elapsed=$(($(date +%s) - startedAt))
+    if (( ${realityScannerProgressTotal:-0} > 0 )); then
+        IFS=$'\t' read -r completed tcpFailed tlsFailed connected otherFailed < <(realityScannerLogCounts "${logFile}")
+        rate=$(awk -v count="${completed}" -v seconds="${elapsed}" 'BEGIN { printf "%.1f", (seconds > 0 ? count/seconds : 0) }')
+        realityTargetProgressLine "${label} 已完成：${completed}/${realityScannerProgressTotal} TCP 失败：${tcpFailed} TLS 失败：${tlsFailed} 握手完成：${connected} 其他失败：${otherFailed} 速率：${rate} IP/s 已耗时：${elapsed}s"
+    else
+        realityTargetProgressLine "${label} 已耗时：${elapsed}s"
+    fi
+}
+
 runRealityScannerQuietly() {
     local outputFile=$1
     shift
@@ -2418,6 +2467,8 @@ runRealityScannerWithProgress() {
     local startedAt=$1 label=$2 scannerPid= scannerStatus=0 lastProgress=${SECONDS}
     local scannerTraps scannerMonitor= scannerPreviousPid=${!:-}
     shift 2
+    local progressLog="$1.log"
+    : >"${progressLog}" || return 1
     # 扫描单独成组；先等待子进程清理容器和 CID，再清理本次临时目录。
     scannerTraps=$(trap -p EXIT INT TERM)
     [[ $- != *m* ]] || scannerMonitor=1
@@ -2425,17 +2476,18 @@ runRealityScannerWithProgress() {
     trap 'cleanupRealityTargetJobs "" "${scannerPreviousPid}" "${scannerPid}" "${!:-}"' EXIT
     trap 'cleanupRealityTargetJobs INT "${scannerPreviousPid}" "${scannerPid}" "${!:-}"' INT
     trap 'cleanupRealityTargetJobs TERM "${scannerPreviousPid}" "${scannerPid}" "${!:-}"' TERM
-    realityTargetProgressLine "${label} 已耗时：0s"
+    showRealityScannerProgress "${startedAt}" "${label}" "${progressLog}"
     runRealityScannerQuietly "$@" &
     scannerPid=$!
     while kill -0 "${scannerPid}" >/dev/null 2>&1; do
         sleep 0.1
         if (( SECONDS - lastProgress >= 10 )); then
-            realityTargetProgressLine "${label} 已耗时：$(($(date +%s) - startedAt))s"
+            showRealityScannerProgress "${startedAt}" "${label}" "${progressLog}"
             lastProgress=${SECONDS}
         fi
     done
     wait "${scannerPid}" || scannerStatus=$?
+    showRealityScannerProgress "${startedAt}" "${label}" "${progressLog}"
     trap - EXIT INT TERM
     [[ -z "${scannerTraps}" ]] || eval "${scannerTraps}"
     [[ "${scannerMonitor}" == 1 ]] || set +m
@@ -2456,7 +2508,7 @@ runRealityScannerRange() {
     startAt=$(date +%s)
     scannerStatus=0
     runRealityScannerWithProgress "${startAt}" "RealiTLScanner 扫描范围：${scanRange}" \
-        "${outputFile}" "${scannerBin}" -addr "${scanRange}" -thread 20 -timeout 3 -out "${outputFile}" || scannerStatus=$?
+        "${outputFile}" "${scannerBin}" -addr "${scanRange}" -thread "$(realityScannerJobs)" -timeout "$(realityScannerTimeout)" -out "${outputFile}" || scannerStatus=$?
     if [[ ${scannerStatus} -ne 0 ]]; then
         if [[ ! -s "${outputFile}" ]]; then
             realityTargetStatusBlock red "RealiTLScanner 扫描" "执行失败，且未生成有效结果文件" "日志: ${outputFile}.log"
@@ -2473,7 +2525,14 @@ runRealityScannerTargetFile() {
     local targetFile=$1
     local currentAsn=${2:-}
     local currentOrg=${3:-}
-    local scannerDir scannerBin outputFile batchFile seenDomainsFile startAt elapsed scannerStatus total batchSize batchIndex processed batchCount totalStartAt totalElapsed importSummary batchImported batchSkipped batchA batchB batchC batchFail totalImported=0 totalSkipped=0 totalA=0 totalB=0 totalC=0 totalFail=0
+    local scannerDir scannerBin outputFile batchFile seenDomainsFile pipelineDir readyOutput=
+    local startAt elapsed scannerStatus total batchSize batchIndex=0 scheduled=0 batchCount totalStartAt totalElapsed
+    local importSummary batchImported batchSkipped batchA batchB batchC batchFail importStart
+    local totalImported=0 totalSkipped=0 totalA=0 totalB=0 totalC=0 totalFail=0 scanElapsed=0 importElapsed=0 importedBatches=0
+    local scanTimingMissing=false scanTimingFile elapsedText scanElapsedText
+    local completed tcpFailed tlsFailed connected otherFailed totalCompleted=0 failedBatches=0 summaryColor=green
+    local scannerJobs scannerTimeout pipelineStatus=0 pipelineTraps pipelineMonitor= pipelinePreviousPid=${!:-}
+    local realityScannerPendingPid=
     [[ -f "${targetFile}" && -s "${targetFile}" ]] || {
         realityTargetStatusBlock red "RealiTLScanner 扫描" "目标列表为空"
         return 1
@@ -2481,42 +2540,64 @@ runRealityScannerTargetFile() {
     scannerDir=$(realityTargetTmpPath RealiTLScanner)
     scannerBin="${scannerDir}/RealiTLScanner"
     ensureRealityScannerBinary "${scannerDir}" "${scannerBin}" || return 1
-    padmCreateTempPath seenDomainsFile || return 1
-    total=$(wc -l <"${targetFile}" | tr -d ' ')
+    padmCreateTempPath pipelineDir -d || return 1
+    seenDomainsFile="${pipelineDir}/seen-domains"
+    batchFile="${pipelineDir}/targets"
+    : >"${seenDomainsFile}"
+    total=$(awk 'END { print NR+0 }' "${targetFile}")
     batchSize=${total}
     (( total >= 1000 )) && batchSize=1000
     (( total >= 5000 )) && batchSize=2000
-    batchIndex=0
-    processed=0
+    scannerJobs=$(realityScannerJobs)
+    scannerTimeout=$(realityScannerTimeout)
     totalStartAt=$(date +%s)
-    while (( processed < total )); do
-        batchIndex=$((batchIndex + 1))
-        padmCreateTempPath batchFile || return 1
-        sed -n "$((processed + 1)),$((processed + batchSize))p" "${targetFile}" >"${batchFile}"
-        batchCount=$(wc -l <"${batchFile}" | tr -d ' ')
-        [[ "${batchCount}" -gt 0 ]] || {
-            padmRemoveCleanupPath "${batchFile}"
-            break
-        }
-        outputFile=$(realityScannerOutputPath "$(date +%s)" "sample-${batchIndex}")
-        startAt=$(date +%s)
-        scannerStatus=0
-        runRealityScannerWithProgress "${startAt}" "RealiTLScanner 抽样扫描进度：$((processed + 1))-$((processed + batchCount))/${total}" \
-            "${outputFile}" "${scannerBin}" -in "${batchFile}" -thread 20 -timeout 3 -out "${outputFile}" || scannerStatus=$?
-        padmRemoveCleanupPath "${batchFile}"
-        if [[ ${scannerStatus} -ne 0 && ! -s "${outputFile}" ]]; then
-            realityTargetStatusBlock yellow "RealiTLScanner 扫描" "抽样批次失败且无结果" "进度: $((processed + batchCount))/${total}" "继续扫描剩余目标" "日志: ${outputFile}.log"
-            processed=$((processed + batchCount))
-            continue
-        fi
-        elapsed=$(( $(date +%s) - startAt ))
-        processed=$((processed + batchCount))
-        realityTargetStatusBlock green "RealiTLScanner 扫描" "抽样批次完成" "进度: ${processed}/${total}" "耗时: ${elapsed}s" "结果: ${outputFile}"
-        if [[ -s "${outputFile}" ]]; then
-            if ! importRealityScannerResults "${outputFile}" "${currentAsn}" "${currentOrg}" importSummary same_asn "${seenDomainsFile}"; then
-                padmRemoveCleanupPath "${seenDomainsFile}"
-                return 1
+    pipelineTraps=$(trap -p EXIT INT TERM)
+    [[ $- != *m* ]] || pipelineMonitor=1
+    set -m
+    trap 'cleanupRealityTargetJobs "" "${pipelinePreviousPid}" "${realityScannerPendingPid}" "${!:-}"' EXIT
+    trap 'cleanupRealityTargetJobs INT "${pipelinePreviousPid}" "${realityScannerPendingPid}" "${!:-}"' INT
+    trap 'cleanupRealityTargetJobs TERM "${pipelinePreviousPid}" "${realityScannerPendingPid}" "${!:-}"' TERM
+    realityTargetStatusBlock yellow "RealiTLScanner 抽样扫描" "扫描目标: ${total}" "扫描并发: ${scannerJobs}" "TCP/TLS 各阶段超时: ${scannerTimeout}s" "下一批扫描与上一批二次检测并行，目标库串行保存"
+    while (( scheduled < total )) || [[ -n "${readyOutput}" ]]; do
+        if (( scheduled < total )); then
+            batchIndex=$((batchIndex + 1))
+            if ! sed -n "$((scheduled + 1)),$((scheduled + batchSize))p" "${targetFile}" >"${batchFile}"; then
+                pipelineStatus=2
+            else
+                batchCount=$(awk 'END { print NR+0 }' "${batchFile}")
+                if (( batchCount == 0 )); then
+                    pipelineStatus=2
+                fi
             fi
+            if (( pipelineStatus == 0 )); then
+                outputFile=$(realityScannerOutputPath "$(date +%s)" "sample-${batchIndex}")
+                scanTimingFile="${pipelineDir}/scan-seconds-${batchIndex}"
+                startAt=$(date +%s)
+                # 只预取一批；子进程独立清理自己的扫描器及容器，不接管父进程临时目录。
+                (
+                    trap - EXIT INT TERM
+                    PADM_CLEANUP_PATHS=()
+                    local realityScannerPendingPid= realityScannerProgressTotal=${batchCount} batchStatus=0
+                    runRealityScannerWithProgress "${startAt}" "RealiTLScanner 抽样扫描批次：$((scheduled + 1))-$((scheduled + batchCount))/${total}" \
+                        "${outputFile}" "${scannerBin}" -in "${batchFile}" -thread "${scannerJobs}" -timeout "${scannerTimeout}" -v -out "${outputFile}" || batchStatus=$?
+                    # 计时写入失败不改变扫描结果状态，父进程仍可导入有效 CSV。
+                    printf '%s\n' "$(($(date +%s) - startAt))" >"${scanTimingFile}" || true
+                    exit "${batchStatus}"
+                ) &
+                realityScannerPendingPid=$!
+                scheduled=$((scheduled + batchCount))
+            else
+                realityTargetStatusBlock red "RealiTLScanner 扫描" "下一批准备失败，先保存已完成批次的结果"
+            fi
+        fi
+        if [[ -n "${readyOutput}" ]]; then
+            importStart=$(date +%s)
+            if ! importRealityScannerResults "${readyOutput}" "${currentAsn}" "${currentOrg}" importSummary same_asn "${seenDomainsFile}"; then
+                pipelineStatus=1
+                break
+            fi
+            importedBatches=$((importedBatches + 1))
+            importElapsed=$((importElapsed + $(date +%s) - importStart))
             IFS=$'\t' read -r batchImported batchSkipped batchA batchB batchC batchFail <<<"${importSummary}"
             totalImported=$((totalImported + batchImported))
             totalSkipped=$((totalSkipped + batchSkipped))
@@ -2524,11 +2605,50 @@ runRealityScannerTargetFile() {
             totalB=$((totalB + batchB))
             totalC=$((totalC + batchC))
             totalFail=$((totalFail + batchFail))
+            readyOutput=
+        fi
+        (( pipelineStatus == 0 )) || break
+        if [[ -n "${realityScannerPendingPid}" ]]; then
+            scannerStatus=0
+            wait "${realityScannerPendingPid}" || scannerStatus=$?
+            realityScannerPendingPid=
+            elapsed=
+            if read -r elapsed <"${scanTimingFile}" && [[ "${elapsed}" =~ ^[0-9]{1,9}$ ]]; then
+                scanElapsed=$((scanElapsed + 10#${elapsed}))
+                elapsedText="${elapsed}s"
+            else
+                scanTimingMissing=true
+                elapsedText=计时不可用
+                realityTargetStatusBlock yellow "RealiTLScanner 扫描" "本批计时不可用，继续处理扫描结果" "日志: ${outputFile}.log"
+            fi
+            IFS=$'\t' read -r completed tcpFailed tlsFailed connected otherFailed < <(realityScannerLogCounts "${outputFile}.log")
+            totalCompleted=$((totalCompleted + completed))
+            if (( scannerStatus != 0 || completed != batchCount )); then
+                failedBatches=$((failedBatches + 1))
+                realityTargetStatusBlock yellow "RealiTLScanner 扫描" "批次退出状态: ${scannerStatus}" "日志确认完成: ${completed}/${batchCount}" "日志: ${outputFile}.log" "保留已有结果，继续扫描剩余目标"
+            else
+                realityTargetStatusBlock green "RealiTLScanner 扫描" "抽样批次完成" "已完成: ${totalCompleted}/${total}" "扫描耗时: ${elapsedText}" "结果: ${outputFile}"
+            fi
+            [[ ! -s "${outputFile}" ]] || readyOutput=${outputFile}
         fi
     done
-    padmRemoveCleanupPath "${seenDomainsFile}"
+    if [[ -n "${realityScannerPendingPid}" ]]; then
+        kill -TERM -- "-${realityScannerPendingPid}" 2>/dev/null || true
+        wait "${realityScannerPendingPid}" 2>/dev/null || true
+        realityScannerPendingPid=
+    fi
+    trap - EXIT INT TERM
+    [[ -z "${pipelineTraps}" ]] || eval "${pipelineTraps}"
+    [[ "${pipelineMonitor}" == 1 ]] || set +m
+    padmRemoveCleanupPath "${pipelineDir}"
+    # 返回 2 仅表示后续批次准备失败，调用方可发布此前已成功二检保存的批次。
+    (( pipelineStatus != 2 || importedBatches > 0 )) || pipelineStatus=1
+    (( pipelineStatus == 0 )) || return "${pipelineStatus}"
     totalElapsed=$(( $(date +%s) - totalStartAt ))
-    realityTargetStatusBlock green "RealiTLScanner 抽样扫描汇总" "扫描目标: ${total}" "可选 A: ${totalImported}" "非候选/跳过: ${totalSkipped}" "A: ${totalA}" "B记录: ${totalB}" "C记录: ${totalC}" "风险/FAIL: ${totalFail}" "总耗时: ${totalElapsed}s"
+    scanElapsedText="${scanElapsed}s"
+    [[ "${scanTimingMissing}" != true ]] || scanElapsedText+='（仅已知批次，部分计时不可用）'
+    (( failedBatches == 0 )) || summaryColor=yellow
+    realityTargetStatusBlock "${summaryColor}" "RealiTLScanner 抽样扫描汇总" "扫描目标: ${total}" "日志确认完成: ${totalCompleted}/${total}" "未确认完整的批次: ${failedBatches}" "可选 A: ${totalImported}" "非候选/跳过: ${totalSkipped}" "A: ${totalA}" "B记录: ${totalB}" "C记录: ${totalC}" "风险/FAIL: ${totalFail}" "扫描累计: ${scanElapsedText}" "二次检测及保存累计: ${importElapsed}s" "总耗时: ${totalElapsed}s（两个阶段存在重叠）"
 }
 
 
@@ -2553,7 +2673,7 @@ runRealityScannerPrefixFile() {
         startAt=$(date +%s)
         scannerStatus=0
         runRealityScannerWithProgress "${startAt}" "RealiTLScanner 扫描 prefix ${index}/${total}：${prefix}" \
-            "${outputFile}" "${scannerBin}" -addr "${prefix}" -thread 20 -timeout 3 -out "${outputFile}" || scannerStatus=$?
+            "${outputFile}" "${scannerBin}" -addr "${prefix}" -thread "$(realityScannerJobs)" -timeout "$(realityScannerTimeout)" -out "${outputFile}" || scannerStatus=$?
         if [[ ${scannerStatus} -ne 0 && ! -s "${outputFile}" ]]; then
             realityTargetStatusBlock yellow "RealiTLScanner 扫描" "prefix 扫描失败且无结果: ${prefix}" "继续扫描剩余 prefix" "日志: ${outputFile}.log"
             continue

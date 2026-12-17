@@ -105,6 +105,8 @@ Reality Vision、Reality XHTTP 和 Reality gRPC 均不申请本机 TLS 证书；
 
 在 `协议与入口 → REALITY 管理 → 目标站管理` 可检测当前目标、刷新目标库、运行 RealiTLScanner、切换 A 级目标并查看 PQC / ML-DSA-65 状态。刷新时默认选择 `目标库 + 推荐候选`，也可选 `推荐候选`。切换成功后才更新当前目标状态。443 共存分流在 `REALITY 管理` 单独配置。
 
+原生和 Docker 版都可以在启动命令前设置 `PADM_REALITY_SCANNER_JOBS`（扫描并发，默认 64，范围 1–128）和 `PADM_REALITY_SCANNER_TIMEOUT`（TCP 建连和 TLS 握手各自的超时，默认 3 秒，范围 1–30 秒）。同 ASN 抽样只扫描确认的 IP 列表，界面显示已处理数量，并分别报告扫描和二次检测耗时。下一批扫描可与上一批 TLS/CDN 二次检测同时进行，二次检测由 `PADM_REALITY_SECONDARY_JOBS` 控制，默认并发 8，最多 16。
+
 > [!WARNING]
 > **扫描风险：** RealiTLScanner 是高级功能，云端扫描可能导致 VPS 被标记；脚本会在执行前提示确认。
 

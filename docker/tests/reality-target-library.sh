@@ -11,6 +11,7 @@ chmod 700 "${TEST_ROOT}" "${TMPDIR}"
 export PADM_DOCKER_INSTALL_ROOT="${TEST_ROOT}/docker"
 export PADM_DOCKER_ROOT="${PADM_DOCKER_INSTALL_ROOT}"
 export PADM_REALITY_SECONDARY_JOBS=2 PADM_SUPPRESS_PROGRESS=1
+unset PADM_REALITY_SCANNER_JOBS PADM_REALITY_SCANNER_TIMEOUT PADM_DOCKER_REALITY_SCANNER_TIMEOUT
 
 # shellcheck source=/dev/null
 source "${ROOT}/docker/lib/bootstrap.sh"
@@ -33,6 +34,8 @@ EVENTS="${TEST_ROOT}/network-events"
 export EVENTS FAKE_TARGET_FAIL='' FAKE_TARGET_CNAME_FAIL='' FAKE_TARGET_CNAME_EDGE='' FAKE_TARGET_RISK='' FAKE_TARGET_IP_BAD='' FAKE_TARGET_DNS_BAD=''
 export FAKE_TARGET_GRADE=A FAKE_SCANNER_MODE='' FAKE_SCANNER_COUNTER="${TEST_ROOT}/scanner-count"
 export FAKE_SCANNER_STARTED="${TEST_ROOT}/scanner-started" FAKE_SCANNER_CLEANED="${TEST_ROOT}/scanner-cleaned"
+export FAKE_SCANNER_INPUT="${TEST_ROOT}/scanner-input" FAKE_SCANNER_ACTION_PID="${TEST_ROOT}/scanner-action-pid"
+export FAKE_SCANNER_CHECKING="${TEST_ROOT}/scanner-checking"
 dockerRealityTargetCnameRecords() {
     printf 'CNAME %s\n' "$2" >>"${EVENTS}"
     [[ "$2" != "${FAKE_TARGET_CNAME_FAIL}" ]] || return 1
@@ -54,6 +57,12 @@ dockerRealityTargetNetworkRecords() {
 }
 dockerRealityTargetTlsPing() {
     printf 'TLS %s %s\n' "$2" "$3" >>"${EVENTS}"
+    if [[ "${FAKE_SCANNER_MODE}" == prefetch-hang && "$3" == scan.library.test ]]; then
+        local checkDeadline=$((SECONDS + 20))
+        printf '%s\n' "${BASHPID}" >"${FAKE_SCANNER_CHECKING}"
+        while (( SECONDS < checkDeadline )); do command sleep 0.1; done
+        return 1
+    fi
     printf 'Pinging with SNI\n'
     if [[ "$3" == cloudflare.com ]]; then
         if [[ "${FAKE_TARGET_RISK}" == 1 ]]; then printf 'Handshake succeeded\n'; else printf 'Handshake failure\n'; fi
@@ -73,7 +82,7 @@ dockerRealityTargetTlsPing() {
 }
 dockerRealityTargetCertificateChain() { printf 'REALITY 证书链 #1\nSubject: %s\n' "$2"; }
 dockerRealityProbeRun() {
-    local seconds=$1 scanner=false mount source
+    local seconds=$1 scanner=false mount source mode= input= output= jobs= timeout= verbose=false target
     shift
     [[ "${seconds}" == 3600 ]] || fail '扫描器未使用独立时限'
     while (($#)); do
@@ -92,15 +101,28 @@ dockerRealityProbeRun() {
             esac
             ;;
         --entrypoint) shift; [[ "$1" != /scanner ]] || scanner=true ;;
+        -addr | -in) mode=$1; shift; input=$1 ;;
+        -out) shift; output=$1 ;;
+        -thread) shift; jobs=$1 ;;
+        -timeout) shift; timeout=$1 ;;
+        -v) verbose=true ;;
         *docker.sock*) fail '扫描器获得了 Docker socket' ;;
         esac
         shift
     done
     [[ "${scanner}" == true && -n "${source:-}" ]] || fail '未执行可信扫描器'
+    printf 'SCANNER %s %s %s %s %s %s\n' "${mode}" "${input}" "${jobs}" "${timeout}" "${verbose}" "${output}" >>"${EVENTS}"
+    if [[ "${mode}" == -in ]]; then
+        [[ "${input}" == /work/input && -s "${source}/input" ]] || fail '扫描器未收到隔离挂载的样本文件'
+        cp -- "${source}/input" "${FAKE_SCANNER_INPUT}"
+        while IFS= read -r target; do
+            printf 'time=2026-12-17T12:00:00.000Z level=DEBUG msg="Cannot dial" target=%s:443\n' "${target}"
+        done <"${source}/input"
+    fi
     local count=0
     [[ ! -f "${FAKE_SCANNER_COUNTER}" ]] || count=$(<"${FAKE_SCANNER_COUNTER}")
     printf '%s\n' "$((count + 1))" >"${FAKE_SCANNER_COUNTER}"
-    if [[ "${FAKE_SCANNER_MODE}" == hang ]]; then
+    if [[ "${FAKE_SCANNER_MODE}" == hang || ( "${FAKE_SCANNER_MODE}" == prefetch-hang && "${count}" == 1 ) ]]; then
         local scannerSelf=${BASHPID}
         trap '[[ -d "${source}" ]] && printf "cleaned\n" >"${FAKE_SCANNER_CLEANED}"; exit 143' INT TERM
         printf '%s %s\n' "${scannerSelf}" "$(ps -o ppid= -p "${scannerSelf}" | tr -d ' ')" >"${FAKE_SCANNER_STARTED}"
@@ -113,6 +135,10 @@ IP,ORIGIN,CERT_DOMAIN,CERT_ISSUER,GEO_CODE
 192.0.2.2,192.0.2.0/24,scan.library.test,Fixture CA,ZZ
 192.0.2.3,192.0.2.0/24,www.cloudflare.com,Fixture CA,ZZ
 EOF
+    if [[ "${FAKE_SCANNER_MODE}" == prepare-next-fails ]]; then
+        IFS= read -r target <"${source}/input" || fail '首批没有扫描目标'
+        printf '%s,%s,first-batch.library.test,Fixture CA,ZZ\n' "${target}" "${target}" >>"${source}/output.csv"
+    fi
     [[ "${FAKE_SCANNER_MODE}" != partial ]] || return 7
     return 0
 }
@@ -124,8 +150,23 @@ cp "${ROOT}/shell/core/runtime.sh" "${ROOT}/shell/core/reality_targets.sh" "${RO
 cat >>"${FIXTURE}/shell/core/reality_targets.sh" <<'EOF'
 lookupRealityTargetLocation() { printf 'Fixture Location\n'; }
 currentRealityNetworkProfile() { printf '192.0.2.10\tAS64500\tFixture Network\n'; }
-fetchRealityAsnPrefixes() { printf '192.0.2.0/28\n198.51.100.0/28\n'; }
+fetchRealityAsnPrefixes() {
+    if [[ "${FAKE_SCANNER_MODE}" == prefetch-hang || "${FAKE_SCANNER_MODE}" == prepare-next-fails ]]; then
+        printf '10.0.0.0/21\n'
+    else
+        printf '192.0.2.0/28\n198.51.100.0/28\n'
+    fi
+}
+sed() {
+    if [[ "${FAKE_SCANNER_MODE}" == prepare-next-fails && "${1:-}" == -n && "${2:-}" == 1001,2000p ]]; then
+        return 1
+    fi
+    command sed "$@"
+}
 ensureRealityScannerBinary() {
+    if [[ "${FAKE_SCANNER_MODE}" == prefetch-hang ]]; then
+        printf '%s\n' "${BASHPID}" >"${FAKE_SCANNER_ACTION_PID}"
+    fi
     mkdir -p "$1"
     printf '#!/bin/sh\nexit 99\n' >"$2"
     chmod 755 "$2"
@@ -226,6 +267,8 @@ beforeLibrary=$(sha256sum "${STATE}/results.tsv")
 dockerRealityTargetAction "${SPEC}" scan-range 192.0.2.0/28 <<<'n' >"${TEST_ROOT}/scan"
 [[ "${beforeLibrary}" == "$(sha256sum "${STATE}/results.tsv")" ]] || fail '取消扫描改了 A 库'
 dockerRealityTargetAction "${SPEC}" scan-range 192.0.2.0/28 <<<'y' >"${TEST_ROOT}/scan"
+grep -qxF 'SCANNER -addr 192.0.2.0/28 64 3 false /work/output.csv' "${EVENTS}" ||
+    fail 'Docker 网段扫描未透传默认并发、超时或容器输出路径'
 grep -q '^scan.library.test:443' "${STATE}/results.tsv" || fail '扫描 CSV 没有二检导入'
 grep -q 'TLS 192.0.2.2 scan.library.test' "${EVENTS}" || fail '扫描结果没有 TLS 二检'
 if grep -q '^www.cloudflare.com:' "${STATE}/results.tsv"; then fail '扫描导入绕过黑名单'; fi
@@ -241,8 +284,13 @@ beforeLibrary=$(sha256sum "${STATE}/results.tsv")
 if FAKE_SCANNER_MODE=no-result dockerRealityTargetAction "${SPEC}" scan-range 192.0.2.0/28 \
     <<<'y' >"${TEST_ROOT}/scan-empty"; then fail '无结果扫描错误返回成功'; fi
 [[ "${beforeLibrary}" == "$(sha256sum "${STATE}/results.tsv")" ]] || fail '无结果失败改变持久库'
-dockerRealityTargetAction "${SPEC}" scan-asn 4 <<<$'y\ny' >"${TEST_ROOT}/asn"
+PADM_REALITY_SCANNER_JOBS=32 PADM_REALITY_SCANNER_TIMEOUT=2 \
+    dockerRealityTargetAction "${SPEC}" scan-asn 4 <<<$'y\ny' >"${TEST_ROOT}/asn"
 grep -q '本次将扫描 IP: 4' "${TEST_ROOT}/asn" || fail '同 ASN 样本规模错误'
+grep -qxF 'SCANNER -in /work/input 32 2 true /work/output.csv' "${EVENTS}" ||
+    fail 'Docker 抽样扫描未透传配置的并发、超时和进度日志选项'
+sed -n 's/^  示例 IP：//p' "${TEST_ROOT}/asn" | tr ',' '\n' >"${TEST_ROOT}/confirmed-sample"
+cmp -s "${TEST_ROOT}/confirmed-sample" "${FAKE_SCANNER_INPUT}" || fail '容器扫描了确认名单以外的 IP'
 dockerRealityTargetAction "${SPEC}" scan-asn all <<<$'y\ny' >"${TEST_ROOT}/asn-all"
 grep -q '本次将扫描 IP: 28' "${TEST_ROOT}/asn-all" || fail '同 ASN 全量公告地址规模错误'
 rm -f -- "${FAKE_SCANNER_COUNTER}"
@@ -250,16 +298,26 @@ FAKE_SCANNER_MODE=first-fails dockerRealityTargetAction "${SPEC}" scan-asn all \
     <<<$'y\ny' >"${TEST_ROOT}/asn-continue"
 [[ "$(<"${FAKE_SCANNER_COUNTER}")" == 2 ]] &&
     grep -q '继续扫描剩余 prefix' "${TEST_ROOT}/asn-continue" || fail '失败 prefix 阻断后续扫描'
+rm -f -- "${FAKE_SCANNER_COUNTER}"
+prepareStatus=0
+FAKE_SCANNER_MODE=prepare-next-fails dockerRealityTargetAction "${SPEC}" scan-asn 1001 \
+    <<<$'y\ny' >"${TEST_ROOT}/asn-prepare-fail" || prepareStatus=$?
+[[ "${prepareStatus}" == 2 && "$(<"${FAKE_SCANNER_COUNTER}")" == 1 ]] ||
+    fail '准备下一批失败时没有报告部分成功，或仍启动了下一批扫描'
+grep -q '^first-batch.library.test:443' "${STATE}/results.tsv" || fail '准备下一批失败时丢弃了已导入的首批候选'
 if dockerRealityTargetAction "${SPEC}" scan-asn 100001; then fail '同 ASN 超大样本未拒绝'; fi
 export FAKE_TARGET_FAIL=www.pgadmin.org
 if dockerRealityTargetAction "${SPEC}" check >"${TEST_ROOT}/check"; then fail '当前目标解析失败误报通过'; fi
 if grep -q '^www.pgadmin.org:443' "${STATE}/results.tsv"; then fail '检测失败目标仍留在 A 库'; fi
 export FAKE_TARGET_FAIL=
-# 仅终止 action 父进程，不向整棵树广播，验证后台容器清理先于工作目录清理。
-declare -f dockerRealityProbeRun dockerInstallRoot dockerPrivateFileIsRestricted >"${TEST_ROOT}/scanner-probe.sh"
-for signalName in INT TERM; do
-    rm -f -- "${FAKE_SCANNER_STARTED}" "${FAKE_SCANNER_CLEANED}"
-    python3 - "${signalName}" "${ROOT}" "${SPEC}" "${TEST_ROOT}/scanner-probe.sh" \
+# 向 action 进程发信号，验证正在运行的扫描和已预取的扫描都先于工作目录清理。
+declare -f dockerRealityProbeRun dockerRealityTargetTlsPing dockerInstallRoot dockerPrivateFileIsRestricted \
+    >"${TEST_ROOT}/scanner-probe.sh"
+beforeLibrary=$(sha256sum "${STATE}/results.tsv")
+for signalCase in range-INT range-TERM asn-TERM; do
+    rm -f -- "${FAKE_SCANNER_STARTED}" "${FAKE_SCANNER_CLEANED}" "${FAKE_SCANNER_COUNTER}" \
+        "${FAKE_SCANNER_ACTION_PID}" "${FAKE_SCANNER_CHECKING}"
+    python3 - "${signalCase}" "${ROOT}" "${SPEC}" "${TEST_ROOT}/scanner-probe.sh" \
         "${TEST_ROOT}/scanner-signal.log" <<'PY'
 import os
 import pathlib
@@ -268,42 +326,76 @@ import subprocess
 import sys
 import time
 
-environment = dict(os.environ, FAKE_SCANNER_MODE="hang")
+scope, signal_name = sys.argv[1].split("-")
+prefetch = scope == "asn"
+environment = dict(os.environ, FAKE_SCANNER_MODE="prefetch-hang" if prefetch else "hang")
+action = "scan-asn 1001" if prefetch else "scan-range 192.0.2.0/28"
 command = ['bash', '-c',
     'targetSource=$DOCKER_BUNDLE_SOURCE_ROOT; source "$1/docker/lib/bootstrap.sh"; '
     'DOCKER_BUNDLE_SOURCE_ROOT=$targetSource; source "$1/docker/lib/reality-targets.sh"; '
-    'source "$3"; dockerRealityTargetAction "$2" scan-range 192.0.2.0/28',
+    'source "$3"; dockerRealityTargetAction "$2" ' + action,
     'scanner', *sys.argv[2:5]]
+
+def read_pids(path):
+    try:
+        return tuple(map(int, path.read_text().split()))
+    except FileNotFoundError:
+        return ()
+
 with open(sys.argv[5], "wb") as output:
     process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=output, stderr=output,
         env=environment, start_new_session=True)
-    scanner_pid = None
+    scanner_pid = tls_pid = None
     try:
-        process.stdin.write(b"y\n")
+        process.stdin.write(b"y\ny\n" if prefetch else b"y\n")
         process.stdin.flush()
         marker = pathlib.Path(environment["FAKE_SCANNER_STARTED"])
+        checking = pathlib.Path(environment["FAKE_SCANNER_CHECKING"])
         deadline = time.monotonic() + 10
-        while not marker.exists() and time.monotonic() < deadline:
+        while True:
+            scanner_pids = read_pids(marker)
+            if len(scanner_pids) == 2:
+                scanner_pid, action_pid = scanner_pids
+            tls_pids = read_pids(checking) if prefetch else ()
+            if len(tls_pids) == 1:
+                tls_pid = tls_pids[0]
+            if scanner_pid is not None and (not prefetch or tls_pid is not None):
+                break
+            assert time.monotonic() < deadline, "scan and TLS validation did not start in time"
             assert process.poll() is None, pathlib.Path(sys.argv[5]).read_text(errors="replace")
             time.sleep(0.01)
-        scanner_pid, action_pid = map(int, marker.read_text().split())
-        os.kill(action_pid, getattr(signal, "SIG" + sys.argv[1]))
-        assert process.wait(timeout=10) == {"INT": 130, "TERM": 143}[sys.argv[1]]
+        if prefetch:
+            assert os.getsid(tls_pid) == process.pid, "TLS validation left the test session"
+            action_pid = int(pathlib.Path(environment["FAKE_SCANNER_ACTION_PID"]).read_text())
+            logs = pathlib.Path(environment["TMPDIR"]).rglob("*sample-2.csv.log")
+            assert any('level=DEBUG msg="Cannot dial"' in log.read_text() for log in logs), "live scanner log was not visible"
+        assert os.getsid(action_pid) == process.pid, "scanner action left the test session"
+        os.kill(action_pid, getattr(signal, "SIG" + signal_name))
+        assert process.wait(timeout=10) == {"INT": 130, "TERM": 143}[signal_name]
         assert pathlib.Path(environment["FAKE_SCANNER_CLEANED"]).read_text() == "cleaned\n"
         assert not pathlib.Path("/proc", str(scanner_pid)).exists(), "scanner remained alive"
+        if tls_pid is not None:
+            tls_proc = pathlib.Path("/proc", str(tls_pid))
+            deadline = time.monotonic() + 2
+            while tls_proc.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert not tls_proc.exists(), "TLS validation process remained alive"
     except Exception as error:
         raise AssertionError(pathlib.Path(sys.argv[5]).read_text(errors="replace")) from error
     finally:
-        if process.poll() is None:
-            os.killpg(process.pid, signal.SIGKILL)
-            process.wait()
-        if scanner_pid is not None:
+        for pid in (process.pid if process.poll() is None else None, scanner_pid, tls_pid):
+            if pid is None:
+                continue
             try:
-                os.killpg(scanner_pid, signal.SIGKILL)
+                group = os.getpgid(pid)
+                if os.getsid(pid) == process.pid:
+                    os.killpg(group, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        process.wait()
 PY
 done
+[[ "${beforeLibrary}" == "$(sha256sum "${STATE}/results.tsv")" ]] || fail '中断的扫描发布了部分目标库'
 savedSource="${DOCKER_BUNDLE_SOURCE_ROOT}"
 DOCKER_BUNDLE_SOURCE_ROOT="${TEST_ROOT}/missing"
 if dockerRealityTargetAction "${SPEC}" status >"${TEST_ROOT}/missing-source" 2>&1; then fail '来源缺失未拒绝'; fi

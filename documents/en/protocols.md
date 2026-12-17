@@ -103,6 +103,8 @@ The built-in list contains 25 recommended targets measured at grade A with `cdn_
 
 `Protocols & entry → REALITY management → Target management` can check the current target, run `xray tls ping`, refresh the library, run RealiTLScanner, select a grade A target, and show PQC and ML-DSA-65 status. Refresh **Library + recommended candidates** to retest saved targets and recommended candidates, including recommended candidates previously absent from the library. Choose **Recommended candidates** to retest only that set. A successful switch updates the saved target. Configure 443 coexistence separately under `REALITY management`.
 
+For native and Docker deployments, set `PADM_REALITY_SCANNER_JOBS` to control scan concurrency (default 64, range 1–128) and `PADM_REALITY_SCANNER_TIMEOUT` to set the timeout for each TCP connection and TLS handshake (default 3 seconds, range 1–30 seconds). Same-ASN sampling scans only the confirmed IP list, displays how many addresses it has processed, and reports scan and follow-up check times separately. The next scan batch can run while TLS/CDN checks finish for the previous batch. `PADM_REALITY_SECONDARY_JOBS` controls follow-up concurrency, with a default of 8 and a maximum of 16.
+
 > [!WARNING]
 > **Scanning risk:** RealiTLScanner is advanced; cloud scanning may cause the VPS to be flagged, so the script asks for confirmation first.
 

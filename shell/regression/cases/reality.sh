@@ -2124,6 +2124,189 @@ runRealityProbeQueueRegression() (
     done
 )
 
+runRealityScannerPipelineRegression() (
+    local pipelineRoot="${TMP_DIR}/reality-scanner-pipeline" pipelineCase pipelineRun scannerPid writerPid probePid
+    local targets="${pipelineRoot}/targets" prefixFile="${pipelineRoot}/prefixes"
+    local firstIp=198.18.0.1 secondBatchIp=198.18.3.233 lastIp=198.18.3.234
+    local csvHeader='IP,ORIGIN,CERT_DOMAIN,CERT_ISSUER,GEO_CODE'
+    local PADM_REALITY_SCANNER_JOBS= PADM_REALITY_SCANNER_TIMEOUT=
+    mkdir -p "${pipelineRoot}"
+    # 使用保留网段，模拟扫描器只记录输入和输出。
+    awk 'BEGIN {for (i=1; i<=1002; i++) printf "198.18.%d.%d\n", int(i/256), i%256}' >"${targets}"
+    printf '198.18.0.0/24\n' >"${prefixFile}"
+    cat >"${pipelineRoot}/scanner.log" <<'EOF'
+time=2026-12-17T12:30:00.000Z level=INFO msg="Started all scanning threads"
+time=2026-12-17T12:30:00.001Z level=DEBUG msg="Cannot dial" target=198.18.0.1:443
+time=2026-12-17T12:30:00.002Z level=DEBUG msg="TLS handshake failed" target=198.18.0.2:443
+time=2026-12-17T12:30:00.003Z level=DEBUG msg="Connected to target" feasible=false ip=198.18.0.3
+time=2026-12-17T12:30:00.004Z level=INFO msg="Connected to target" feasible=true ip=198.18.0.4
+time=2026-12-17T12:30:00.005Z level=ERROR msg="Error setting deadline" err="fixture"
+time=2026-12-17T12:30:00.006Z level=DEBUG msg="Failed to get IP from the origin" origin=missing.example.com
+time=2026-12-17T12:30:00.007Z level=ERROR msg="other message" err="fixture level=DEBUG msg=\"Cannot dial\""
+EOF
+    [[ "$(realityScannerLogCounts "${pipelineRoot}/scanner.log")" == $'6\t1\t1\t2\t2' ]]
+
+    waitRealityScannerFixture() {
+        local deadline=$((SECONDS + 5))
+        while [[ ! -s "$1" && "${SECONDS}" -lt "${deadline}" ]]; do command sleep 0.01; done
+        [[ -s "$1" ]]
+    }
+    ensureRealityScannerBinary() { :; }
+    realityScannerOutputPath() { printf '%s/%s.csv\n' "${pipelineRun}" "${2:-range}"; }
+    realityTargetDetector() { printf 'fake-xray\n'; }
+    currentRealityNetworkProfile() { printf '192.0.2.1\tAS64500\tExampleNet\n'; }
+    realityTargetProgressLine() { printf '%s\n' "$1" >>"${pipelineRun}/progress"; }
+    realityTargetStatusBlock() { printf '%s\n' "$@" >>"${pipelineRun}/status"; }
+    sed() {
+        if [[ "${pipelineCase}" == prepare-failure && $# == 3 && "$1" == -n && "$2" == 1001,* && "$3" == "${targets}" ]]; then
+            : >"${pipelineRun}/second-prepare-failed"
+            return 1
+        fi
+        command sed "$@"
+    }
+    runRealityScannerQuietly() {
+        local output=$1 mode=$3 input=$4 first jobs= probeTimeout= verbose=no
+        shift 4
+        while (($#)); do
+            case "$1" in
+            -thread) jobs=$2; shift ;;
+            -timeout) probeTimeout=$2; shift ;;
+            -v) verbose=yes ;;
+            -out) [[ "$2" == "${output}" ]] || return 1; shift ;;
+            *) return 1 ;;
+            esac
+            shift
+        done
+        printf '%s\t%s\t%s\t%s\n' "${mode}" "${jobs}" "${probeTimeout}" "${verbose}" >>"${pipelineRun}/args"
+        printf '%s\n' "${csvHeader}" >"${output}" || return 1
+        [[ "${mode}" == -in ]] || return 0
+        IFS= read -r first <"${input}" || return 1
+        cat "${input}" >>"${pipelineRun}/scanned" || return 1
+        case "${first}" in
+        "${firstIp}")
+            printf '%s,198.18.0.0/24,pipeline-shared.example.com,Test CA,US\n' "${firstIp}" >>"${output}"
+            printf 'time=2026-12-17T12:30:00.000Z level=INFO msg="Connected to target" feasible=true ip=%s\n' \
+                "${firstIp}" >"${output}.log"
+            printf '%s\n' "${first}" >"${pipelineRun}/first-scanned"
+            if [[ "${pipelineCase}" == timing-unavailable ]]; then
+                mkdir -- "${scanTimingFile}" || return 1
+                : >"${pipelineRun}/timing-blocked"
+            fi
+            ;;
+        "${secondBatchIp}")
+            [[ -s "${pipelineRun}/first-scanned" ]] || return 1
+            printf '%s\n' "${BASHPID}" >"${pipelineRun}/second-scan.pid"
+            waitRealityScannerFixture "${pipelineRun}/first-probe" || return 1
+            if [[ "${pipelineCase}" == save-failure || "${pipelineCase}" == term ]]; then
+                command sleep 8
+                printf '%s\n' "${first}" >"${pipelineRun}/unexpected-finish"
+            else
+                printf '%s,198.18.3.0/24,%s,Test CA,US\n' \
+                    "${secondBatchIp}" pipeline-shared.example.com "${lastIp}" pipeline-last.example.com >>"${output}"
+            fi
+            ;;
+        *) return 1 ;;
+        esac
+    }
+    probeRealityScannerCandidate() {
+        local ip=$2 domain=$3
+        if [[ "${ip}" == "${firstIp}" ]]; then
+            printf '%s\n' "${domain}" >"${pipelineRun}/first-probe"
+            case "${pipelineCase}" in
+            success | save-failure | term | timing-unavailable)
+                waitRealityScannerFixture "${pipelineRun}/second-scan.pid" || return 1
+                ;;
+            esac
+            if [[ "${pipelineCase}" == term ]]; then
+                printf '%s\n' "${BASHPID}" >"${pipelineRun}/first-probe.pid"
+                command sleep 8
+            fi
+        else
+            [[ "${domain}" == pipeline-last.example.com && -s "${pipelineRun}/results" ]] || return 1
+        fi
+        printf 'OK\t'
+        formatRealityTargetResultLine "${domain}:443" "${domain}" "${domain}" scanner no "${ip}" \
+            AS64500 ExampleNet same_asn A yes 4096 yes 1234567890 fixture
+    }
+    updateRealityTargetLibrary() {
+        [[ "${pipelineCase}" != save-failure && ! -s "$2" ]] || return 1
+        cat "$1" >>"${pipelineRun}/results"
+    }
+
+    for pipelineCase in success save-failure prepare-failure term; do
+        pipelineRun="${pipelineRoot}/${pipelineCase}"
+        mkdir -p "${pipelineRun}/tmp"
+        export TMPDIR="${pipelineRun}/tmp"
+        case "${pipelineCase}" in
+        success)
+            runRealityScannerTargetFile "${targets}" AS64500 ExampleNet
+            [[ "$(cat "${pipelineRun}/args")" == $'-in\t64\t3\tyes\n-in\t64\t3\tyes' ]]
+            [[ "$(cut -f1,6 "${pipelineRun}/results")" == $'pipeline-shared.example.com:443\t198.18.0.1\npipeline-last.example.com:443\t198.18.3.234' ]]
+            grep -qF '已完成：1/1000 TCP 失败：0 TLS 失败：0 握手完成：1' "${pipelineRun}/progress"
+            grep -qxF '重复域名: 1' "${pipelineRun}/status"
+            ;;
+        save-failure)
+            PADM_REALITY_SCANNER_JOBS=129 PADM_REALITY_SCANNER_TIMEOUT=31 \
+                regressionExpectStatus 1 runRealityScannerTargetFile "${targets}" AS64500 ExampleNet
+            [[ "$(cat "${pipelineRun}/args")" == $'-in\t128\t30\tyes\n-in\t128\t30\tyes' ]]
+            ;;
+        prepare-failure)
+            regressionExpectStatus 2 runRealityScannerTargetFile "${targets}" AS64500 ExampleNet
+            [[ -f "${pipelineRun}/second-prepare-failed" && ! -e "${pipelineRun}/second-scan.pid" ]]
+            [[ "$(cut -f1,6 "${pipelineRun}/results")" == $'pipeline-shared.example.com:443\t198.18.0.1' ]]
+            ;;
+        term)
+            (runRealityScannerTargetFile "${targets}" AS64500 ExampleNet) &
+            writerPid=$!
+            if ! waitRealityScannerFixture "${pipelineRun}/first-probe.pid"; then
+                kill -TERM "${writerPid}" 2>/dev/null || true
+                wait "${writerPid}" || true
+                return 1
+            fi
+            kill -TERM "${writerPid}"
+            regressionExpectStatus 143 wait "${writerPid}"
+            IFS= read -r probePid <"${pipelineRun}/first-probe.pid"
+            if kill -0 "${probePid}" 2>/dev/null; then return 1; fi
+            ;;
+        esac
+        if [[ "${pipelineCase}" != success ]] && grep -qxF 'RealiTLScanner 抽样扫描汇总' "${pipelineRun}/status"; then
+            return 1
+        fi
+        if [[ "${pipelineCase}" == save-failure || "${pipelineCase}" == term ]]; then
+            IFS= read -r scannerPid <"${pipelineRun}/second-scan.pid"
+            if kill -0 "${scannerPid}" 2>/dev/null; then return 1; fi
+            [[ ! -e "${pipelineRun}/unexpected-finish" && ! -s "${pipelineRun}/results" ]]
+        fi
+        if [[ "${pipelineCase}" == prepare-failure ]]; then
+            head -n 1000 "${targets}" | cmp -s - "${pipelineRun}/scanned"
+        else
+            cmp -s "${targets}" "${pipelineRun}/scanned"
+        fi
+        [[ -z "$(find "${TMPDIR}" -mindepth 1 -print -quit)" ]]
+    done
+
+    pipelineCase=timing-unavailable
+    pipelineRun="${pipelineRoot}/${pipelineCase}"
+    mkdir -p "${pipelineRun}/tmp"
+    export TMPDIR="${pipelineRun}/tmp"
+    runRealityScannerTargetFile "${targets}" AS64500 ExampleNet
+    [[ -f "${pipelineRun}/timing-blocked" && "$(cat "${pipelineRun}/args")" == $'-in\t64\t3\tyes\n-in\t64\t3\tyes' ]]
+    cmp -s "${targets}" "${pipelineRun}/scanned"
+    [[ "$(cut -f1,6 "${pipelineRun}/results")" == $'pipeline-shared.example.com:443\t198.18.0.1\npipeline-last.example.com:443\t198.18.3.234' ]]
+    grep -qF '计时不可用' "${pipelineRun}/status"
+    grep -qxF '日志确认完成: 1/1002' "${pipelineRun}/status"
+    [[ -z "$(find "${TMPDIR}" -mindepth 1 -print -quit)" ]]
+
+    pipelineCase=range
+    pipelineRun="${pipelineRoot}/${pipelineCase}"
+    mkdir -p "${pipelineRun}/tmp"
+    export TMPDIR="${pipelineRun}/tmp"
+    PADM_REALITY_SCANNER_JOBS=0 PADM_REALITY_SCANNER_TIMEOUT=2s runRealityScannerRange '198.18.0.0/24'
+    PADM_REALITY_SCANNER_JOBS=17 PADM_REALITY_SCANNER_TIMEOUT=2 \
+        runRealityScannerPrefixFile "${prefixFile}" AS64500 ExampleNet
+    [[ "$(cat "${pipelineRun}/args")" == $'-addr\t64\t3\tno\n-addr\t17\t2\tno' ]]
+)
+
 runRealityConfigScannerRegression() {
     local scannerCandidatesFile="${TMP_DIR}/reality-config-scanner-candidates.txt"
     local oldCandidatesFile="${PADM_REALITY_TARGET_CANDIDATES_FILE:-}"
@@ -2136,6 +2319,7 @@ runRealityConfigScannerRegression() {
     local maxConcurrency refreshMaxConcurrency
     local scannerImported scannerSkipped scannerA scannerB scannerC scannerFail
     runRegressionStep reality-config-probe-queue runRealityProbeQueueRegression
+    runRegressionStep reality-config-scanner-pipeline runRealityScannerPipelineRegression
     cat >"${scannerCandidatesFile}" <<'EOF'
 fail-auto.example.com|fail-auto.example.com|Fail Auto|global|large_site|unknown|1|yes|fixture failing candidate
 fixture-fallback.example.com|fixture-fallback.example.com|Fixture Fallback|global|large_site|unknown|2|yes|fixture fallback candidate

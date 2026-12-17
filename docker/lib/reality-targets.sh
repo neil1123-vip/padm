@@ -475,7 +475,9 @@ dockerRealityTargetAction() (
         if [[ "${selectedRealityAsnFullScan}" == true ]]; then
             runRealityScannerPrefixFile "${selectedRealityScannerPrefixFile}" "${currentAsn}" "${currentOrg}" || return 1
         else
-            runRealityScannerTargetFile "${selectedRealityScannerPrefixFile}" "${currentAsn}" "${currentOrg}" || return 1
+            runRealityScannerTargetFile "${selectedRealityScannerPrefixFile}" "${currentAsn}" "${currentOrg}" || status=$?
+            # 后续批次准备失败仍发布此前已成功二检的批次；导入失败和取消继续回滚。
+            (( status == 0 || status == 2 )) || return "${status}"
         fi
         commitFile=results.tsv
         ;;
