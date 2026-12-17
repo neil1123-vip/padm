@@ -409,8 +409,12 @@ runTargetsDriver() {
         targetReply '请选择刷新范围 [1]' $'R\n'
         targetReply '请选择刷新范围 [1]' $'0\n'
         targetReply 'Docker Reality 目标站' $'8\n'
-        targetReply 'Docker Reality 目标站' $'9\n'
-        targetReply 'Docker Reality 目标站' $'10\n'
+        targetReply 'REALITY 自动检测与切换' $'1\n'
+        targetReply '确认启用？[y/N]' $'n\n'
+        targetReply 'REALITY 自动检测与切换' $'0\n'
+        targetReply 'Docker Reality 目标站' $'99\n'
+        targetReply 'Docker Reality 目标站' $'r\n'
+        targetReply 'Docker Reality 目标站' $'R\n'
         ;;
     eof)
         targetReply 'Docker Reality 目标站' $'6\n'
@@ -6320,12 +6324,12 @@ for kind in hy2 tuic; do
 done
 unset UDP_EDIT_STATUS UDP_PROTOCOL_STATUS
 
-# 按新版八项菜单现场握手，扫描和选择必须真实读取前台终端。
+# 扫描和选择必须真实读取前台终端。
 : >"${TLS_WIZARD_ACTIONS}"
 runPty targets-dispatch targets flow "${TLS_WIZARD_CLI}" menu
 for targetLabel in '1. 检测当前目标' '2. 刷新目标库' '3. 扫描指定网段' \
     '4. 同 ASN 抽样扫描' '5. 查看/切换 A 级目标' '6. 手动设置目标站' \
-    '7. 查看目标站黑名单' '0. 返回'; do
+    '7. 查看目标站黑名单' '8. 自动检测与切换' '0. 返回'; do
     grep -Fq "${targetLabel}" "${CONTROL_LOG}" || fail "missing target menu item: ${targetLabel}"
 done
 expectedTargets=$'protocol list\nprotocol check-target entry-fixture\nprotocol select-target entry-fixture\ntarget-input select-target 0\nprotocol select-target entry-fixture\ntarget-input select-target selected\nprotocol refresh-targets recommended\nprotocol refresh-targets recommended_only\nprotocol scan-targets\ntarget-input scan-targets scan\nprotocol scan-targets-asn\ntarget-input scan-targets-asn scan-asn\nprotocol select-target entry-secondary\ntarget-input select-target selected-secondary\nedit --reality-target entry-fixture target.example.com 443 target.example.com\nedit --reality-target entry-secondary alt.example.com 8443 edge.example.net\nprotocol blocked-targets\nprotocol check-target\nprotocol targets entry-secondary\nprotocol check-target entry-secondary\nprotocol targets entry-secondary\nprotocol block-current-target entry-secondary'
@@ -6340,6 +6344,7 @@ for targetCase in cancel eof failed int term; do
     runPty "targets-${targetCase}" targets "${targetCase}" "${TLS_WIZARD_CLI}" menu
     expectedTargets='protocol list'
     case "${targetCase}" in
+    cancel) expectedTargets+=$'\nprotocol target-monitor status\nprotocol target-monitor status' ;;
     failed|int|term) expectedTargets+=$'\nprotocol check-target entry-fixture' ;;
     esac
     [[ "$(grep -v '^protocol target-status$' "${TLS_WIZARD_ACTIONS}")" == "${expectedTargets}" ]] ||
