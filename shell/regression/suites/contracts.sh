@@ -260,6 +260,8 @@ runFrameworkParallelSelectorListWithJobsContract() (
 
 runRegressionDockerContractsAggregateContract() (
     set -euo pipefail
+    # 该合同也由 fast-rest 启动，独立入口用例不能继承 CI 的共享夹具开关。
+    unset PADM_DOCKER_CONTRACTS_SHARED_CHECKS
     local callLog="${TMP_DIR}/docker-contracts-aggregate.log"
     local expectedLog="${TMP_DIR}/docker-contracts-aggregate.expected.log"
     local status=0 selector scope branch group
@@ -341,23 +343,43 @@ runRegressionDockerContractsAggregateContract() (
     local workflow="${PROJECT_ROOT}/.github/workflows/docker-contracts.yml"
     local actual="${TMP_DIR}/docker-contract-shards.actual"
     local expected="${TMP_DIR}/docker-contract-shards.expected"
-    local kind children shardCount=0
+    local kind children child batch longCount=0 remainingCount=0
+    local -a workflowAggregates=()
     : >"${actual}"
-    while IFS= read -r selector; do
-        shardCount=$((shardCount + 1))
+    while read -r batch selector; do
+        case "${batch}" in
+        long) longCount=$((longCount + 1)) ;;
+        remaining)
+            [[ "${selector}" == docker-contracts-setup-transports ]] || return 1
+            remainingCount=$((remainingCount + 1))
+            ;;
+        *) return 1 ;;
+        esac
         kind=${PADM_REGRESSION_SELECTOR_KIND[${selector}]:-}
         case "${kind}" in
         function) printf '%s\n' "${selector}" >>"${actual}" ;;
         aggregate-runner)
             children=${PADM_REGRESSION_SELECTOR_CHILDREN[${selector}]:-}
             [[ -n "${children}" ]] || return 1
+            workflowAggregates+=("${selector}")
+            # 合并后依然要在工具容器中执行协议、菜单和密钥检查。
+            while IFS= read -r child; do
+                case "${child}" in
+                docker-contracts-phase3-protocol-*|docker-phase3-edit|docker-control-cli|docker-menu|docker-entry-port-alias|\
+                docker-reality|docker-reality-parameters-*|docker-vless-encryption|docker-shadowsocks-rotation)
+                    [[ "${selector}" == docker-contracts-fast-* || "${selector}" == docker-contracts-reality-* ||
+                        "${selector}" == docker-contracts-phase3-protocol-* ]] || return 1
+                    ;;
+                esac
+            done <<<"${children}"
             printf '%s\n' "${children}" >>"${actual}"
             ;;
         *) return 1 ;;
         esac
     done < <(awk '
+        /^  [a-z]+:$/ {batch = $1; sub(/:$/, "", batch)}
         /^        selector:$/ {inside = 1; next}
-        inside && /^          - / {sub(/^          - /, ""); print; next}
+        inside && /^          - / {print batch, $2; next}
         inside {inside = 0}
     ' "${workflow}")
     {
@@ -367,7 +389,7 @@ runRegressionDockerContractsAggregateContract() (
     } | sort >"${expected}"
     sort -o "${actual}" "${actual}"
     cmp -s "${expected}" "${actual}"
-    [[ "${shardCount}" -eq 31 ]]
+    [[ "${longCount}" -eq 17 && "${remainingCount}" -eq 1 ]]
     [[ "${#expectedSelectors[@]}" -eq 73 ]]
     [[ "$(sort -u "${actual}" | wc -l)" -eq 76 ]]
     ! listRegressionDockerContractsFastRestChildSelectors | grep -qx docker-port-hopping-preflight
@@ -377,7 +399,7 @@ runRegressionDockerContractsAggregateContract() (
     [[ "$(listRegressionDockerContractsRecoveryChildSelectors | head -n 1)" == docker-recovery-apply ]]
     ! listRegressionDockerContractsRealityMetadataChildSelectors | grep -qx docker-xhttp-edit
 
-    # 分片的 worker 与工作流一致，给原生与 TLS 留出 runner，不依赖矩阵创建顺序。
+    # CI 不覆盖注册时的并发数，逐个核对实际派发的 worker 和叶子集合。
     local expectedJobs=2
     runFrameworkParallelRegressionSelectors() {
         [[ "${PADM_REGRESSION_PARALLEL_SELECTOR_MODE:-}" == pairs &&
@@ -388,12 +410,15 @@ runRegressionDockerContractsAggregateContract() (
     for selector in docker-phase3-entries docker-contracts-reality-metadata docker-contracts-reality-rotation \
         docker-contracts-recovery docker-contracts-fast-heavy docker-contracts-fast-sites \
         docker-contracts-phase3-tls docker-contracts-phase3-protocol docker-contracts-phase3-protocol-commands \
-        docker-contracts-phase3-topology docker-contracts-policy \
-        docker-contracts-setup-basic docker-contracts-setup-transports docker-contracts-system-light \
-        docker-routing-ip-ownership docker-routing-core-network docker-routing-dns-csv; do
+        docker-contracts-phase3-topology docker-contracts-policy docker-routing-ip-ownership \
+        "${workflowAggregates[@]}"; do
         expectedJobs=2
         case "${selector}" in
-        docker-contracts-reality-metadata|docker-contracts-setup-basic|docker-contracts-system-light|docker-routing-dns-csv) expectedJobs=3 ;;
+        docker-contracts-reality-metadata|docker-contracts-setup-basic|docker-contracts-system-light|docker-routing-dns-csv|\
+        docker-contracts-recovery-tls|docker-contracts-recovery-policy|docker-contracts-routing-udp|\
+        docker-contracts-reality-ports|docker-contracts-phase3-protocol-[ab]) expectedJobs=3 ;;
+        docker-contracts-recovery-topology|docker-contracts-reality-migration|\
+        docker-contracts-fast-rest|docker-contracts-fast-state|docker-contracts-fast-menu) expectedJobs=4 ;;
         esac
         : >"${callLog}"
         PADM_REGRESSION_SUPPRESS_DONE=1 runRegisteredRegressionMain "${selector}"
@@ -433,7 +458,6 @@ runRegressionDockerContractsAggregateContract() (
             "${PADM_DOCKER_REALITY_TARGETS_SCOPE:-full}" "${1##*/}" >>"${callLog}"
     }
     : >"${callLog}"
-    unset PADM_DOCKER_CONTRACTS_SHARED_CHECKS
     unset PADM_DOCKER_REALITY_TARGETS_SCOPE
     runDockerRealityParametersRegression
     runDockerRealityTargetsRegression
@@ -876,7 +900,10 @@ runDockerRecoveryParallelContract() (
     runDockerRecoveryApplyRegression || status=$?
     [[ "${status}" == 1 && ! -s "${callLog}" ]]
 
-    bash() { [[ "${PADM_DOCKER_RECOVERY_SCOPE}" == atomic && "${PADM_REGRESSION_PARALLEL_JOBS}" == 1 ]]; }
+    bash() { [[ "${PADM_DOCKER_RECOVERY_SCOPE}" == "${scope}" && "${PADM_REGRESSION_PARALLEL_JOBS}" == 1 ]]; }
+    scope=core
+    PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryCoreApplyRegression
+    scope=atomic
     PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryAtomicApplyRegression
 )
 
@@ -976,6 +1003,7 @@ runRegressionDispatcherContracts() {
 }
 
 registerRegressionFunctionLeaf regression-dispatcher-contract runRegressionDispatcherContracts
+registerRegressionFunctionLeaf regression-docker-contracts-matrix runRegressionDockerContractsAggregateContract
 registerRegressionFunctionLeaf framework-parallel-selector-list-with-jobs runFrameworkParallelSelectorListWithJobsContract
 registerRegressionFunctionLeaf targeted-batch-helpers runRegressionTargetedBatchHelpers
 registerRegressionFunctionLeaf regression-case-loader-contract runRegressionCaseLoaderContract

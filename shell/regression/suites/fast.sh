@@ -316,6 +316,56 @@ listRegressionDockerRoutingDnsCsvChildSelectors() {
         docker-recovery-preview docker-routing-hosts-input docker-release docker-backup
 }
 
+# CI 将单路任务与有空闲 worker 的分片同批执行，保留原来的定向入口。
+listRegressionDockerContractsRecoveryTopologyChildSelectors() {
+    printf '%s\n' docker-recovery-apply-core
+    listRegressionDockerContractsPhase3TopologyChildSelectors
+}
+
+listRegressionDockerContractsRecoveryTlsChildSelectors() {
+    printf '%s\n' docker-recovery-apply-atomic
+    listRegressionDockerContractsPhase3TlsChildSelectors
+}
+
+listRegressionDockerContractsRecoveryPolicyChildSelectors() {
+    printf '%s\n' docker-recovery-apply-variants
+    listRegressionDockerContractsPolicyChildSelectors
+}
+
+listRegressionDockerContractsRoutingUdpChildSelectors() {
+    listRegressionDockerRoutingIpOwnershipChildSelectors
+    printf '%s\n' docker-setup-encrypted-udp
+}
+
+listRegressionDockerContractsRealityMigrationChildSelectors() {
+    printf '%s\n' docker-contracts-phase3-protocol-migrate
+    listRegressionDockerContractsRealityMetadataChildSelectors
+}
+
+listRegressionDockerContractsRealityPortsChildSelectors() {
+    listRegressionDockerContractsRealityRotationChildSelectors
+    printf '%s\n' docker-contracts-phase3-protocol-ports
+}
+
+listRegressionDockerContractsFastStateChildSelectors() {
+    listRegressionDockerContractsFastSitesChildSelectors
+    listRegressionDockerContractsFastHeavyChildSelectors
+}
+
+listRegressionDockerContractsFastMenuChildSelectors() {
+    printf '%s\n' docker-menu docker-entry-port-alias
+    listRegressionDockerContractsPhase3CommandsChildSelectors
+}
+
+# 编号协议各自已有两路并发，按历史耗时搭配，避免最慢的两组争抢同一台 runner。
+listRegressionDockerContractsProtocolAChildSelectors() {
+    printf '%s\n' docker-contracts-phase3-protocol-{1,4,5}
+}
+
+listRegressionDockerContractsProtocolBChildSelectors() {
+    printf '%s\n' docker-contracts-phase3-protocol-{2,3,lifecycle}
+}
+
 runDockerTrafficRegression() {
     bash "${PROJECT_ROOT}/docker/tests/traffic.sh"
 }
@@ -834,7 +884,7 @@ runDockerRecoveryApplyRegression() {
 }
 
 runDockerRecoveryCoreApplyRegression() {
-    PADM_DOCKER_RECOVERY_SCOPE=core bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
+    PADM_REGRESSION_PARALLEL_JOBS=1 PADM_DOCKER_RECOVERY_SCOPE=core bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
 }
 
 runDockerRecoveryAtomicApplyRegression() {
@@ -1615,6 +1665,26 @@ registerRegressionParallelSelectorList docker-routing-core-network runFrameworkP
     "${TMP_DIR}/docker-routing-core-network-parallel-${BASHPID:-$$}" listRegressionDockerRoutingCoreNetworkChildSelectors 2
 registerRegressionParallelSelectorList docker-routing-dns-csv runFrameworkParallelRegressionSelectorListWithJobs \
     "${TMP_DIR}/docker-routing-dns-csv-parallel-${BASHPID:-$$}" listRegressionDockerRoutingDnsCsvChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-recovery-topology runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-recovery-topology-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTopologyChildSelectors 4
+registerRegressionParallelSelectorList docker-contracts-recovery-tls runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-recovery-tls-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTlsChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-recovery-policy runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-recovery-policy-${BASHPID:-$$}" listRegressionDockerContractsRecoveryPolicyChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-routing-udp runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-routing-udp-${BASHPID:-$$}" listRegressionDockerContractsRoutingUdpChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-reality-migration runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-reality-migration-${BASHPID:-$$}" listRegressionDockerContractsRealityMigrationChildSelectors 4
+registerRegressionParallelSelectorList docker-contracts-reality-ports runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-reality-ports-${BASHPID:-$$}" listRegressionDockerContractsRealityPortsChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-fast-state runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-fast-state-${BASHPID:-$$}" listRegressionDockerContractsFastStateChildSelectors 4
+registerRegressionParallelSelectorList docker-contracts-fast-menu runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-fast-menu-${BASHPID:-$$}" listRegressionDockerContractsFastMenuChildSelectors 4
+registerRegressionParallelSelectorList docker-contracts-phase3-protocol-a runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-phase3-protocol-a-${BASHPID:-$$}" listRegressionDockerContractsProtocolAChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-phase3-protocol-b runRegressionDockerContracts \
+    "${TMP_DIR}/docker-contracts-phase3-protocol-b-${BASHPID:-$$}" listRegressionDockerContractsProtocolBChildSelectors 3
 registerRegressionParallelSelectorList fast-only-output runFrameworkParallelRegressionSelectorList \
     "${TMP_DIR}/fast-only-output-parallel-${BASHPID:-$$}" listRegressionFastOnlyOutputChildSelectors
 registerRegressionParallelSelectorList fast-only runFrameworkParallelRegressionSelectorList \
