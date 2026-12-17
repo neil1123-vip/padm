@@ -117,16 +117,16 @@ jobs:
       subset: long
 
   contracts:
-    # 让签名和镜像输入检查先于较短的分片获取 runner。
-    needs: [static, signing]
-    if: ${{ !cancelled() && needs.static.result == 'success' }}
+    # 静态检查通过就投递最后一个安装分片，避免排在双架构镜像矩阵之后。
+    needs: static
     uses: ./.github/workflows/docker-contracts.yml
     with:
       source_ref: ${{ needs.static.outputs.source_sha }}
       subset: remaining
 
   images:
-    needs: static
+    needs: [static, signing]
+    if: ${{ !cancelled() && needs.static.result == 'success' }}
     permissions:
       contents: read
       packages: read

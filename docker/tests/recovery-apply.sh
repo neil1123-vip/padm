@@ -1388,8 +1388,35 @@ assert_hopping_deployed() {
     ' <<<"${status}" >/dev/null || fail "${protocol}: 跳跃没有保持 stopped 及保存的 tuple"
 }
 
-if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == core ]]; then
+# 两组共用只读归档，各用不同的目标、模拟后端、日志和计数文件。
+run_recovery_worker() {
+    CASES=0
+    LOG="${TEST_ROOT}/$1.command.log"
+    case "$1" in
+    schedule) run_core_schedule_regressions ;;
+    recovery) run_core_recovery_regressions ;;
+    before|after) run_atomic_unit_regressions "$1" ;;
+    *) return 2 ;;
+    esac
+    printf '%s\n' "${CASES}" >"${TEST_ROOT}/$1.cases"
+}
+
+run_recovery_pair() {
+    # shellcheck source=/dev/null
+    source "${PROJECT_ROOT}/shell/regression/framework/runtime.sh"
+    runRegressionStep() (
+        shift
+        set -e
+        "$@"
+    )
+    PADM_REGRESSION_PARALLEL_JOBS=2 \
+        PADM_REGRESSION_PARALLEL_SELECTOR_MODE=selectors \
+        PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=run_recovery_worker \
+        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/pair-$1-$2" "$1" "$2"
+    CASES=$((CASES + $(<"${TEST_ROOT}/$1.cases") + $(<"${TEST_ROOT}/$2.cases")))
+}
+
+run_core_schedule_regressions() {
 for action in unconfirmed bad-confirm; do
     prepare_target "${action}"
     run_child "${action}" ok "${PADM_DOCKER_RC_USAGE}"
@@ -1588,6 +1615,9 @@ for backend in systemd cron; do
     run_child recover ok 0
     assert_empty
 done
+}
+if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ]]; then
+    run_core_schedule_regressions
 fi
 
 if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
@@ -1688,25 +1718,7 @@ run_atomic_unit_regressions() {
 
 if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == atomic &&
     "${PADM_REGRESSION_PARALLEL_JOBS:-1}" == [2-8] ]]; then
-    # 两组共享只读归档，分别保存日志和用例计数。
-    run_atomic_unit_worker() {
-        CASES=0
-        LOG="${TEST_ROOT}/units-$1.command.log"
-        run_atomic_unit_regressions "$1"
-        printf '%s\n' "${CASES}" >"${TEST_ROOT}/units-$1.cases"
-    }
-    # shellcheck source=/dev/null
-    source "${PROJECT_ROOT}/shell/regression/framework/runtime.sh"
-    runRegressionStep() (
-        shift
-        set -e
-        "$@"
-    )
-    PADM_REGRESSION_PARALLEL_JOBS=2 \
-        PADM_REGRESSION_PARALLEL_SELECTOR_MODE=selectors \
-        PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=run_atomic_unit_worker \
-        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/unit-regressions" before after
-    CASES=$((CASES + $(<"${TEST_ROOT}/units-before.cases") + $(<"${TEST_ROOT}/units-after.cases")))
+    run_recovery_pair before after
 else
     run_atomic_unit_regressions before after
 fi
@@ -1742,8 +1754,7 @@ for mode in unit-publish-renewal-service-before unit-restore-renewal-timer-after
 done
 fi
 
-if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == core ]]; then
+run_core_recovery_regressions() {
 prepare_target killed
 run_child apply killed 137
 [[ -d "${root}/.restore-pending" && -e "${MOCK_BACKEND}/compose-container" ]] ||
@@ -1924,8 +1935,19 @@ run_child apply killed 137
     -e "${MOCK_BACKEND}/compose-container" ]] || fail 'ACME 硬杀未保留材料与恢复现场'
 run_child recover ok 0
 assert_empty
+}
 
-fi
+case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
+all) run_core_recovery_regressions ;;
+core)
+    if [[ "${PADM_REGRESSION_PARALLEL_JOBS:-1}" == [2-8] ]]; then
+        run_recovery_pair schedule recovery
+    else
+        run_core_schedule_regressions
+        run_core_recovery_regressions
+    fi
+    ;;
+esac
 for renewal_provider in standalone webroot alpn dns_acmedns; do
     # 续期矩阵分散到现有三个 worker，避免新增挑战方式拖长 variants。
     case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${renewal_provider}" in

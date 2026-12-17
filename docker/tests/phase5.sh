@@ -948,9 +948,8 @@ awk '
         fi
     }
     export CONTRACT_TOOLS=true RUNNER_TEMP=${TEST_ROOT}
-    for SELECTOR in docker-menu docker-entry-port-alias docker-contracts-fast-rest docker-contracts-fast-heavy docker-contracts-fast-sites \
-        docker-contracts-reality-metadata docker-contracts-reality-rotation docker-contracts-phase3-protocol-commands \
-        docker-contracts-phase3-protocol-{ports,migrate,lifecycle,1,2,3,4,5}; do
+    for SELECTOR in docker-contracts-fast-{rest,menu,state} docker-contracts-reality-{migration,ports} \
+        docker-contracts-phase3-protocol-{a,b}; do
         export SELECTOR
         (source "${CONTRACT_RUN_SCRIPT}") || fail "合同分片能力配置错误：${SELECTOR}"
     done
@@ -1048,16 +1047,16 @@ bash -n "${RUNTIME_SCRIPT}" || fail 'ARM64 真实运行门禁语法错误'
 )
 
 grep -Fq 'workflow_call:' "${BUILD_WORKFLOW}" || fail 'build workflow is not reusable'
-grep -Fq 'sudo env TMPDIR=/tmp PADM_REGRESSION_PARALLEL_JOBS="${jobs}" PADM_DOCKER_CONTRACTS_SHARED_CHECKS="${PADM_DOCKER_CONTRACTS_SHARED_CHECKS}" bash shell/subscription_groups_regression.sh "${SELECTOR}"' "${CONTRACT_WORKFLOW}" ||
-    fail 'contract shards do not use root-safe temp directories and bounded workers'
+grep -Fq 'sudo env TMPDIR=/tmp PADM_DOCKER_CONTRACTS_SHARED_CHECKS="${PADM_DOCKER_CONTRACTS_SHARED_CHECKS}" bash shell/subscription_groups_regression.sh "${SELECTOR}"' "${CONTRACT_WORKFLOW}" ||
+    fail 'contract shards do not use root-safe temp directories and shared checks'
+if grep -Fq 'PADM_REGRESSION_PARALLEL_JOBS' "${CONTRACT_WORKFLOW}"; then
+    fail '工作流覆盖了分片注册时的并发上限'
+fi
 for siteContract in \
     'docker build --target contracts --tag padm-regression:contracts shell/regression/container' \
     'git ls-files -z | tar --null -T - -cf' \
     'docker run --rm --network none --init' \
     '--tmpfs /work:rw,exec,mode=0755 --tmpfs /tmp:rw,exec,mode=1777' \
-    'jobs=2' \
-    'if [[ "${SELECTOR}" == docker-contracts-fast-rest ]]; then jobs=4; fi' \
-    '--env PADM_REGRESSION_PARALLEL_JOBS="${jobs}"' \
     '--env PADM_DOCKER_CONTRACTS_SHARED_CHECKS' \
     '--env PADM_REGRESSION_VERBOSE=1' \
     'padm-regression:contracts "${SELECTOR}"'; do
@@ -1076,7 +1075,7 @@ grep -Fq "hashFiles('shell/regression/container/Dockerfile', 'shell/regression/c
     fail '工具缓存必须仅绑定实际镜像构建输入'
 grep -Fq 'FROM contracts AS full' "${PROJECT_ROOT}/shell/regression/container/Dockerfile" ||
     fail '本机完整工具镜像没有继承 CI 合同依赖'
-grep -Fq "CONTRACT_TOOLS: \${{ matrix.selector == 'docker-menu' || matrix.selector == 'docker-entry-port-alias' || startsWith(matrix.selector, 'docker-contracts-fast-') || startsWith(matrix.selector, 'docker-contracts-reality-') || startsWith(matrix.selector, 'docker-contracts-phase3-protocol-') }}" "${CONTRACT_WORKFLOW}" &&
+grep -Fq "CONTRACT_TOOLS: \${{ startsWith(matrix.selector, 'docker-contracts-fast-') || startsWith(matrix.selector, 'docker-contracts-reality-') || startsWith(matrix.selector, 'docker-contracts-phase3-protocol-') }}" "${CONTRACT_WORKFLOW}" &&
     [[ "$(grep -Fc "if: env.CONTRACT_TOOLS == 'true'" "${CONTRACT_WORKFLOW}")" -eq 2 ]] &&
     grep -Fq "if: env.CONTRACT_TOOLS != 'true'" "${CONTRACT_WORKFLOW}" &&
     grep -Fq 'elif [[ "${CONTRACT_TOOLS}" == true ]]; then' "${CONTRACT_WORKFLOW}" ||
@@ -1098,10 +1097,9 @@ for hoppingContract in \
 done
 grep -Fq "      PADM_DOCKER_CONTRACTS_SHARED_CHECKS: '1'" "${CONTRACT_WORKFLOW}" ||
     fail 'CI 合同矩阵没有共享已独立覆盖的传统 TLS 祖先合同'
-for part in ports migrate lifecycle 1 2 3 4 5 commands; do
-    grep -Fxq "          - docker-contracts-phase3-protocol-${part}" "${CONTRACT_WORKFLOW}" ||
-        fail "CI 合同矩阵缺少协议分片：${part}"
-done
+# 按实际注册关系展开矩阵，检查全部协议及其它叶子恰好派发一次。
+PADM_DOCKER_CONTRACTS_SHARED_CHECKS=1 \
+    bash "${PROJECT_ROOT}/shell/subscription_groups_regression.sh" regression-docker-contracts-matrix
 if grep -Fq 'subscription_groups_regression.sh docker-contracts' "${BUILD_WORKFLOW}"; then
     fail 'image workflow repeats the contract suite'
 fi
@@ -1294,9 +1292,6 @@ for workflow in "${RELEASE_WORKFLOW}" "${PR_WORKFLOW}"; do
         elif [[ "${workflow}" == "${RELEASE_WORKFLOW}" ]]; then
             contractNeeds='    needs: [static, plan]'
             contractCondition="    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.static.result == 'success' }}"
-        else
-            contractNeeds='    needs: [static, signing]'
-            contractCondition="    if: \${{ !cancelled() && needs.static.result == 'success' }}"
         fi
         if [[ -n "${contractNeeds}" ]]; then
             grep -Fxq "${contractNeeds}" <<<"${contractDefinition}" ||
@@ -1374,9 +1369,10 @@ grep -Fq 'native_parallel_jobs:' "${PR_WORKFLOW}" || fail 'PR workflow lacks rep
 grep -Fq 'PADM_REGRESSION_CI_PARALLEL_JOBS' "${PR_WORKFLOW}" ||
     fail 'PR workflow does not pass native concurrency to the selector'
 prImages=$(sed -n '/^  images:$/,$p' "${PR_WORKFLOW}")
-grep -Fxq '    needs: static' <<<"${prImages}" &&
+grep -Fxq '    needs: [static, signing]' <<<"${prImages}" &&
+    grep -Fxq "    if: \${{ !cancelled() && needs.static.result == 'success' }}" <<<"${prImages}" &&
     grep -Fxq '      push: false' <<<"${prImages}" ||
-    fail '并行镜像检查必须依赖静态验证并禁止推送'
+    fail '镜像矩阵必须在签名检查结束且静态验证通过后执行，并禁止推送'
 grep -Fxq '      - name: Bump script and lock version' <<<"${prepareDefinition}" ||
     fail '版本提交不在全部门禁之后'
 preflightStep=$(awk '
