@@ -509,10 +509,27 @@ cleanupRealityTargetJobs() {
     padmCleanupTempPaths "${signal}"
 }
 
+realityTargetBoundedJobs() {
+    local jobs=$1 defaultJobs=$2 maxJobs=$3
+    # 先限制数字长度，再参与算术，避免环境变量中的超长整数溢出。
+    [[ "${jobs}" =~ ^[1-9][0-9]{0,5}$ ]] || jobs=${defaultJobs}
+    (( jobs <= maxJobs )) || jobs=${maxJobs}
+    printf '%s\n' "${jobs}"
+}
+
+realityTargetSecondaryJobs() {
+    realityTargetBoundedJobs "${PADM_REALITY_SECONDARY_JOBS:-}" 16 32
+}
+
+realityTargetGeoJobs() {
+    # 地理位置依赖同一 HTTP 服务，不能跟随 TLS 检测并发一起上调。
+    realityTargetBoundedJobs "${PADM_REALITY_GEO_JOBS:-}" 8 16
+}
+
 writeRealityTargetResultLines() {
     local linesFile=$1
     local resultsFile mergedFile stagedFile geoDir line target parsed host ip location keepNonARanks=${PADM_REALITY_TARGET_SELECTION_SCAN:-}
-    local geoMaxJobs=${PADM_REALITY_SECONDARY_JOBS:-8} geoCount=0 geoIndex
+    local geoMaxJobs geoCount=0 geoIndex
     local sni name category cdnRisk asn asOrg networkMatch score pqc certLength tls13 checkedAt note
     local -a sourceFiles=() retainedLines=()
     local -a geoIps=()
@@ -547,8 +564,7 @@ writeRealityTargetResultLines() {
         }
       }
     ' "${sourceFiles[@]}" >"${mergedFile}" || { padmRemoveCleanupPath "${mergedFile}"; padmRemoveCleanupPath "${stagedFile}"; return 1; }
-    [[ "${geoMaxJobs}" =~ ^[1-9][0-9]*$ ]] || geoMaxJobs=8
-    (( geoMaxJobs > 16 )) && geoMaxJobs=16
+    geoMaxJobs=$(realityTargetGeoJobs)
     while IFS= read -r line || [[ -n "${line}" ]]; do
         IFS=$'\x1f' read -r target sni name category cdnRisk ip asn asOrg networkMatch score pqc certLength tls13 checkedAt note location <<<"${line//$'\t'/$'\x1f'}"
         parsed=$(parseHostPort "${target}" 443)
@@ -2149,7 +2165,7 @@ importRealityScannerResults() {
     local summaryVar=${4:-}
     local networkMode=${5:-lookup}
     local seenDomainsFile=${6:-}
-    local maxJobs=${PADM_REALITY_SECONDARY_JOBS:-8}
+    local maxJobs
     local detector ip origin domain issuer domainKey record target score cdnRisk _geo
     local normalizedFile resultLinesFile failedTargetsFile probeDir asnCacheFile probeRecord probeStatus probePayload
     local slot imported=0 skipped=0 duplicateCount=0 totalRecords importStart countA=0 countB=0 countC=0 countFail=0 commitStatus=0
@@ -2171,8 +2187,7 @@ importRealityScannerResults() {
             currentOrg=${rest#*$'\t'}
         fi
     fi
-    [[ "${maxJobs}" =~ ^[1-9][0-9]*$ ]] || maxJobs=8
-    (( maxJobs > 16 )) && maxJobs=16
+    maxJobs=$(realityTargetSecondaryJobs)
     importStart=$(date +%s)
     padmCreateTempPath normalizedFile || return 1
     if ! normalizeRealityScannerCsv "${sourceFile}" >"${normalizedFile}"; then
@@ -3122,7 +3137,7 @@ probeRealityTargetRecord() {
 scanLocalAsnRealityTargets() {
     local refreshScope=${1:-recommended}
     local detector networkProfile currentIp currentAsn currentOrg rest line parsed host target networkMatch score cdnRisk scanStart scanSeconds totalCandidates
-    local maxJobs=${PADM_REALITY_SECONDARY_JOBS:-8}
+    local maxJobs
     local resultsFile refreshSource resultLinesFile failedTargetsFile probeDir asnCacheFile probeRecord probeStatus probePayload
     local slot resolved=0 failed=0 sameAsn=0 sameProvider=0 differentNetwork=0 unknownNetwork=0 commitStatus=0
     local -a candidates=() jobHosts=()
@@ -3140,8 +3155,7 @@ scanLocalAsnRealityTargets() {
         return 1
     fi
     networkProfile=$(currentRealityNetworkProfile 2>/dev/null || true)
-    [[ "${maxJobs}" =~ ^[1-9][0-9]*$ ]] || maxJobs=8
-    (( maxJobs > 16 )) && maxJobs=16
+    maxJobs=$(realityTargetSecondaryJobs)
     resultsFile=$(realityTargetManagedResultsFile) || return 1
     if [[ "${refreshScope}" == "all" ]]; then
         refreshSource="全部候选清单（不含目标库）"

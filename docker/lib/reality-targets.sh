@@ -199,27 +199,36 @@ dockerRealityTargetAction() (
         printf -v "${variable}" '%s' "${backup}"
     }
     checkLogBackupRestore() { padmRestoreManagedFileBackupManifest "$1"; }
+    realityTargetSecondaryJobs() { realityTargetBoundedJobs "${PADM_REALITY_SECONDARY_JOBS:-}" 8 16; }
     realityTargetDetector() { printf '%s\n' "${targetXrayImage}"; }
     probeRealityTargetTls() { dockerRealityTargetTlsPing "$1" "$2" "$3" "$4"; }
     fetchPublicIP() { fetchUrlToStdout https://api.ipify.org 1 5; }
     dockerTargetNetworkFile() {
-        local queriedHost=$1 cache recordsFile
+        local queriedHost=$1 cache recordsFile stageFile
         cache=$(printf '%s' "${queriedHost}" | sha256sum) || return 1
         recordsFile="${work}/network-${cache%% *}"
         if [[ ! -f "${recordsFile}" ]]; then
-            dockerRealityTargetNetworkRecords "${targetOpsImage}" "${queriedHost}" >"${recordsFile}.stage" || return 1
-            [[ -s "${recordsFile}.stage" ]] || return 1
-            mv -- "${recordsFile}.stage" "${recordsFile}" || return 1
+            # 同一主机可以并行复测，ASN 查询只遍历已发布的 network-*。
+            stageFile=$(mktemp "${work}/.network.XXXXXX") || return 1
+            if ! dockerRealityTargetNetworkRecords "${targetOpsImage}" "${queriedHost}" >"${stageFile}" ||
+                [[ ! -s "${stageFile}" ]] || ! mv -- "${stageFile}" "${recordsFile}"; then
+                rm -f -- "${stageFile}"
+                return 1
+            fi
         fi
         printf '%s\n' "${recordsFile}"
     }
     dockerTargetCnameFile() {
-        local queriedHost=$1 cache cnameFile
+        local queriedHost=$1 cache cnameFile stageFile
         cache=$(printf '%s' "${queriedHost}" | sha256sum) || return 1
         cnameFile="${work}/cname-${cache%% *}"
         if [[ ! -f "${cnameFile}" ]]; then
-            dockerRealityTargetCnameRecords "${targetOpsImage}" "${queriedHost}" >"${cnameFile}.stage" || return 1
-            mv -- "${cnameFile}.stage" "${cnameFile}" || return 1
+            stageFile=$(mktemp "${work}/.cname.XXXXXX") || return 1
+            if ! dockerRealityTargetCnameRecords "${targetOpsImage}" "${queriedHost}" >"${stageFile}" ||
+                ! mv -- "${stageFile}" "${cnameFile}"; then
+                rm -f -- "${stageFile}"
+                return 1
+            fi
         fi
         printf '%s\n' "${cnameFile}"
     }
@@ -257,7 +266,7 @@ dockerRealityTargetAction() (
     lookupRealityTargetAsn() {
         local address=$1 recordsFile candidateIp candidateAsn candidateOrg
         for recordsFile in "${work}"/network-*; do
-            [[ -f "${recordsFile}" && "${recordsFile}" != *.stage ]] || continue
+            [[ -f "${recordsFile}" ]] || continue
             while IFS=$'\t' read -r candidateIp candidateAsn candidateOrg; do
                 [[ "${candidateIp}" == "${address}" ]] || continue
                 [[ "${candidateAsn}" =~ ^AS[0-9]+$ ]] || return 1

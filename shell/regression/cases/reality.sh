@@ -943,7 +943,8 @@ runRealityTargetLocationRegression() (
         local parallelLinesFile="${TMP_DIR}/reality-location-parallel-lines.tsv"
         local parallelLog="${TMP_DIR}/reality-location-parallel.log"
         PADM_REALITY_TARGET_RESULTS_FILE="${parallelResultsFile}"
-        PADM_REALITY_SECONDARY_JOBS=2
+        PADM_REALITY_GEO_JOBS=2
+        PADM_REALITY_SECONDARY_JOBS=32
         lookupRealityTargetLocation() {
             local retries=0
             printf 'start\t%s\n' "$1" >>"${parallelLog}"
@@ -2307,6 +2308,30 @@ EOF
     [[ "$(cat "${pipelineRun}/args")" == $'-addr\t64\t3\tno\n-addr\t17\t2\tno' ]]
 )
 
+runRealityProbeConcurrencyConfigurationRegression() (
+    local setting secondaryExpected geoExpected
+    local PADM_REALITY_SECONDARY_JOBS PADM_REALITY_GEO_JOBS
+    # 原生二次检测和地理查询的默认值与上限分别校验。
+    while IFS='|' read -r setting secondaryExpected geoExpected; do
+        PADM_REALITY_SECONDARY_JOBS="${setting}"
+        PADM_REALITY_GEO_JOBS="${setting}"
+        [[ "$(realityTargetSecondaryJobs)" == "${secondaryExpected}" ]] || return 1
+        [[ "$(realityTargetGeoJobs)" == "${geoExpected}" ]] || return 1
+    done <<'EOF'
+|16|8
+1|1|1
+21|21|16
+999999|32|16
+0|16|8
+1.5|16|8
+1000000|16|8
+18446744073709551617|16|8
+EOF
+    PADM_REALITY_SECONDARY_JOBS=32
+    PADM_REALITY_GEO_JOBS=
+    [[ "$(realityTargetGeoJobs)" == 8 ]]
+)
+
 runRealityConfigScannerRegression() {
     local scannerCandidatesFile="${TMP_DIR}/reality-config-scanner-candidates.txt"
     local oldCandidatesFile="${PADM_REALITY_TARGET_CANDIDATES_FILE:-}"
@@ -2318,6 +2343,7 @@ runRealityConfigScannerRegression() {
     local refreshTimeoutLog="${TMP_DIR}/reality-refresh-timeout.log"
     local maxConcurrency refreshMaxConcurrency
     local scannerImported scannerSkipped scannerA scannerB scannerC scannerFail
+    runRegressionStep reality-config-probe-concurrency runRealityProbeConcurrencyConfigurationRegression
     runRegressionStep reality-config-probe-queue runRealityProbeQueueRegression
     runRegressionStep reality-config-scanner-pipeline runRealityScannerPipelineRegression
     cat >"${scannerCandidatesFile}" <<'EOF'
@@ -2426,14 +2452,14 @@ EOF
         local rollingDir="${TMP_DIR}/reality-refresh-rolling"
         local rollingProgressLog="${rollingDir}/progress.log"
         mkdir -p "${rollingDir}"
-        rm -f "${rollingDir}/slow-active" "${rollingDir}/ninth-started" "${rollingDir}/rolling-observed" \
+        rm -f "${rollingDir}/slow-active" "${rollingDir}/last-started" "${rollingDir}/rolling-observed" \
             "${rollingProgressLog}" "${rollingDir}/results.tsv"
         export PADM_REALITY_TARGET_RESULTS_FILE="${rollingDir}/results.tsv"
         export PADM_REALITY_TARGET_SCAN_FILE="${PADM_REALITY_TARGET_RESULTS_FILE}"
         unset PADM_REALITY_SECONDARY_JOBS
         realityTargetRefreshRecords() {
             local fixtureIndex
-            for ((fixtureIndex = 0; fixtureIndex < 9; fixtureIndex++)); do
+            for ((fixtureIndex = 0; fixtureIndex < 17; fixtureIndex++)); do
                 formatRealityTargetResultLine "rolling-${fixtureIndex}.example.com:443" "rolling-${fixtureIndex}.example.com" \
                     "Rolling ${fixtureIndex}" "test" "no" "192.0.2.${fixtureIndex}" "AS64500" "ExampleNet" \
                     "same_asn" "A" "yes" "4096" "yes" "1234567890" "rolling fixture"
@@ -2446,8 +2472,8 @@ EOF
             case "${target}" in
             rolling-0.example.com:443)
                 : >"${rollingDir}/slow-active"
-                for ((attempt = 0; attempt < 10; attempt++)); do
-                    if [[ -f "${rollingDir}/ninth-started" ]]; then
+                for ((attempt = 0; attempt < 200; attempt++)); do
+                    if [[ -f "${rollingDir}/last-started" ]]; then
                         : >"${rollingDir}/rolling-observed"
                         break
                     fi
@@ -2455,12 +2481,12 @@ EOF
                 done
                 command rm -f "${rollingDir}/slow-active"
                 ;;
-            rolling-8.example.com:443)
-                : >"${rollingDir}/ninth-started"
+            rolling-16.example.com:443)
+                : >"${rollingDir}/last-started"
                 [[ -f "${rollingDir}/slow-active" ]] && : >"${rollingDir}/rolling-observed"
                 ;;
             *)
-                for ((attempt = 0; attempt < 10; attempt++)); do
+                for ((attempt = 0; attempt < 200; attempt++)); do
                     [[ -f "${rollingDir}/slow-active" ]] && break
                     command sleep 0.01
                 done
@@ -2471,9 +2497,9 @@ EOF
                 "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "rolling fixture"
         }
         scanLocalAsnRealityTargets >/dev/null
-        grep -qF '并发：8' "${rollingProgressLog}"
+        grep -qF 'REALITY 目标库刷新 0/17 并发：16' "${rollingProgressLog}"
         [[ -f "${rollingDir}/rolling-observed" ]]
-        [[ "$(wc -l <"${PADM_REALITY_TARGET_RESULTS_FILE}" | tr -d ' ')" == "9" ]]
+        [[ "$(wc -l <"${PADM_REALITY_TARGET_RESULTS_FILE}" | tr -d ' ')" == "17" ]]
     )
 
     (
@@ -2482,13 +2508,13 @@ EOF
         local rollingProgressLog="${rollingDir}/progress.log"
         local fixtureIndex
         mkdir -p "${rollingDir}"
-        rm -f "${rollingDir}/slow-active" "${rollingDir}/ninth-started" "${rollingDir}/rolling-observed" \
+        rm -f "${rollingDir}/slow-active" "${rollingDir}/last-started" "${rollingDir}/rolling-observed" \
             "${rollingProgressLog}" "${rollingDir}/results.tsv" "${rollingCsv}"
         export PADM_REALITY_TARGET_RESULTS_FILE="${rollingDir}/results.tsv"
         export PADM_REALITY_TARGET_SCAN_FILE="${PADM_REALITY_TARGET_RESULTS_FILE}"
         unset PADM_REALITY_SECONDARY_JOBS
         printf 'IP,ORIGIN,CERT_DOMAIN,CERT_ISSUER,GEO_CODE\n' >"${rollingCsv}"
-        for ((fixtureIndex = 0; fixtureIndex < 9; fixtureIndex++)); do
+        for ((fixtureIndex = 0; fixtureIndex < 17; fixtureIndex++)); do
             printf '192.0.2.%s,192.0.2.0/24,rolling-scanner-%s.example.com,Test CA,N/A\n' \
                 "$((fixtureIndex + 1))" "${fixtureIndex}" >>"${rollingCsv}"
         done
@@ -2498,8 +2524,8 @@ EOF
             case "${domain}" in
             rolling-scanner-0.example.com)
                 : >"${rollingDir}/slow-active"
-                for ((attempt = 0; attempt < 10; attempt++)); do
-                    if [[ -f "${rollingDir}/ninth-started" ]]; then
+                for ((attempt = 0; attempt < 200; attempt++)); do
+                    if [[ -f "${rollingDir}/last-started" ]]; then
                         : >"${rollingDir}/rolling-observed"
                         break
                     fi
@@ -2507,12 +2533,12 @@ EOF
                 done
                 command rm -f "${rollingDir}/slow-active"
                 ;;
-            rolling-scanner-8.example.com)
-                : >"${rollingDir}/ninth-started"
+            rolling-scanner-16.example.com)
+                : >"${rollingDir}/last-started"
                 [[ -f "${rollingDir}/slow-active" ]] && : >"${rollingDir}/rolling-observed"
                 ;;
             *)
-                for ((attempt = 0; attempt < 10; attempt++)); do
+                for ((attempt = 0; attempt < 200; attempt++)); do
                     [[ -f "${rollingDir}/slow-active" ]] && break
                     command sleep 0.01
                 done
@@ -2523,9 +2549,9 @@ EOF
                 "AS64500" "ExampleNet" "same_asn" "A" "yes" "4096" "yes" "1234567890" "rolling scanner fixture"
         }
         importRealityScannerResults "${rollingCsv}" "AS64500" "ExampleNet" >/dev/null
-        grep -qF 'TLS/CDN 二次检测 0/9 并发：8' "${rollingProgressLog}"
+        grep -qF 'TLS/CDN 二次检测 0/17 并发：16' "${rollingProgressLog}"
         [[ -f "${rollingDir}/rolling-observed" ]]
-        [[ "$(wc -l <"${PADM_REALITY_TARGET_RESULTS_FILE}" | tr -d ' ')" == "9" ]]
+        [[ "$(wc -l <"${PADM_REALITY_TARGET_RESULTS_FILE}" | tr -d ' ')" == "17" ]]
     )
 
     cat >"${TMP_DIR}/realitlscanner.csv" <<'CSV'

@@ -11,7 +11,7 @@ chmod 700 "${TEST_ROOT}" "${TMPDIR}"
 export PADM_DOCKER_INSTALL_ROOT="${TEST_ROOT}/docker"
 export PADM_DOCKER_ROOT="${PADM_DOCKER_INSTALL_ROOT}"
 export PADM_REALITY_SECONDARY_JOBS=2 PADM_SUPPRESS_PROGRESS=1
-unset PADM_REALITY_SCANNER_JOBS PADM_REALITY_SCANNER_TIMEOUT PADM_DOCKER_REALITY_SCANNER_TIMEOUT
+unset PADM_REALITY_GEO_JOBS PADM_REALITY_SCANNER_JOBS PADM_REALITY_SCANNER_TIMEOUT PADM_DOCKER_REALITY_SCANNER_TIMEOUT
 
 # shellcheck source=/dev/null
 source "${ROOT}/docker/lib/bootstrap.sh"
@@ -36,9 +36,24 @@ export FAKE_TARGET_GRADE=A FAKE_SCANNER_MODE='' FAKE_SCANNER_COUNTER="${TEST_ROO
 export FAKE_SCANNER_STARTED="${TEST_ROOT}/scanner-started" FAKE_SCANNER_CLEANED="${TEST_ROOT}/scanner-cleaned"
 export FAKE_SCANNER_INPUT="${TEST_ROOT}/scanner-input" FAKE_SCANNER_ACTION_PID="${TEST_ROOT}/scanner-action-pid"
 export FAKE_SCANNER_CHECKING="${TEST_ROOT}/scanner-checking"
+unset FAKE_TARGET_REFRESH_RACE
+waitForTargetRefreshRace() {
+    local phase=$1 host=$2 deadline=$((SECONDS + 5))
+    local -a arrivals=()
+    [[ -n "${FAKE_TARGET_REFRESH_RACE:-}" && "${host}" == old.library.test ]] || return 0
+    # 两个探测都打开输出文件后才返回，确保触发同一个缓存键的并发写入。
+    : >"${FAKE_TARGET_REFRESH_RACE}/${phase}.${BASHPID}"
+    while (( SECONDS < deadline )); do
+        arrivals=("${FAKE_TARGET_REFRESH_RACE}/${phase}."*)
+        (( ${#arrivals[@]} < 2 )) || return 0
+        command sleep 0.02
+    done
+    return 1
+}
 dockerRealityTargetCnameRecords() {
     printf 'CNAME %s\n' "$2" >>"${EVENTS}"
     [[ "$2" != "${FAKE_TARGET_CNAME_FAIL}" ]] || return 1
+    waitForTargetRefreshRace cname "$2" || return 1
     [[ "$2" != "${FAKE_TARGET_CNAME_EDGE}" ]] || printf 'edge.fastly.net\n'
     return 0
 }
@@ -51,6 +66,7 @@ dockerRealityTargetNetworkRecords() {
     *.library.test) address=192.0.2.2 ;;
     *) ;;
     esac
+    waitForTargetRefreshRace network "${host}" || return 1
     printf '%s\tAS64500\tFixture Network\n2001:db8::1\tAS64500\tFixture Network\n' "${address}"
     [[ "${FAKE_TARGET_DNS_BAD}" != 1 ]] || printf 'not-an-IP\tAS64500\tFixture Network\n'
     return 0
@@ -217,16 +233,31 @@ if dockerRealityTargetAction "${SPEC}" validate; then fail 'CNAME CDN 风险未�
 export FAKE_TARGET_CNAME_EDGE='' FAKE_TARGET_RISK=1
 if dockerRealityTargetAction "${SPEC}" validate; then fail '异 SNI 成功未拒绝'; fi
 export FAKE_TARGET_RISK=
-dockerRealityTargetAction "${SPEC}" refresh recommended_only >"${TEST_ROOT}/refresh"
+PADM_REALITY_SECONDARY_JOBS= PADM_SUPPRESS_PROGRESS=0 \
+    dockerRealityTargetAction "${SPEC}" refresh recommended_only >"${TEST_ROOT}/refresh"
+grep -q 'REALITY 目标库刷新 0/25 并发：8 ' "${TEST_ROOT}/refresh" || fail 'Docker 目标库刷新未使用默认并发 8'
 [[ "$(wc -l <"${STATE}/results.tsv")" == 25 ]] || fail '刷新推荐未检测原生 25 候选'
 [[ "$(stat -c %a "${STATE}")" == 700 && "$(stat -c %a "${STATE}/results.tsv")" == 600 ]] || fail '目标库权限不私密'
-printf '%s\n' $'old.library.test:443\told.library.test\tOld\tscanner\tno\t192.0.2.2\tAS64500\tFixture Network\tsame_asn\tA\tyes\t4500\tyes\t1\tfixture\tLocation' >>"${STATE}/results.tsv"
+for port in 443 8443; do
+    printf 'old.library.test:%s\t%s\n' "${port}" $'old.library.test\tOld\tscanner\tno\t192.0.2.2\tAS64500\tFixture Network\tsame_asn\tA\tyes\t4500\tyes\t1\tfixture\tLocation' >>"${STATE}/results.tsv"
+done
 : >"${EVENTS}"
 dockerRealityTargetAction "${SPEC}" refresh recommended_only >"${TEST_ROOT}/refresh"
 if grep -q 'DNS old.library.test' "${EVENTS}"; then fail 'recommended_only 复测了旧库'; fi
-dockerRealityTargetAction "${SPEC}" refresh recommended >"${TEST_ROOT}/refresh"
-grep -q 'DNS old.library.test' "${EVENTS}" || fail 'recommended 没复测旧库'
-dockerRealityTargetAction "${SPEC}" refresh all >"${TEST_ROOT}/refresh-all"
+mkdir "${TEST_ROOT}/refresh-race"
+FAKE_TARGET_REFRESH_RACE="${TEST_ROOT}/refresh-race" PADM_SUPPRESS_PROGRESS=0 \
+    dockerRealityTargetAction "${SPEC}" refresh recommended >"${TEST_ROOT}/refresh"
+grep -q 'REALITY 目标库刷新 0/27 并发：2 ' "${TEST_ROOT}/refresh" || fail 'Docker 目标库刷新未使用自定义并发 2'
+for probe in DNS CNAME; do
+    [[ "$(grep -cx "${probe} old.library.test" "${EVENTS}")" == 2 ]] || fail 'recommended 未并发复测同一主机'
+done
+for port in 443 8443; do
+    awk -F'\t' -v target="old.library.test:${port}" '$1 == target && $5 == "no" && $10 == "A" { found = 1 }
+        END { exit !found }' "${STATE}/results.tsv" || fail "并发复测未保留 ${port} 端口的 A 级结果"
+done
+PADM_REALITY_SECONDARY_JOBS=32 PADM_SUPPRESS_PROGRESS=0 \
+    dockerRealityTargetAction "${SPEC}" refresh all >"${TEST_ROOT}/refresh-all"
+grep -Eq 'REALITY 目标库刷新 0/[0-9]+ 并发：16 ' "${TEST_ROOT}/refresh-all" || fail 'Docker 目标库刷新未将并发限制到 16'
 grep -q '全部候选清单' "${TEST_ROOT}/refresh-all" || fail 'all 刷新没有复用原生范围'
 export FAKE_TARGET_FAIL=old.library.test
 dockerRealityTargetAction "${SPEC}" refresh recommended >"${TEST_ROOT}/refresh"
