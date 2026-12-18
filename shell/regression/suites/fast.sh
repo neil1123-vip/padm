@@ -159,10 +159,31 @@ listRegressionDockerContractsFullChildSelectors() {
         docker-phase2
 }
 
+hoppingChecksShared=0
 runRegressionDockerContracts() {
+    # 只有这两份清单保证同轮执行端口跳跃预检，独立 CI 分片各自检查。
+    local hoppingChecksShared=0
+    case "$2" in
+    listRegressionDockerContractsChildSelectors|listRegressionDockerContractsFullChildSelectors) hoppingChecksShared=1 ;;
+    esac
     # 完整集合与协议分片都独立覆盖共同祖先合同，派生测试只初始化夹具。
     PADM_DOCKER_CONTRACTS_SHARED_CHECKS=1 \
         runFrameworkParallelRegressionSelectorListWithJobs "$@"
+}
+
+checkDockerScripts() {
+    local script
+    local -a files=()
+    for script in "$@"; do
+        case "${script}" in
+        lib/bundle.sh|lib/lifecycle.sh|lib/menu.sh|lib/services.sh|lib/setup.sh|images/net/entrypoint.sh)
+            # hopping-config 和 hopping-guarded 分别负责公共库和网络入口。
+            [[ "${hoppingChecksShared}" != 1 ]] || continue ;;
+        esac
+        files+=("${PROJECT_ROOT}/docker/${script}")
+    done
+    (( ${#files[@]} )) || return 0
+    shellcheck --severity=error "${files[@]}"
 }
 
 listRegressionDockerContractsFastChildSelectors() {
@@ -827,8 +848,7 @@ runDockerAccountsCliRegression() {
 
 runDockerSubscriptionsRegression() {
     bash -n "${PROJECT_ROOT}/docker/tests/subscriptions.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{bundle,services,setup,subscriptions}.sh \
-            "${PROJECT_ROOT}/docker/tests/subscriptions.sh" &&
+        checkDockerScripts lib/{bundle,services,setup,subscriptions}.sh tests/subscriptions.sh &&
         bash "${PROJECT_ROOT}/docker/tests/subscriptions.sh"
 }
 
@@ -841,8 +861,7 @@ runDockerBackupRegression() {
     for file in install-docker.sh docker/lib/{bundle,lifecycle,menu}.sh docker/tests/recovery.sh; do
         bash -n "${PROJECT_ROOT}/${file}" || return 1
     done
-    shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{bundle,lifecycle,menu}.sh \
-        "${PROJECT_ROOT}/docker/tests/recovery.sh" &&
+    checkDockerScripts lib/{bundle,lifecycle,menu}.sh tests/recovery.sh &&
         bash "${PROJECT_ROOT}/docker/tests/recovery.sh"
 }
 
@@ -856,16 +875,14 @@ listRegressionDockerBundleChildSelectors() {
 
 runDockerRecoveryPreviewRegression() {
     bash -n "${PROJECT_ROOT}/docker/tests/recovery-preview.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{lifecycle,services}.sh \
-            "${PROJECT_ROOT}/docker/tests/recovery-preview.sh" &&
+        checkDockerScripts lib/{lifecycle,services}.sh tests/recovery-preview.sh &&
         bash "${PROJECT_ROOT}/docker/tests/recovery-preview.sh"
 }
 
 runDockerRecoveryApplyRegression() {
     local scope=${1:-${PADM_DOCKER_RECOVERY_SCOPE:-all}}
     bash -n "${PROJECT_ROOT}/docker/tests/recovery-apply.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{bootstrap,lifecycle,schedule,services}.sh \
-            "${PROJECT_ROOT}/docker/tests/recovery-apply.sh" || return 1
+        checkDockerScripts lib/{bootstrap,lifecycle,schedule,services}.sh tests/recovery-apply.sh || return 1
     if [[ "${scope}" != all ]]; then
         PADM_DOCKER_RECOVERY_SCOPE="${scope}" bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
         return
@@ -1141,11 +1158,8 @@ runDockerRedirectOwnershipRegression() {
         "${PROJECT_ROOT}/docker/tests/redirect-ownership.sh" \
         "${PROJECT_ROOT}/docker/tests/redirect-real.sh" \
         "${PROJECT_ROOT}/docker/tests/redirect-management.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/images/net/entrypoint.sh" \
-            "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
-            "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" \
-            "${PROJECT_ROOT}/docker/tests/redirect-ownership.sh" \
-            "${PROJECT_ROOT}/docker/tests/redirect-management.sh" &&
+        checkDockerScripts images/net/entrypoint.sh lib/{setup,menu,services,lifecycle}.sh \
+            tests/redirect-{ownership,management}.sh &&
         PADM_REGRESSION_PARALLEL_JOBS=2 runParallelRegressionRunners \
             "${TMP_DIR}/redirect-focused-${BASHPID:-$$}" \
             ownership runDockerRedirectOwnershipOnlyRegression \
@@ -1166,6 +1180,7 @@ runDockerRedirectRealRegression() {
 }
 
 runDockerPortHoppingPreflightRegression() {
+    local hoppingChecksShared=1
     runRegressionStep hopping-read-only python3 "${PROJECT_ROOT}/docker/tests/port-hopping-preflight.py" &&
         PADM_REGRESSION_PARALLEL_JOBS=4 runParallelRegressionRunners \
             "${TMP_DIR}/hopping-preflight-${BASHPID:-$$}" \
@@ -1192,7 +1207,7 @@ runDockerPortHoppingGuardedRegression() {
     sh -n "${PROJECT_ROOT}/docker/images/net/entrypoint.sh" &&
         bash -n "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
         shellcheck --severity=error "${PROJECT_ROOT}/docker/images/net/entrypoint.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
+        checkDockerScripts lib/lifecycle.sh &&
         python3 - "${PROJECT_ROOT}/docker/lib/port-hopping-probe.py" \
             "${PROJECT_ROOT}/docker/lib/port-hopping-supervisor.py" <<'PY' &&
 import ast
@@ -1223,7 +1238,7 @@ runDockerPortHoppingSupervisorParentRegression() {
 
 runDockerPortHoppingProbeRegression() {
     bash -n "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
+        checkDockerScripts lib/lifecycle.sh &&
         runRegressionStep hopping-probe-cases python3 "${PROJECT_ROOT}/docker/tests/port-hopping-probe.py" &&
         runRegressionStep hopping-handshake python3 "${PROJECT_ROOT}/docker/tests/port-hopping-handshake.py"
 }
@@ -1234,11 +1249,7 @@ runDockerPortHoppingTargetRegression() {
         bash -n "${PROJECT_ROOT}/docker/tests/port-hopping-target.sh" &&
         bash -n "${PROJECT_ROOT}/docker/tests/port-hopping-start.sh" &&
         bash -n "${PROJECT_ROOT}/docker/tests/port-hopping-target-real.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/services.sh" \
-            "${PROJECT_ROOT}/docker/lib/lifecycle.sh" \
-            "${PROJECT_ROOT}/docker/tests/port-hopping-target.sh" \
-            "${PROJECT_ROOT}/docker/tests/port-hopping-start.sh" \
-            "${PROJECT_ROOT}/docker/tests/port-hopping-target-real.sh" &&
+        checkDockerScripts lib/{services,lifecycle}.sh tests/port-hopping-{target,start,target-real}.sh &&
         python3 - "${PROJECT_ROOT}/docker/tests/port-hopping-target-real.py" <<'PY' || return 1
 import ast
 from pathlib import Path
@@ -1276,9 +1287,7 @@ runDockerTunRealRegression() {
 runDockerTProxyManagementRegression() {
     bash -n "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
         "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
-            "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" \
-            "${PROJECT_ROOT}/docker/tests/tproxy-management.sh" &&
+        checkDockerScripts lib/{setup,menu,services,lifecycle}.sh tests/tproxy-management.sh &&
         bash "${PROJECT_ROOT}/docker/tests/tproxy-management.sh"
 }
 
@@ -1286,9 +1295,7 @@ runDockerTunManagementRegression() {
     bash -n "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
         "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" \
         "${PROJECT_ROOT}/docker/tests/tun-management.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
-            "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" \
-            "${PROJECT_ROOT}/docker/tests/tun-management.sh" "${PROJECT_ROOT}/docker/tests/tun-icmp.sh" &&
+        checkDockerScripts lib/{setup,menu,services,lifecycle}.sh tests/tun-{management,icmp}.sh &&
         runDockerTunResourcesRegression &&
         bash "${PROJECT_ROOT}/docker/tests/tun-icmp.sh" &&
         bash "${PROJECT_ROOT}/docker/tests/tun-management.sh"

@@ -14,12 +14,32 @@ checks=0
 # 运行生产候选、备份、安装和恢复；仅替换无关业务验证与 Docker 边界。
 # shellcheck source=/dev/null
 source "${PROJECT_ROOT}/install-docker.sh"
-# 种子只安装一次；每例复制独立文件，恢复仍核验真实 bundle。
-BUNDLE_FIXTURE=${TEST_ROOT}/bundle-seed
+# 初始部署只生成一次，每例独立复制后再准备迁移候选。
+STATE_FIXTURE=${PADM_DOCKER_INSTALL_DIR}
 (
-    export PADM_DOCKER_INSTALL_DIR=${BUNDLE_FIXTURE}
+    root=${STATE_FIXTURE}
     dockerInitializeStateRoot
     dockerInstallBundle "${PROJECT_ROOT}" "$(printf 'a%.0s' {1..40})"
+    mkdir -m 0700 -- "${root}/secrets/net" "${root}/data/traffic"
+    printf '%s\n' '{"schema_version":3,"core":{"type":"xray","secondary_type":null,"protocols":[]},
+        "tls":null,"images":{"net":"fixture"},"host_integrations":[{"type":"wireguard"}]}' >"${root}/config/spec.json"
+    printf '%s\n' '{}' >"${root}/deployment.json"
+    printf '%s\n' '{}' >"${root}/compose.json"
+    : >"${root}/images.env"
+    printf '%s\n' '{"schema_version":1,"accounts":{}}' >"${root}/data/traffic/state.json"
+    chmod 0600 "${root}/config/spec.json" "${root}/data/traffic/state.json"
+    printf '%032d' 1 | base64 >"${root}/old-private"
+    printf '%032d' 2 | base64 >"${root}/old-public"
+    printf '%032d' 3 | base64 >"${root}/new-private"
+    printf '%032d' 4 | base64 >"${root}/new-public"
+    chmod 0600 "${root}/"*private "${root}/"*public
+    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" prepare \
+        --directory "${root}/secrets/net/wireguard" --address 10.77.0.1 --listen-port 51820 \
+        --private-key "${root}/old-private" --public-key "${root}/old-public" >/dev/null
+    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" peer \
+        --directory "${root}/secrets/net/wireguard" --peer-address 10.77.0.2 \
+        --peer-public-key "$(cat "${root}/new-public")" >/dev/null
+    cp -a -- "${root}/secrets/net/wireguard" "${root}/expected"
 )
 declare -A controlFunctions=()
 for helper in dockerControlTransitionValidate dockerControlSyncTransitionValidate \
@@ -96,37 +116,10 @@ dockerWireGuardMigrate() (
 fixture() {
     root=$(mktemp -d "${TEST_ROOT}/case.XXXXXX")
     export PADM_DOCKER_INSTALL_DIR=${root}
-    mkdir -m 0700 -- "${root}/config" "${root}/secrets" "${root}/data" "${root}/backups"
-    mkdir -m 0700 -- "${root}/secrets/net" "${root}/data/traffic"
-    dockerInitializeStateRoot
-    cp -a -- "${BUNDLE_FIXTURE}/.bundles" "${BUNDLE_FIXTURE}/bundle" "${root}/"
+    cp -a -- "${STATE_FIXTURE}/." "${root}/"
+    [[ ! "${root}/config/spec.json" -ef "${STATE_FIXTURE}/config/spec.json" &&
+        ! "${root}/secrets/net/wireguard/private.key" -ef "${STATE_FIXTURE}/secrets/net/wireguard/private.key" ]]
     input=$(mktemp -d "${root}/.wireguard.XXXXXX")/wireguard
-    printf '%s\n' '{"schema_version":3,"core":{"type":"xray","secondary_type":null,"protocols":[]},
-        "tls":null,"images":{"net":"fixture"},"host_integrations":[{"type":"wireguard"}]}' >"${root}/config/spec.json"
-    printf '%s\n' '{}' >"${root}/deployment.json"
-    printf '%s\n' '{}' >"${root}/compose.json"
-    : >"${root}/images.env"
-    printf '%s\n' '{"schema_version":1,"accounts":{}}' >"${root}/data/traffic/state.json"
-    chmod 0600 "${root}/config/spec.json" "${root}/data/traffic/state.json"
-    printf '%032d' 1 | base64 >"${root}/old-private"
-    printf '%032d' 2 | base64 >"${root}/old-public"
-    printf '%032d' 3 | base64 >"${root}/new-private"
-    printf '%032d' 4 | base64 >"${root}/new-public"
-    local file
-    for file in "${root}/"*private "${root}/"*public; do chmod 0600 "${file}"; done
-    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" prepare \
-        --directory "${root}/secrets/net/wireguard" --address 10.77.0.1 --listen-port 51820 \
-        --private-key "${root}/old-private" --public-key "${root}/old-public" >/dev/null
-    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" peer \
-        --directory "${root}/secrets/net/wireguard" --peer-address 10.77.0.2 \
-        --peer-public-key "$(cat "${root}/new-public")" >/dev/null
-    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" prepare \
-        --directory "${input}" --address 10.88.0.1 --listen-port 51821 \
-        --private-key "${root}/new-private" --public-key "${root}/new-public" >/dev/null
-    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" peer \
-        --directory "${input}" --peer-address 10.88.0.2 \
-        --peer-public-key "$(cat "${root}/old-public")" --endpoint 192.0.2.1:51821 >/dev/null
-    cp -a -- "${root}/secrets/net/wireguard" "${root}/expected"
     : >"${CALLS}"
     DOCKER_CONFIG_CANDIDATE=
     DOCKER_CONFIG_BACKUP=
@@ -135,6 +128,15 @@ fixture() {
     DOCKER_CONFIG_WIREGUARD_SOURCE=
     MIGRATION_SPEC=
     MODE=ok
+}
+fixtureWithCandidate() {
+    fixture
+    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" prepare \
+        --directory "${input}" --address 10.88.0.1 --listen-port 51821 \
+        --private-key "${root}/new-private" --public-key "${root}/new-public" >/dev/null
+    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" peer \
+        --directory "${input}" --peer-address 10.88.0.2 \
+        --peer-public-key "$(cat "${root}/old-public")" --endpoint 192.0.2.1:51821 >/dev/null
 }
 assertOld() {
     diff -qr -- "${root}/expected" "${root}/secrets/net/wireguard"
@@ -149,7 +151,7 @@ runMigration() {
     checks=$((checks + 1))
 }
 
-fixture
+fixtureWithCandidate
 runMigration 0
 diff -qr -- "${input}" "${root}/secrets/net/wireguard"
 grep -qxF secrets/net/wireguard "${root}"/backups/configure.*/present
@@ -157,7 +159,7 @@ grep -qxF secrets/net/wireguard "${root}"/backups/configure.*/present
 checks=$((checks + 1))
 
 for MODE_CASE in fail-up INT TERM; do
-    fixture
+    fixtureWithCandidate
     MODE=${MODE_CASE}
     expected=14
     [[ "${MODE}" != INT ]] || expected=130
@@ -168,14 +170,14 @@ for MODE_CASE in fail-up INT TERM; do
     grep -qxF secrets/net/wireguard "${root}"/backups/configure.*/present
 done
 
-fixture
+fixtureWithCandidate
 MODE=owner-drift
 runMigration 14
 assertOld
 ! grep -qxF stop "${CALLS}"
 checks=$((checks + 1))
 
-fixture
+fixtureWithCandidate
 MODE=directory-drift
 runMigration 14
 diff -qr -- "${input}" "${root}/secrets/net/wireguard"
@@ -185,7 +187,7 @@ previous=$(find "${root}" -path '*/wireguard.previous/identity.json' -print)
 diff -qr -- "${root}/expected" "${previous%/identity.json}"
 checks=$((checks + 1))
 
-fixture
+fixtureWithCandidate
 MODE=runtime-drift
 runMigration 14
 diff -qr -- "${input}" "${root}/secrets/net/wireguard"
@@ -195,7 +197,7 @@ previous=$(find "${root}" -path '*/wireguard.previous/identity.json' -print)
 diff -qr -- "${root}/expected" "${previous%/identity.json}"
 checks=$((checks + 1))
 
-fixture
+fixtureWithCandidate
 status=0
 dockerConfigureApply "${root}/config/spec.json" '' '' configure '' '' '' '' '' "${input}" \
     >"${LOG}" 2>&1 || status=$?
@@ -207,7 +209,7 @@ assertOld
 ! grep -qxF secrets/net/wireguard "${root}"/backups/configure.*/present
 checks=$((checks + 1))
 
-fixture
+fixtureWithCandidate
 DOCKER_WIREGUARD_INPUT=${input} dockerBackupConfiguration
 cp -- "${input}/"* "${root}/secrets/net/wireguard/"
 DOCKER_CONFIG_SWITCHED=1
@@ -217,7 +219,7 @@ dockerRestoreConfiguration >"${LOG}" 2>&1 || status=$?
 diff -qr -- "${input}" "${root}/secrets/net/wireguard"
 checks=$((checks + 1))
 
-fixture
+fixtureWithCandidate
 DOCKER_WIREGUARD_INPUT=${input} dockerBackupConfiguration
 before=$(stat -c '%d:%i' "${root}/secrets/net/wireguard")
 DOCKER_CONFIG_SWITCHED=1
@@ -238,7 +240,6 @@ for action in add update remove local; do
             --endpoint 198.18.0.3:51821 >/dev/null
         cp -- "${directory}/wireguard/"* "${root}/secrets/net/wireguard/"
         cp -- "${directory}/wireguard/"* "${root}/expected/"
-        input=$(mktemp -d "${root}/.wireguard.XXXXXX")/wireguard
         arguments=(--peer-action "${action}")
         case "${action}" in
         add) arguments+=(--peer-address 10.77.0.4 --peer-public-key "$(printf '%032d' 6 | base64 -w0)") ;;
@@ -310,14 +311,8 @@ dockerControlPlan() {
         --spec "${directory}/spec.json" "${arguments[@]}"
 }
 roleFixture() {
-    local role=$1 plan directory
+    local role=$1 plan
     fixture
-    directory=$(mktemp -d "${root}/.wireguard.XXXXXX")
-    input="${directory}/wireguard"
-    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" migrate \
-        --directory "${root}/secrets/net/wireguard" --destination "${input}" \
-        --listen-port 51821 --private-key "${root}/new-private" --public-key "${root}/new-public" \
-        --peer-public-key "$(cat "${root}/old-public")" --endpoint 192.0.2.1:51821 >/dev/null
     jq --arg role "${role}" '
       def account($number):
         {id:("0000000" + $number + "-1111-4111-8111-00000000000" + $number),
@@ -368,6 +363,13 @@ roleFixture() {
     cp -- "${root}/config/spec.json" "${root}/role-before.json"
     cp -- "${root}/data/traffic/state.json" "${root}/traffic-before.json"
 }
+roleRotationFixture() {
+    roleFixture "$1"
+    python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" migrate \
+        --directory "${root}/secrets/net/wireguard" --destination "${input}" \
+        --listen-port 51821 --private-key "${root}/new-private" --public-key "${root}/new-public" \
+        --peer-public-key "$(cat "${root}/old-public")" --endpoint 192.0.2.1:51821 >/dev/null
+}
 assertRoleKept() {
     cmp -s -- "${root}/config/spec.json" "${root}/role-before.json"
     cmp -s -- "${root}/data/traffic/state.json" "${root}/traffic-before.json"
@@ -375,7 +377,7 @@ assertRoleKept() {
 }
 
 for role in main controlled; do
-    roleFixture "${role}"
+    roleRotationFixture "${role}"
     runMigration 0
     diff -qr -- "${input}" "${root}/secrets/net/wireguard"
     assertRoleKept
@@ -383,8 +385,6 @@ for role in main controlled; do
 
     for field in --address --peer-address; do
         roleFixture "${role}"
-        directory=$(mktemp -d "${root}/.wireguard.XXXXXX")
-        input="${directory}/wireguard"
         python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" migrate \
             --directory "${root}/secrets/net/wireguard" --destination "${input}" \
             "${field}" 10.77.0.9 >/dev/null
@@ -395,7 +395,7 @@ for role in main controlled; do
     done
 done
 
-roleFixture main
+roleRotationFixture main
 directory=$(mktemp -d "${root}/.wireguard.XXXXXX")
 python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" migrate \
     --directory "${root}/secrets/net/wireguard" --destination "${directory}/wireguard" \
@@ -411,7 +411,7 @@ cmp -s -- "${root}/data/traffic/state.json" "${root}/traffic-before.json"
 for dependency in log-schedule fail2ban-control source-challenge control-sync; do
     role=main
     [[ "${dependency}" != control-sync ]] || role=controlled
-    roleFixture "${role}"
+    roleRotationFixture "${role}"
     case "${dependency}" in
     log-schedule)
         printf '%s\n' '{"schema_version":1,"enabled":true}' >"${root}/data/control-log/schedule.json"
@@ -440,7 +440,7 @@ for dependency in log-schedule fail2ban-control source-challenge control-sync; d
 done
 
 for MODE_CASE in fail-up INT TERM; do
-    roleFixture main
+    roleRotationFixture main
     MODE=${MODE_CASE}
     expected=14
     [[ "${MODE}" != INT ]] || expected=130
@@ -461,7 +461,7 @@ for MODE_CASE in fail-up INT TERM; do
 done
 
 for role in main controlled; do
-    roleFixture "${role}"
+    roleRotationFixture "${role}"
     if [[ "${role}" == main ]]; then
         jq '.control.listen.port += 1' "${root}/config/spec.json" >"${root}/next.json"
     else
@@ -476,16 +476,14 @@ for role in main controlled; do
 done
 
 roleAddressFixture() {
-    local role=$1 directory
+    local role=$1
     roleFixture "${role}"
-    directory=$(mktemp -d "${root}/.wireguard.XXXXXX")
-    input="${directory}/wireguard"
     python3 -B "${DOCKER_LIB_DIR}/wireguard-config.py" migrate \
         --directory "${root}/secrets/net/wireguard" --destination "${input}" \
         --address 10.88.0.1 --peer-address 10.88.0.2 --listen-port 51821 \
         --private-key "${root}/new-private" --public-key "${root}/new-public" \
         --peer-public-key "$(cat "${root}/old-public")" --endpoint 192.0.2.1:51821 >/dev/null
-    MIGRATION_SPEC="${directory}/spec.json"
+    MIGRATION_SPEC="${input%/wireguard}/spec.json"
     jq --arg role "${role}" '
       if $role == "main" then
         .control.listen.address = "10.88.0.1" | .control.peer.address = "10.88.0.2" |

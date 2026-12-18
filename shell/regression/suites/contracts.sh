@@ -314,7 +314,7 @@ runRegressionDockerContractsAggregateContract() (
     runFrameworkParallelRegressionSelectors() {
         [[ "${PADM_REGRESSION_PARALLEL_SELECTOR_MODE:-}" == pairs &&
             "${PADM_REGRESSION_PARALLEL_JOBS:-}" == 2 &&
-            "${PADM_DOCKER_CONTRACTS_SHARED_CHECKS:-0}" == 1 ]] || return 8
+            "${PADM_DOCKER_CONTRACTS_SHARED_CHECKS:-0}" == 1 && "${hoppingChecksShared}" == 1 ]] || return 8
         shift
         printf '%s\n' "$@" >"${callLog}"
         return 7
@@ -416,7 +416,7 @@ runRegressionDockerContractsAggregateContract() (
     local expectedJobs=2
     runFrameworkParallelRegressionSelectors() {
         [[ "${PADM_REGRESSION_PARALLEL_SELECTOR_MODE:-}" == pairs &&
-            "${PADM_REGRESSION_PARALLEL_JOBS:-}" == "${expectedJobs}" ]] || return 8
+            "${PADM_REGRESSION_PARALLEL_JOBS:-}" == "${expectedJobs}" && "${hoppingChecksShared}" == 0 ]] || return 8
         shift
         printf '%s\n' "$@" >"${callLog}"
     }
@@ -828,7 +828,7 @@ runDockerPortHoppingParallelContract() (
         esac
     }
     runParallelRegressionRunners() {
-        [[ "${PADM_REGRESSION_PARALLEL_JOBS}" == 4 ]] || return 8
+        [[ "${PADM_REGRESSION_PARALLEL_JOBS}" == 4 && "${hoppingChecksShared}" == 1 ]] || return 8
         shift
         printf '%s\n' "$@" >>"${callLog}"
         return 7
@@ -843,6 +843,33 @@ runDockerPortHoppingParallelContract() (
         hopping-ownership runDockerPortHoppingOwnershipRegression \
         hopping-probe runDockerPortHoppingProbeRegression >"${expectedLog}"
     cmp -s "${expectedLog}" "${callLog}"
+
+    # 定向检查不能漏库；同轮预检与重定向合起来每个文件恰好检查一次。
+    bash() { :; }
+    sh() { :; }
+    python3() { :; }
+    runRegressionStep() { :; }
+    runParallelRegressionRunners() { :; }
+    shellcheck() {
+        [[ "$1" == --severity=error && $# -gt 1 ]] || return 8
+        shift
+        printf '%s\n' "${@#"${PROJECT_ROOT}/docker/"}"
+    }
+    runDockerRedirectOwnershipRegression >"${callLog}"
+    printf '%s\n' images/net/entrypoint.sh lib/{setup,menu,services,lifecycle}.sh \
+        tests/redirect-{ownership,management}.sh >"${expectedLog}"
+    cmp -s "${expectedLog}" "${callLog}"
+    local hoppingChecksShared=1
+    runDockerPortHoppingConfigRegression >"${callLog}"
+    runDockerPortHoppingGuardedRegression >>"${callLog}"
+    runDockerPortHoppingTargetRegression >>"${callLog}"
+    runDockerPortHoppingProbeRegression >>"${callLog}"
+    runDockerRedirectOwnershipRegression >>"${callLog}"
+    printf '%s\n' lib/bundle.sh tests/port-hopping-{config,target,start,target-real}.sh >>"${expectedLog}"
+    cmp -s <(sort "${expectedLog}") <(sort "${callLog}")
+    shellcheck() { return 9; }
+    regressionExpectStatus 9 runDockerPortHoppingConfigRegression
+    regressionExpectStatus 9 runDockerPortHoppingGuardedRegression
 )
 
 runDockerPortHoppingTargetParallelContract() (

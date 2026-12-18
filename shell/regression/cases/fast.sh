@@ -8004,8 +8004,7 @@ runDockerRealityParametersRegression() {
 
 runDockerVlessEncryptionRegression() {
     bash -n "${PROJECT_ROOT}/docker/tests/vless-encryption.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{bundle,lifecycle,menu,services,setup}.sh \
-            "${PROJECT_ROOT}/docker/tests/vless-encryption.sh" &&
+        checkDockerScripts lib/{bundle,lifecycle,menu,services,setup}.sh tests/vless-encryption.sh &&
         bash "${PROJECT_ROOT}/docker/tests/vless-encryption.sh"
 }
 
@@ -8040,8 +8039,7 @@ runDockerShadowsocksRegression() {
 
 runDockerShadowsocksRotationRegression() {
     bash -n "${PROJECT_ROOT}/docker/tests/shadowsocks-rotation.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/lib/"{accounts,lifecycle,menu,setup}.sh \
-            "${PROJECT_ROOT}/docker/tests/shadowsocks-rotation.sh" &&
+        checkDockerScripts lib/{accounts,lifecycle,menu,setup}.sh tests/shadowsocks-rotation.sh &&
         bash "${PROJECT_ROOT}/docker/tests/shadowsocks-rotation.sh"
 }
 

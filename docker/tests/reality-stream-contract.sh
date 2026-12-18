@@ -55,9 +55,25 @@ dockerRealityStreamContractChecks() {
     }
     streamRestoreContract() (
         local label=$1 original=$2 current=$3 transition=$4
-        local calls="${TEST_ROOT}/stream-restore-${label}.calls" backup before expected actual=0
+        local name="stream-restore-${label}" fixture="${TEST_ROOT}/restore-fixture-${original##*/}"
+        local calls="${TEST_ROOT}/${name}.calls" backup before expected actual=0
         local hostStop=0 action=${label#loopback-}
-        newState "stream-restore-${label}" "${original}"
+        if [[ -d "${fixture}" ]]; then
+            # 同一规格共用初始部署内容，场景拥有独立的文件、锁和外部调度目录。
+            cmp -s -- "${original}" "${fixture}/config/spec.json" || fail '共存恢复夹具规格已改变'
+            export PADM_DOCKER_INSTALL_DIR="${TEST_ROOT}/${name}"
+            export PADM_DOCKER_SYSTEMD_DIR="${TEST_ROOT}/systemd-${name}"
+            mkdir -- "${PADM_DOCKER_SYSTEMD_DIR}"
+            cp -a -- "${fixture}" "${PADM_DOCKER_INSTALL_DIR}"
+            [[ ! "${PADM_DOCKER_INSTALL_DIR}/images.env" -ef "${fixture}/images.env" &&
+                ! -e "${PADM_DOCKER_INSTALL_DIR}/locks/deployment.lock" ]] || fail '共存恢复夹具未隔离'
+            : >"${PADM_DOCKER_INSTALL_DIR}/images.env"
+            dockerGenerateImagesEnv "${original}" "${PADM_DOCKER_INSTALL_DIR}/images.env" \
+                "${PADM_DOCKER_INSTALL_DIR}" || fail '共存恢复夹具环境生成失败'
+        else
+            newState "${name}" "${original}"
+            cp -a -- "${PADM_DOCKER_INSTALL_DIR}" "${fixture}"
+        fi
         if [[ "${action}" == rollback ]]; then
             dockerBackupConfiguration update || fail '共存回滚夹具备份失败'
         else

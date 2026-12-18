@@ -282,15 +282,16 @@ quota=$(jq --arg uuid "${UUID}" '.accounts[$uuid].limit_bytes = 1' \
     "${PADM_DOCKER_INSTALL_DIR}/data/traffic/state.json")
 printf '%s\n' "${quota}" | dockerTrafficWriteState
 dockerTrafficPrepareCandidate "${PADM_DOCKER_INSTALL_DIR}"
+# 每轮回滚都校验字节一致，可以共用首轮的规格、底稿和发布内容。
+cp "${PADM_DOCKER_INSTALL_DIR}/config/spec.json" "${TEST_ROOT}/parameter-before.json"
+cp "${PADM_DOCKER_INSTALL_DIR}/data/traffic/state.json" "${TEST_ROOT}/parameter-traffic.json"
+for core in xray sing-box; do
+    cp "${PADM_DOCKER_INSTALL_DIR}/config/${core}/users.base" "${TEST_ROOT}/parameter-${core}.json"
+done
+dockerProtocolCommand links >"${TEST_ROOT}/parameter-links.txt"
+before=$(liveSnapshot)
 for listener in vless-reality entry-vision-sing entry-xhttp entry-grpc-xray entry-grpc-sing; do
-    cp "${PADM_DOCKER_INSTALL_DIR}/config/spec.json" "${TEST_ROOT}/parameter-before.json"
-    cp "${PADM_DOCKER_INSTALL_DIR}/data/traffic/state.json" "${TEST_ROOT}/parameter-traffic.json"
-    for core in xray sing-box; do
-        cp "${PADM_DOCKER_INSTALL_DIR}/config/${core}/users.base" "${TEST_ROOT}/parameter-${core}.json"
-    done
-    dockerProtocolCommand links >"${TEST_ROOT}/parameter-links.txt"
     dockerProtocolCommand links "${listener}" >"${TEST_ROOT}/parameter-selected.uri"
-    before=$(liveSnapshot)
     runParameterEdit 0 "${listener}-preview" unchanged --regenerate-reality "${listener}" --preview
     awk '/^verify-signature$/ {verified=1} /^run .* x25519$/ {if (!verified) exit 1; generated=1}
       END {if (!generated) exit 1}' "${EVENTS}" || fail '未在可信资产验签后生成密钥'
