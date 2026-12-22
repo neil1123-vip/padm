@@ -8,10 +8,10 @@ installMenu() {
             menuMutedLine "只需补装 Hysteria2 或 Tuic 时，请到「协议与入口」增量安装"
         fi
         menuRecommendedItem 1 "推荐直连 Reality Vision" "首次安装推荐，使用自有域名直连"
-        menuRecommendedItem 2 "推荐 CDN Reality XHTTP" "适合 CDN 或反代，客户端需支持 XHTTP"
+        menuRecommendedItem 2 "直连 Reality XHTTP" "客户端需支持 XHTTP"
         menuItem 3 "无域名 Reality" "使用服务器 IP 或自定义入口"
         menuRecommendedItem 4 "TLS 指纹抗性 NaiveProxy" "需自有域名和可信证书"
-        menuItem 5 "自定义安装" "手动选择核心和协议"
+        menuItem 5 "自定义安装" "HTTPS CDN 或反代可选 Xray 的 VLESS XHTTP TLS"
         menuItem 6 "传统 TLS 兼容安装" "兼容旧客户端或迁移已有 TLS fallback"
         menuReturnItem 0 "返回主菜单"
         menuClose
@@ -511,6 +511,10 @@ menu() {
     fi
     checkWgetShowProgress
     aliasInstall || return 1
+    if [[ "${1:-}" == install ]]; then
+        installMenu
+        return $?
+    fi
     while true; do
         menuSection "\n┌─ padm 管理面板 · $(getScriptVersion)"
         if [[ "${PADM_INSTALL_STATUS_READY:-}" == "1" ]]; then

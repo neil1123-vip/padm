@@ -710,6 +710,7 @@ installEarlyCapabilityRegistry() {
 29|Trojan TCP TLS fallback|node|advanced|xray|tcp|tls|fallback_backend|fallback 仅限 TCP+TLS|AnyTLS
 30|Shadowsocks|node|advanced|sing-box|tcp|none|none|不作为默认公网节点推荐|VLESS Reality Vision
 31|TUIC|node|advanced|sing-box|quic|tls|none|UDP/弱网新装引导使用 Hysteria2|Hysteria2
+32|VLESS XHTTP TLS|node|advanced|xray|xhttp|tls|xhttp_front||
 201|Socks 中继|internal|advanced|xray,sing-box|tcp|none|none|
 202|HTTP 中继|internal|advanced|xray,sing-box|tcp|none|none|
 203|WireGuard|internal|advanced|xray,sing-box|udp|none|none|
@@ -766,6 +767,8 @@ installHandleEarlyCapabilityListArgs() {
 }
 
 initScriptRuntime() {
+    local configStatus=0
+    PADM_XHTTP_TLS_REINSTALL_REQUIRED=false
     parseInstallArgs "$@"
     autoInstallValidateRequiredInputs || exit 1
     initVar "$1"
@@ -778,8 +781,14 @@ initScriptRuntime() {
 
     readInstallType || return 1
     readInstallProtocolType || return 1
-    readConfigHostPathUUID || return 1
-    readCustomPort || return 1
+    readConfigHostPathUUID || configStatus=$?
+    if [[ "${configStatus}" == 0 ]]; then
+        readCustomPort || return 1
+    elif [[ "${configStatus}" == 2 && ( -z "${cronName}" || "${cronName}" == RenewTLS ) ]]; then
+        PADM_XHTTP_TLS_REINSTALL_REQUIRED=true
+    else
+        return 1
+    fi
     readSingBoxConfig
 }
 
@@ -842,6 +851,11 @@ handleScriptCommand() {
 runMainMenu() {
     checkRoot
     handleScriptCommand "$@"
+    if [[ "${PADM_XHTTP_TLS_REINSTALL_REQUIRED:-false}" == true ]]; then
+        errorCard "XHTTP TLS 前端配置缺失或不一致" "进入安装与重装，重新填写参数可修复"
+        menu install
+        return $?
+    fi
     menu
 }
 

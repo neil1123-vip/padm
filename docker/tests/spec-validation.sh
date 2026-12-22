@@ -41,9 +41,9 @@ for prefix, body in blocks:
         baseline += "\n" + protocol_prefix
         protocol_prefix = "elif"
     baseline += body
-# 摘要锁定含透明转发、解析后 IP、Gecko、XHTTP 独立下行、跳跃、VLESS Encryption、Reality ML-DSA-65 及 TLS fallback 订阅发布的完整谓词。
+# 摘要锁定含透明转发、解析后 IP、Gecko、XHTTP 独立下行和 XMUX 互斥、跳跃、VLESS Encryption、Reality ML-DSA-65 及 TLS fallback 订阅发布的完整谓词。
 if hashlib.sha256(re.sub(r"\s+", "", baseline).encode()).hexdigest() != (
-    "7277966c9c09512978e1f5a53d06fd48ba1cb5119aa9bc2ca2b51c0270857a11"
+    "4bd83d8d09685f43dfd73a308a3f85ed7861768c6c5552d8b7720abe01c13dd9"
 ):
     raise RuntimeError("static blocks differ from the original full predicate")
 (output / "baseline.jq").write_text(baseline)
@@ -70,7 +70,7 @@ second["public_port"] = 4443
 mixed["core"]["protocols"].append(second)
 cases["mixed"] = mixed
 # 每个支持协议独立有效，再覆盖不同静态组共存，不能只让两个实现共同拒绝。
-protocol_ids = (1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+protocol_ids = (1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32)
 for protocol_id in protocol_ids:
     spec = copy.deepcopy(cases["reality-v3"])
     core = "sing-box" if protocol_id in (3, 4, 5, 30, 31) else "xray"
@@ -93,6 +93,9 @@ for protocol_id in protocol_ids:
         entry[field] = {
             "domain": domain, "path": "fixture_path", "backend_port": 31297, "tls_port": 8443,
         }
+    elif protocol_id == 32:
+        entry["xhttp_front"] = {"domain": domain, "backend_port": 31307, "tls_port": 8443}
+        entry["xhttp"] = {"path": "/xhttp", "host": domain, "mode": "auto"}
     elif protocol_id in (24, 25):
         entry["grpc_tls"] = {
             "domain": domain, "service_name": "fixture", "backend_port": 31297, "tls_port": 8443,
@@ -149,7 +152,7 @@ for version in (1, 2):
 for protocol_id in protocol_ids:
     spec = copy.deepcopy(cases[f"valid-protocol-{protocol_id}"])
     spec["subscription"]["enabled"] = True
-    status = "valid" if protocol_id in (21, 22, 23, 24, 25, 27, 29) else "invalid"
+    status = "valid" if protocol_id in (21, 22, 23, 24, 25, 27, 29, 32) else "invalid"
     cases[f"{status}-subscription-protocol-{protocol_id}"] = spec
 spec = copy.deepcopy(cases["valid-subscription-protocol-23"])
 spec["core"]["type"] = spec["core"]["protocols"][0]["core"] = "sing-box"
@@ -172,6 +175,12 @@ for index, value in enumerate((None, {}, dict(encryption, extra=True),
     spec = copy.deepcopy(cases["valid-protocol-1"])
     spec["core"]["protocols"][0]["vless_encryption"] = value
     cases[f"invalid-vless-encryption-value-{index}"] = spec
+for name, limits in (("valid-xhttp-xmux-connections", {"maxConnections": "2-4"}),
+                     ("invalid-xhttp-xmux-conflict", {"maxConnections": 3, "maxConcurrency": 1}),
+                     ("invalid-xhttp-xmux-missing", {})):
+    spec = copy.deepcopy(cases["valid-protocol-2"])
+    spec["core"]["protocols"][0]["xhttp"]["xmux"] = dict(limits, hMaxRequestTimes=0, hMaxReusableSecs=17)
+    cases[name] = spec
 for key in ("scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs"):
     for limit in (0, 2147483647):
         spec = copy.deepcopy(cases["valid-protocol-2"])
@@ -529,6 +538,10 @@ cases["valid-reality-stream-managed"] = spec
 spec = copy.deepcopy(cases["websocket-v3"])
 spec["tls"]["http01"] = True
 cases["valid-tls-http01"] = spec
+spec = copy.deepcopy(cases["valid-protocol-32"])
+spec["tls"]["http01"] = True
+spec["core"]["protocols"][0]["xhttp_front"]["tls_port"] = 8088
+cases["invalid-xhttp-front-http01-conflict"] = spec
 for fixture in ("reality-v1", "websocket-v1", "reality-v3", "websocket-v3"):
     for field, values in (
         ("host_integrations", (None, False, {}, "", 1, [None], [{}])),
@@ -543,7 +556,7 @@ for fixture in ("reality-v1", "websocket-v1", "reality-v3", "websocket-v3"):
         spec = copy.deepcopy(cases[fixture])
         del spec[field]
         cases[f"shape-{fixture}-missing-{field}"] = spec
-for protocol_id in (1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 999, "1", None):
+for protocol_id in (*protocol_ids, 999, "1", None):
     spec = copy.deepcopy(mixed)
     spec["core"]["protocols"][1]["id"] = protocol_id
     cases[f"mixed-id-{protocol_id!r}"] = spec
@@ -606,6 +619,7 @@ for file in "${TEST_ROOT}"/*.json; do
         "${file##*/}" != invalid-port-hopping-* &&
         "${file##*/}" != invalid-reality-mldsa65-* &&
         "${file##*/}" != invalid-subscription-* &&
+        "${file##*/}" != invalid-xhttp-xmux-* &&
         "${file##*/}" != invalid-xhttp-limits-* &&
         "${file##*/}" != invalid-xhttp-download-* &&
         "${file##*/}" != invalid-xhttp-request-headers-* ) ||

@@ -197,6 +197,7 @@ coreTemplateConfigBackupCreate() {
             06_VLESS_GRPc_inbounds.json 07_VLESS_vision_reality_inbounds.json
             08_VLESS_vision_gRPC_inbounds.json 09_routing.json 11_dns.json
             11_VMess_HTTPUpgrade_inbounds.json 12_policy.json 12_VLESS_XHTTP_inbounds.json
+            32_VLESS_XHTTP_TLS_inbounds.json
             28_trojan_TCP_direct_inbounds.json z_direct_outbound.json blackhole_out.json
             wireguard_out_IPv4_route.json wireguard_out_IPv6_route.json wireguard_outbound.json
             IPv4_out.json IPv6_out.json socks5_outbound.json wireguard_out_IPv6.json
@@ -247,7 +248,8 @@ coreTemplateConfigBackupCreate() {
         nginxFiles=(default.conf sing_box_VMess_HTTPUpgrade.conf)
     fi
     if [[ "${PADM_CORE_SWITCH_TRANSACTION_ACTIVE:-}" == true ]] &&
-        { [[ -z "${selectCustomInstallType:-}" ]] || protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; }; then
+        { [[ "${PADM_CORE_INSTALL_HAS_XHTTP_FRONT:-false}" == true || -z "${selectCustomInstallType:-}" ]] ||
+            protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; }; then
         # 端口检测成功也会清理入口，外层安装失败仍需恢复整套 Nginx 承接配置。
         nginxFiles=(default.conf alone.conf sing_box_VMess_HTTPUpgrade.conf subscribe.conf checkPortOpen.conf)
         targets+=("$(realityStreamSplitConfFile)" "$(realityStreamSplitStateFile)")
@@ -353,7 +355,7 @@ coreTemplateConfigTransaction() {
     local singBoxWasRunning=false
     local xrayRestartRunning=false
     local singBoxRestartRunning=false
-    local manageNginx=false nginxWasRunning=false
+    local manageNginx=false nginxWasRunning=false nginxStartupWasEnabled=
     local oldStartupService= oldStartupWasEnabled=false
     local statsBinaryBackupDir= statsBinary= statsCronet=
     local title="Xray 配置初始化"
@@ -361,7 +363,8 @@ coreTemplateConfigTransaction() {
     [[ "${core}" == "xray" ]] && xrayRestartRunning=true
     [[ "${core}" == "sing-box" ]] && singBoxRestartRunning=true
     if [[ "${PADM_CORE_SWITCH_TRANSACTION_ACTIVE:-}" == true ]] &&
-        { [[ -z "${selectCustomInstallType:-}" ]] || protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; }; then
+        { [[ "${PADM_CORE_INSTALL_HAS_XHTTP_FRONT:-false}" == true || -z "${selectCustomInstallType:-}" ]] ||
+            protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; }; then
         manageNginx=true
         nginxRunning && nginxWasRunning=true
     fi
@@ -403,6 +406,11 @@ coreTemplateConfigTransaction() {
         oldStartupService=sing-box
         [[ "${core}" != sing-box ]] || oldStartupService=xray
         coreStartupServiceEnabled "${oldStartupService}" && oldStartupWasEnabled=true
+        # 依赖安装阶段可能已经启用 Nginx，须在进入安装操作之前记录原状态。
+        if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+            nginxStartupWasEnabled=false
+            coreStartupServiceEnabled nginx && nginxStartupWasEnabled=true
+        fi
     fi
 
     local PADM_CORE_TEMPLATE_TRANSACTION_ACTIVE=true
@@ -411,7 +419,7 @@ coreTemplateConfigTransaction() {
         [active]=true [core]="${core}" [backupDir]="${backupDir}" [title]="${title}"
         [xrayWasRunning]="${xrayWasRunning}" [singBoxWasRunning]="${singBoxWasRunning}"
         [xrayRestartRunning]="${xrayRestartRunning}" [singBoxRestartRunning]="${singBoxRestartRunning}"
-        [manageNginx]="${manageNginx}" [nginxWasRunning]="${nginxWasRunning}"
+        [manageNginx]="${manageNginx}" [nginxWasRunning]="${nginxWasRunning}" [nginxStartupWasEnabled]="${nginxStartupWasEnabled}"
         [statsBinaryBackupDir]="${statsBinaryBackupDir}" [statsBinary]="${statsBinary}" [statsCronet]="${statsCronet}"
         [subscribeLocalBase]= [subscribeOutputBackupDir]= [staticSiteBackupDir]= [staticSiteStateFile]=
         [oldStartupService]="${oldStartupService}" [oldStartupWasEnabled]="${oldStartupWasEnabled}" [oldStartupChanged]=false
@@ -454,6 +462,7 @@ coreTemplateConfigRollback() {
     local xrayRestartRunning=${PADM_CORE_TEMPLATE_ROLLBACK[xrayRestartRunning]}
     local singBoxRestartRunning=${PADM_CORE_TEMPLATE_ROLLBACK[singBoxRestartRunning]}
     local manageNginx=${PADM_CORE_TEMPLATE_ROLLBACK[manageNginx]} nginxWasRunning=${PADM_CORE_TEMPLATE_ROLLBACK[nginxWasRunning]}
+    local nginxStartupWasEnabled=${PADM_CORE_TEMPLATE_ROLLBACK[nginxStartupWasEnabled]:-}
     local statsBinaryBackupDir=${PADM_CORE_TEMPLATE_ROLLBACK[statsBinaryBackupDir]}
     local statsBinary=${PADM_CORE_TEMPLATE_ROLLBACK[statsBinary]} statsCronet=${PADM_CORE_TEMPLATE_ROLLBACK[statsCronet]}
     local subscribeLocalBase=${PADM_CORE_TEMPLATE_ROLLBACK[subscribeLocalBase]:-}
@@ -528,6 +537,15 @@ coreTemplateConfigRollback() {
             errorCard "网页或站点状态恢复失败，备份保留在：${staticSiteBackupDir}"
         fi
     fi
+    if [[ -n "${nginxStartupWasEnabled}" ]]; then
+        local nginxStartupEnabled=false
+        coreStartupServiceEnabled nginx && nginxStartupEnabled=true
+        if [[ "${nginxStartupEnabled}" != "${nginxStartupWasEnabled}" ]] &&
+            ! coreSetStartupServiceEnabled nginx "${nginxStartupWasEnabled}"; then
+            errorCard "Nginx 开机自启恢复失败"
+            startupRestored=false
+        fi
+    fi
     if [[ "${oldStartupChanged}" == true && "${configRestored}" == true && "${cleanupRestored}" == true &&
         "${newCoreStopped}" == true && "${binaryRestored}" == true ]] &&
         ! coreSetStartupServiceEnabled "${oldStartupService}" "${oldStartupWasEnabled}"; then
@@ -563,7 +581,7 @@ coreTemplateConfigRollback() {
     elif [[ "${cleanupRestored}" != "true" ]]; then
         errorCard "${title}失败，旧核心配置恢复失败，请手动检查备份目录: ${PADM_CORE_SWITCH_CLEANUP_BACKUP_DIR}"
     elif [[ "${startupRestored}" != true ]]; then
-        errorCard "${title}失败，旧配置已恢复，但旧 ${oldStartupService} 开机自启恢复失败"
+        errorCard "${title}失败，旧配置已恢复，但服务开机自启恢复失败"
     elif [[ "${serviceRestored}" != "true" ]]; then
         errorCard "${title}失败，旧配置已恢复，但核心服务运行状态恢复失败"
     else
@@ -772,6 +790,31 @@ EOF
     elif [[ -z "$3" ]]; then
         removeXrayTemplateConfigFiles 12_VLESS_XHTTP_inbounds.json || return 1
     fi
+
+    if [[ "$1" != "all" ]] && protocolSelectionIncludes "${selectCustomInstallType}" 32 "$1"; then
+        padmIsValidHostName "${domain}" && padmIsSafeRoutePathSegment "${customPath}" || return 1
+        local xhttpTlsClients
+        xhttpTlsClients=$(initXrayClients 32) || return 1
+        writeGeneratedJsonFile "${configPath}32_VLESS_XHTTP_TLS_inbounds.json" padm-xray-xhttp-tls <<EOF || return 1
+{
+  "inbounds": [{
+    "listen": "127.0.0.1",
+    "port": 31308,
+    "protocol": "vless",
+    "tag": "VLESSXHTTPTLS",
+    "settings": {"clients": ${xhttpTlsClients}, "decryption": "none"},
+    "streamSettings": {
+      "network": "xhttp",
+      "security": "none",
+      "xhttpSettings": {"host": "${domain}", "path": "/${customPath}xhttp/", "mode": "auto"}
+    }
+  }]
+}
+EOF
+    elif [[ -z "$3" ]]; then
+        removeXrayTemplateConfigFiles 32_VLESS_XHTTP_TLS_inbounds.json || return 1
+    fi
+
     if protocolSelectionIncludes "${selectCustomInstallType}" 23 "$1"; then
         fallbacksList=${fallbacksList}',{"path":"/'${customPath}'","dest":31306,"xver":1}'
         writeGeneratedJsonFile "${configPath}11_VMess_HTTPUpgrade_inbounds.json" padm-xray-vmess-httpupgrade <<EOF || { errorCard "Xray VMess HTTPUpgrade 入站模板提交失败"; return 1; }

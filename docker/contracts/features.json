@@ -27,7 +27,7 @@
       "udp_support": "no",
       "network_mode": "bridge",
       "host_capabilities": [],
-      "reason": "v3 支持 Xray XHTTP Reality 首配、增量新增、规格导入、入口编辑、同核复制/删除、保身份重建、分享及失败恢复，复用独立账号/额度与分享组、目标站和有限 443 共存。四预设、XMUX 三键、Padding 1-4096、两项首部开关、四项 packet/stream limits、模式、路径/Host、七项高级参数及推荐恢复沿用对应 x-padm-xhttp-* 门禁。客户端请求首部限 1-8 项、名称 1-64 位、值 0-256 位可打印 ASCII，拒绝保留名及大小写重复，会进入 URI 和订阅，不提供服务端响应或访问认证。同入口非默认额外端口下行沿用本入口 Reality 身份，模式 auto；独立 xhttp.download 与 download_port 互斥，仅使用自己的地址/身份/路径/Host/模式。其它编辑保留，复制/派生只清除新入口下行绑定。3D.26 补齐 Xray ML-DSA-65 生成/复用、配对校验、配置/pqv 及同身份下行投影，要求 x-padm-reality-mldsa65；按原生 target_host:port 探测，不证明独立 SNI 可用性。外部前置须回到同一 handler/认证，不自动建设 TLS/H3/CDN 拓扑；公网前置、宿主/arm64 另验，性能和抗识别收益未证明。"
+      "reason": "v3 支持 Xray XHTTP Reality 首配、增量新增、规格导入、入口编辑、同核复制/删除、保身份重建、分享及失败恢复，复用独立账号/额度与分享组、目标站和有限 443 共存。五种预设、XMUX 每连接并发或连接数限制、Padding 1-4096、两项首部开关、四项 packet/stream limits、模式、路径/Host、七项高级参数及推荐恢复沿用对应 x-padm-xhttp-* 门禁。客户端请求首部限 1-8 项、名称 1-64 位、值 0-256 位可打印 ASCII，拒绝保留名及大小写重复，会进入 URI 和订阅，不提供服务端响应或访问认证。同入口非默认额外端口下行沿用本入口 Reality 身份，模式 auto；独立 xhttp.download 与 download_port 互斥，使用自己的地址/身份/路径/Host/模式，跟随入口显式填充。只改 XMUX、下行绑定或 CDN 地址且运行配置、服务及挂载一致时，原位更新订阅。其它编辑保留，复制/派生只清除新入口下行绑定。3D.26 补齐 Xray ML-DSA-65 生成/复用、配对校验、配置/pqv 及同身份下行投影，要求 x-padm-reality-mldsa65；按原生 target_host:port 探测，不证明独立 SNI 可用性。外部前置须回到同一 handler/认证，不自动建设 TLS/H3/CDN 拓扑；公网前置、宿主/arm64 另验，性能和抗识别收益未证明。"
     },
     {
       "id": 3,
@@ -224,6 +224,20 @@
       "network_mode": "bridge",
       "host_capabilities": [],
       "reason": "v3 支持 sing-box TUIC 首配、增量新增、入口编辑、同核复制/删除、保身份重建及分享，独立账号/额度与分享组、受管 TLS 轮换和域名迁移复用现有事务。3D.8 提供拥塞/认证超时/心跳/0-RTT 专项及推荐 cubic/3s/10s/false，时长为 1-6 位正整数加 ms/s/m/h，开启 0-RTT 菜单确认重放风险；非选中字段冻结，候选失败恢复原业务。5C.9d 的范围 DNAT、保存/启停/清除及 restart/update/rollback 协调限单 sing-box、单个双族入口，要求 x-padm-port-hopping-tuic；活动 share 默认范围首端口，指定端口仅接受活动范围，静态订阅保持。原生与 Docker 均不宣称客户端自动换端口；监督须手动启用，不承诺崩溃或开机自动恢复，宿主集成组合仍拒绝，公网和 arm64 验收另列。"
+    },
+    {
+      "id": 32,
+      "status": "supported",
+      "management_status": "supported",
+      "cores": ["xray"],
+      "profiles": ["core-xray", "nginx"],
+      "native_menu": "安装与重装 / 自定义协议选择",
+      "native_action": "VLESS XHTTP TLS",
+      "transport": "xhttp",
+      "udp_support": "no",
+      "network_mode": "bridge",
+      "host_capabilities": [],
+      "reason": "v3 Xray 由 Nginx 终止受管 TLS 和 HTTP/2，XHTTP 路径转发到内部端口。支持站点、订阅、分享组、CDN 连接地址、XMUX 和独立下行。要求 x-padm-xhttp-front。外部 CDN、DNS 和边缘证书由用户管理。"
     }
   ],
   "features": {
@@ -273,7 +287,7 @@
       "native_action": "订阅发布",
       "profiles": ["nginx", "subscription"],
       "requires": {
-        "protocol_ids": [21, 22, 23, 24, 25, 27, 29],
+        "protocol_ids": [21, 22, 23, 24, 25, 27, 29, 32],
         "tls": true
       },
       "network_mode": "bridge",

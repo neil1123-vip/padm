@@ -57,6 +57,71 @@ with (node / "daemon.log").open("wb") as log:
         binary_container = None
         binary.chmod(0o755)
         child = subprocess.Popen([
+            "bash", str(scripts / "xhttp-real.sh"),
+            *(inputs[name]["image_id"] for name in ("xray", "ops"))],
+            env=dict(os.environ, DOCKER_HOST=docker[-1]))
+        assert child.wait(timeout=180) == 0, "XHTTP 实链路子脚本失败"
+        assert not command(docker + ["ps", "-aq"]).strip(), "测试容器未清理"
+        # 在独立 daemon 验证实际订阅挂载，HTTP 请求只走服务容器的回环接口。
+        child = subprocess.Popen([
+            "bash", "-seu", "--", str(scripts.parents[1] / "install-docker.sh"),
+            str(node / "subscription"), inputs["ops"]["reference"]],
+            stdin=subprocess.PIPE, env=dict(os.environ, DOCKER_HOST=docker[-1], DOCKER_CONTEXT=""))
+        child.communicate(r"""
+source "$1"
+root=$2
+export PADM_DOCKER_INSTALL_DIR="${root}" PADM_DOCKER_SKIP_CHOWN=0
+publish="${root}/data/subscription"
+prepared="${root}/prepared"
+token=local-xhttp-share-token
+mkdir -p -- "${publish}" "${prepared}"
+chown "0:${PADM_DOCKER_CONTAINER_GID}" "${publish}"
+chmod 0750 "${publish}"
+printf 'before\n' >"${prepared}/${token}"
+dockerSubscriptionPublishPrepared "${root}" "${prepared}"
+
+printf 'PADM_DOCKER_ROOT=%s\nPADM_OPS_IMAGE=%s\n' "${root}" "$3" >"${root}/images.env"
+cat >"${root}/deployment.json" <<'JSON'
+{"schema_version":1,"mode":"docker","compose":{"project":"padm-docker","profiles":["subscription"]}}
+JSON
+cat >"${root}/compose.json" <<'JSON'
+{"services":{"subscription":{
+  "image":"${PADM_OPS_IMAGE:?PADM_OPS_IMAGE is required}",
+  "profiles":["subscription"],"network_mode":"none","command":["subscription","--bind","127.0.0.1","--port","8081"],
+  "volumes":[{"type":"bind","source":"${PADM_DOCKER_ROOT}/data/subscription",
+    "target":"/var/lib/padm/subscription","read_only":true}],
+  "healthcheck":{"test":["CMD","/usr/local/bin/padm-entrypoint","subscription-health"],"interval":"1s"}
+}}}
+JSON
+compose=(env -u PADM_DOCKER_ROOT -u PADM_OPS_IMAGE docker compose --project-name "${PADM_DOCKER_PROJECT}" --project-directory "${root}"
+  --env-file "${root}/images.env" --file "${root}/compose.json" --profile subscription)
+trap '"${compose[@]}" down' EXIT
+"${compose[@]}" up -d --pull never --wait --wait-timeout 15
+container=$(dockerComposeRun ps -q subscription)
+body() {
+    docker exec "${container}" python3 -c \
+        'import sys, urllib.request; sys.stdout.buffer.write(urllib.request.urlopen(sys.argv[1], timeout=3).read())' \
+        "http://127.0.0.1:8081/${token}"
+}
+runtime=$(dockerClientEditRuntime "${root}")
+[[ -n "${runtime}" && "$(body)" == before ]]
+printf 'after\n' >"${prepared}/${token}"
+dockerSubscriptionPublishPrepared "${root}" "${prepared}"
+[[ "$(dockerClientEditRuntime "${root}")" == "${runtime}" && "$(body)" == after ]]
+
+mv -- "${publish}" "${publish}.old"
+cp -a -- "${publish}.old" "${publish}"
+printf 'unmounted\n' >"${publish}/${token}"
+[[ "$(body)" == after ]]
+if dockerClientEditRuntime "${root}"; then
+    printf '在线订阅仍绑定旧目录，运行态检查没有拒绝原位更新\n' >&2
+    exit 1
+fi
+printf 'docker-xhttp-real-subscription-mount-ok: http=updated same-path-replacement=rejected\n'
+""".encode(), timeout=45)
+        assert child.returncode == 0, "XHTTP 在线订阅挂载验证失败"
+        assert not command(docker + ["ps", "-aq"]).strip(), "订阅测试容器未清理"
+        child = subprocess.Popen([
             "python3", str(scripts / "xhttp-headers-real.py"), "--xray", str(binary),
             "--out", str(node / "headers")])
         assert child.wait(timeout=60) == 0, "XHTTP 外层首部观察失败"
@@ -69,12 +134,6 @@ with (node / "daemon.log").open("wb") as log:
             "--mihomo", "/uri-client/mihomo",
             "--out", str(node / "posts")])
         assert child.wait(timeout=120) == 0, "XHTTP 实际 POST 抓包观察失败"
-        child = subprocess.Popen([
-            "bash", str(scripts / "xhttp-real.sh"),
-            *(inputs[name]["image_id"] for name in ("xray", "ops"))],
-            env=dict(os.environ, DOCKER_HOST=docker[-1]))
-        assert child.wait(timeout=180) == 0, "XHTTP 实链路子脚本失败"
-        assert not command(docker + ["ps", "-aq"]).strip(), "测试容器未清理"
         print("docker-xhttp-real-images=" + json.dumps(inputs), flush=True)
     finally:
         active_error = sys.exc_info()[0] is not None
@@ -139,7 +198,9 @@ dockerStageBundle "${PROJECT_ROOT}" 0000000000000000000000000000000000000000
 dockerActivateStagedBundle
 dockerCleanupStagedBundle
 SPEC="${TEST_ROOT}/spec.json"
-jq -n '
+ACCOUNT_ID=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+GROUP_TOKEN=xhttp-transition-token
+jq -n --arg account "${ACCOUNT_ID}" '
   def image($name): "ghcr.io/example/padm-"+$name+":test@sha256:"+("a"*64);
   def reality: {server_name:"reality.target.test",target_host:"reality.target.test",target_port:8443,
     private_key:"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
@@ -156,21 +217,25 @@ jq -n '
        uuid:"11111111-1111-4111-8111-111111111111",reality:reality,
        xhttp:{path:("/padm-"+(.listener_id|ltrimstr("entry-"))),host:"reality.target.test",mode:"auto"}})),
    tls:null,subscription:{enabled:false,token:"0123456789abcdef"},
+   accounts:[{id:$account,uuid:"44444444-4444-4444-8444-444444444444",name:"Transition",
+     enabled:true,password:"fixture-transition-password",shadowsocks_password:null,listeners:["entry-single"]}],
    images:{xray:image("xray"),"sing-box":image("sing-box"),nginx:image("nginx"),ops:image("ops"),net:image("net")},
    host_integrations:[]}
 ' >"${SPEC}"
 chmod 0600 "${SPEC}"
 dockerConfigureSpecValidate "${SPEC}"
-# 编辑事务由合同覆盖；真实夹具只验生成器与客户端链接驱动的实际链路。
+# 预设的编辑入口由合同覆盖，真实链路复用同样的传输参数。
 jq '
   .core.protocols |= map(
     .xhttp.xmux = {maxConcurrency:"16-32",hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"} |
     if .listener_id == "entry-compatible" then
+      del(.xhttp.xmux) |
       .xhttp.mode = "packet-up" | .xhttp.xPaddingBytes = "100-1000" |
       .xhttp.noGRPCHeader = true | .xhttp.noSSEHeader = false |
       .xhttp += {scMaxEachPostBytes:16384,scMinPostsIntervalMs:5,
         scMaxBufferedPosts:16,scStreamUpServerSecs:"1-2"}
     elif .listener_id == "entry-stream" then
+      del(.xhttp.xmux) |
       .xhttp.mode = "stream-up" | .xhttp.xPaddingBytes = 4096 |
       .xhttp.noGRPCHeader = false | .xhttp.noSSEHeader = true |
       .xhttp += {scMaxEachPostBytes:16384,scMinPostsIntervalMs:5,
@@ -188,6 +253,11 @@ jq '
 mv "${TEST_ROOT}/configured.json" "${SPEC}"
 chmod 0600 "${SPEC}"
 dockerConfigureSpecValidate "${SPEC}"
+groupState=$(jq -cn --arg account "${ACCOUNT_ID}" --arg token "${GROUP_TOKEN}" '
+  {schema_version:1,groups:[{id:"share-cccccccccccccccc",name:"Transition",token:$token,
+    enabled:true,account_ids:[$account],listener_ids:["entry-single"]}]}
+')
+dockerSubscriptionStateWrite "${PADM_DOCKER_INSTALL_DIR}/config/share-groups.json" "${groupState}"
 dockerCreateConfigurationCandidate
 candidate=${DOCKER_CONFIG_CANDIDATE}
 dockerGenerateCandidate "${SPEC}" "${candidate}"
@@ -250,12 +320,13 @@ import urllib.parse
 
 expected = {
     35501: ("daily", "auto", "16-32", "600-900", "1800-3000", 1, True, True),
-    35502: ("compatible", "packet-up", "16-32", "600-900", "1800-3000", "100-1000", True, False),
-    35503: ("stream", "stream-up", "16-32", "600-900", "1800-3000", 4096, False, True),
+    35502: ("compatible", "packet-up", None, None, None, "100-1000", True, False),
+    35503: ("stream", "stream-up", None, None, None, 4096, False, True),
     35504: ("single", "auto", 1, "600-900", "1800-3000", None, False, False),
     35505: ("custom", "auto", 2, "7-9", "30-40", None, None, None),
 }
-required = {"encryption", "security", "sni", "fp", "pbk", "sid", "type", "path", "host", "mode", "extra"}
+required = {"encryption", "security", "sni", "fp", "pbk", "sid", "type", "path", "host", "mode", "extra",
+            "support-x25519mlkem768"}
 limit_keys = {"scMaxEachPostBytes", "scMinPostsIntervalMs", "scMaxBufferedPosts", "scStreamUpServerSecs"}
 spec = json.loads(Path(sys.argv[3]).read_text())
 spec_entries = {entry["public_port"]: entry for entry in spec["core"]["protocols"]}
@@ -272,11 +343,13 @@ def parse(line):
     assert set(q) == required and all(len(values) == 1 and values[0] for values in q.values()), q
     q = {key: values[0] for key, values in q.items()}
     assert q["encryption"] == "none" and q["security"] == "reality" and q["type"] == "xhttp"
+    assert q["support-x25519mlkem768"] == "true"
     extra = json.loads(q["extra"])
-    assert isinstance(extra, dict) and {"xmux"} <= set(extra) <= {
+    assert isinstance(extra, dict) and extra and set(extra) <= {
         "xmux", "xPaddingBytes", "noGRPCHeader", "noSSEHeader", "headers", "downloadSettings"} | limit_keys
-    assert isinstance(extra["xmux"], dict) and set(extra["xmux"]) == {
-        "maxConcurrency", "hMaxRequestTimes", "hMaxReusableSecs"}
+    if "xmux" in extra:
+        assert isinstance(extra["xmux"], dict) and set(extra["xmux"]) == {
+            "maxConcurrency", "hMaxRequestTimes", "hMaxReusableSecs"}
     if "xPaddingBytes" in extra:
         value = extra["xPaddingBytes"]
         if isinstance(value, str):
@@ -312,8 +385,10 @@ def parse(line):
         expected_down["mode"] = "auto"
         assert download["xhttpSettings"] == expected_down, download
     return uri, q, extra
-lines = Path(sys.argv[1]).read_text().splitlines()
-assert len(lines) == 5
+links = Path(sys.argv[1]).read_text().splitlines()
+lines = [line for line in links
+         if urllib.parse.urlsplit(line).username == "11111111-1111-4111-8111-111111111111"]
+assert len(links) == 6 and len(lines) == 5
 config = {"log":{"loglevel":"debug"}, "inbounds":[], "outbounds":[],
           "routing":{"rules":[]}}
 seen = set()
@@ -323,8 +398,10 @@ for line in lines:
     seen.add(uri.port)
     name, mode, maximum, requests, seconds, padding, no_grpc, no_sse = expected[uri.port]
     assert q["path"] == "/padm-"+name and q["host"] == q["sni"] == "reality.target.test"
-    expected_extra = {"xmux":{
-        "maxConcurrency":maximum, "hMaxRequestTimes":requests, "hMaxReusableSecs":seconds}}
+    expected_extra = {}
+    if maximum is not None:
+        expected_extra["xmux"] = {
+            "maxConcurrency":maximum, "hMaxRequestTimes":requests, "hMaxReusableSecs":seconds}
     if padding is not None:
         expected_extra["xPaddingBytes"] = padding
     if no_grpc is not None:
@@ -357,7 +434,7 @@ for line in lines:
     config["routing"]["rules"].append({"type":"field","inboundTag":[inbound],"outboundTag":outbound})
 sample = urllib.parse.urlsplit(lines[0])
 sample_extra = json.loads(urllib.parse.parse_qs(sample.query)["extra"][0])
-invalid = [[], {"xmux":None}, {"xmux":{"maxConcurrency":1}}, {"xPaddingBytes":1},
+invalid = [[], {}, {"xmux":None}, {"xmux":{"maxConcurrency":1}},
            dict(sample_extra, unknown=True)]
 invalid += [dict(sample_extra, xPaddingBytes=value) for value in
             (None, 0, -1, True, 1.0, 4097, "1", "0-1", "1-0", "1000-100",
@@ -384,7 +461,8 @@ broken["routing"]["rules"] = [item for item in broken["routing"]["rules"] if ite
 for outbound in broken["outbounds"]:
     outbound["streamSettings"]["xhttpSettings"]["extra"]["downloadSettings"]["port"] = 9
 Path(sys.argv[2]).with_name("broken.json").write_text(json.dumps(broken))
-print("docker-xhttp-real-links-ok: presets=daily,compatible,stream,single custom=2/7-9/30-40 "
+print("docker-xhttp-real-links-ok: presets=daily,compatible,stream,single "
+      "kernel-xmux=compatible/stream custom=2/7-9/30-40 "
       "padding=1/100-1000/4096 default=2 headers=TT/TF/FT/FF/absent "
       "limits=dual-ended/spec/default-compatible download=4/same-identity source=protocol-links")
 PY
@@ -422,6 +500,14 @@ lock = threading.Lock()
 barriers = {name:threading.Barrier(3) for name in ("daily","compatible","stream","single","custom")}
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
+        if self.path == "/transition":
+            self.send_response(200)
+            self.send_header("Content-Length", "12")
+            self.end_headers()
+            for _ in range(2):
+                self.wfile.write(self.rfile.read(6))
+                self.wfile.flush()
+            return
         assert self.path.split("/")[2] == "compatible"
         assert self.rfile.read(int(self.headers["Content-Length"])) == b"x" * 32768
         self.do_GET()
@@ -635,13 +721,76 @@ for line in lines:
     if match:
         xmux[match[1]] = match[2]
 assert set(connections.values()) == set(modes), connections
-for port in modes:
+for port in (35501,35504,35505):
     assert any(connections.get(connection) == port for connection in xmux), (port,xmux)
 for port in (35504,35505):
     assert any(connections.get(connection) == port and reason.startswith("maxConcurrency was hit")
                for connection, reason in xmux.items()), (port,xmux)
-print("docker-xhttp-real-runtime-ok: h2=5 modes=stream-one/packet-up/stream-up xmux=5 single/custom=maxConcurrency-hit")
+print("docker-xhttp-real-runtime-ok: h2=5 modes=stream-one/packet-up/stream-up "
+      "explicit-xmux=3 single/custom=maxConcurrency-hit")
 PY
+(
+    root=${PADM_DOCKER_INSTALL_DIR}
+    # 独立 daemon 使用命名卷及临时项目，直接读取真实 Xray 状态。
+    dockerClientEditRuntime() {
+        docker container inspect "$(compose ps -q xray)" | jq -ce '
+          .[0] | select(.State.Running and .State.Health.Status == "healthy") |
+          {Id, RestartCount, started_at:.State.StartedAt}'
+    }
+    dockerCreateConfigurationCandidate
+    candidate=${DOCKER_CONFIG_CANDIDATE}
+    jq '(.core.protocols[] | select(.listener_id == "entry-single")).xhttp.xmux.maxConcurrency = 2' \
+        "${root}/config/spec.json" >"${TEST_ROOT}/transition-spec.json"
+    chmod 0600 "${TEST_ROOT}/transition-spec.json"
+    dockerConfigureSpecValidate "${TEST_ROOT}/transition-spec.json"
+    dockerGenerateCandidate "${TEST_ROOT}/transition-spec.json" "${candidate}"
+    dockerClientEditMatches "${root}" "${candidate}"
+    dockerBackupConfiguration configure
+    runtime=$(dockerClientEditRuntime "${root}")
+    heldScript=$(cat <<'PY'
+import socket
+import sys
+
+with socket.create_connection(("client", 2084), timeout=30) as sock, sock.makefile("rb") as source:
+    sock.sendall(b"\x05\x01\x00")
+    assert source.read(2) == b"\x05\x00"
+    sock.sendall(b"\x05\x01\x00\x03\x06origin" + (8088).to_bytes(2, "big"))
+    reply = source.read(4)
+    assert reply[:2] == b"\x05\x00", reply
+    address_size = source.read(1)[0] if reply[3] == 3 else {1: 4, 4: 16}[reply[3]]
+    assert len(source.read(address_size + 2)) == address_size + 2
+    sock.sendall(b"POST /transition HTTP/1.1\r\nHost: origin\r\nContent-Length: 12\r\n"
+                 b"Connection: close\r\n\r\nbefore")
+    assert source.readline().startswith(b"HTTP/1.0 200")
+    while (line := source.readline()) != b"\r\n":
+        assert line
+    assert source.read(6) == b"before"
+    print("before", flush=True)
+    assert sys.stdin.readline() == "commit\n"
+    sock.sendall(b"after!")
+    assert source.read(6) == b"after!"
+    print("after", flush=True)
+PY
+    )
+    coproc XHTTP_HOLD { compose exec -T origin python3 -c "${heldScript}"; }
+    heldPid=${XHTTP_HOLD_PID}
+    exec {heldIn}>&"${XHTTP_HOLD[1]}" {heldOut}<&"${XHTTP_HOLD[0]}"
+    IFS= read -r -t 25 -u "${heldOut}" phase
+    [[ "${phase}" == before ]]
+    dockerClientEditCommit "${root}" "${candidate}" "${DOCKER_CONFIG_BACKUP}" "${runtime}"
+    cmp -s "${candidate}/data/subscription/${GROUP_TOKEN}" "${root}/data/subscription/${GROUP_TOKEN}"
+    [[ -s "${DOCKER_CONFIG_BACKUP}/data/subscription/${GROUP_TOKEN}" ]] &&
+        ! cmp -s "${DOCKER_CONFIG_BACKUP}/data/subscription/${GROUP_TOKEN}" "${root}/data/subscription/${GROUP_TOKEN}" ||
+        exit 1
+    [[ "$(dockerClientEditRuntime)" == "${runtime}" ]]
+    printf 'commit\n' >&"${heldIn}"
+    IFS= read -r -t 25 -u "${heldOut}" phase
+    [[ "${phase}" == after ]]
+    exec {heldIn}>&- {heldOut}<&-
+    wait "${heldPid}"
+    dockerCleanupConfigurationCandidate
+    printf 'docker-xhttp-real-client-edit-ok: share=updated xray=same-id-and-start connection=continuous\n'
+)
 [[ "$(docker inspect --format '{{.State.Health.Status}}' "$(compose ps -q xray)")" == healthy ]]
 printf 'docker-xhttp-real-ok: target=local-tls13-h2 source=protocol-links padding=dual-ended/default-compatible headers=dual-ended/explicit-false/absent limits=dual-ended/default-compatible download=4/production-alias/broken-port-rejected server-xmux=unchanged xray=%s ops=%s\n' \
     "${XRAY_ID}" "${OPS_ID}"

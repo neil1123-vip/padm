@@ -303,10 +303,24 @@ full["port_aliases"] = [
     dict(listener_id=entry["listener_id"], public_port=50000 + entry["id"])
     for entry in full["core"]["protocols"]]
 case("full", full, True)
-value = copy.deepcopy(full)
-for item in value["port_aliases"]:
-    item["share_default"] = True
-case("full-defaults", value, True)
+
+# 单份规格最多 16 个入口，协议 32 用独立规格验证同一套分享端口行为。
+front = copy.deepcopy(full)
+front["core"]["secondary_type"] = None
+entry = next(entry for entry in front["core"]["protocols"] if entry["id"] == 21)
+entry.update(id=32, listener_id="entry-32", name="protocol-32", public_port=30032)
+entry.pop("websocket")
+entry["xhttp_front"] = dict(domain="tls.example.com", backend_port=40032, tls_port=41032)
+entry["xhttp"] = dict(path="/alias-xhttp-front", host="tls.example.com", mode="auto")
+front["core"]["protocols"] = [entry]
+front["accounts"][0].update(listeners=["entry-32"], shadowsocks_password=None)
+front["port_aliases"] = [dict(listener_id="entry-32", public_port=50032)]
+case("front", front, True)
+for name, fixture in (("full", full), ("front", front)):
+    value = copy.deepcopy(fixture)
+    for item in value["port_aliases"]:
+        item["share_default"] = True
+    case(f"{name}-defaults", value, True)
 (root / "cases.tsv").write_text("".join(f"{name}\t{valid}\n" for name, valid in cases))
 PY
 while IFS=$'\t' read -r name valid; do
@@ -390,6 +404,11 @@ for entry in spec["core"]["protocols"]:
             assert link["password"] == entry["shadowsocks"]["server_password"] + ":" + user, name
         elif protocol == 31:
             assert link["password"] == password, name
+        elif protocol == 32:
+            query = link["value"]["query"]
+            assert link["value"]["scheme"] == "vless" and query["security"] == ["tls"], name
+            assert query["sni"] == [entry["xhttp_front"]["domain"]] and query["alpn"] == ["h2"], name
+            assert query["type"] == ["xhttp"] and query["path"] == [entry["xhttp"]["path"]], name
         assert link["identity"] == identity, name
 assert set(links) == expected, (set(links), expected)
 if sys.argv[3]:
@@ -400,7 +419,7 @@ PY
 }
 
 # 所有协议复用同一分享端口覆盖；逐项核对账号身份、IPv6 和协议参数不变。
-for fixture in full full-defaults; do
+for fixture in full full-defaults front front-defaults; do
     spec="${TEST_ROOT}/${fixture}.json"
     dockerGenerateSubscription "${spec}" "${TEST_ROOT}/${fixture}.links"
     assertShare "${spec}" "${TEST_ROOT}/${fixture}.links"
@@ -416,26 +435,32 @@ for fixture in full full-defaults; do
             '{"schema_version":1,"accounts":{}}' >"${TEST_ROOT}/${fixture}.${core}.runtime"
     done
 done
-assertShare "${TEST_ROOT}/full-defaults.json" "${TEST_ROOT}/full-defaults.links" "${TEST_ROOT}/full.links"
-for artifact in compose deployment xray.base sing-box.base xray.runtime sing-box.runtime; do
-    cmp "${TEST_ROOT}/full.${artifact}" "${TEST_ROOT}/full-defaults.${artifact}" ||
-        fail "默认选择改变非分享配置: ${artifact}"
+for fixture in full front; do
+    assertShare "${TEST_ROOT}/${fixture}-defaults.json" "${TEST_ROOT}/${fixture}-defaults.links" \
+        "${TEST_ROOT}/${fixture}.links"
+    for artifact in compose deployment xray.base sing-box.base xray.runtime sing-box.runtime; do
+        cmp "${TEST_ROOT}/${fixture}.${artifact}" "${TEST_ROOT}/${fixture}-defaults.${artifact}" ||
+            fail "默认选择改变非分享配置: ${fixture}.${artifact}"
+    done
 done
-jq -e --slurpfile features "${PROJECT_ROOT}/docker/contracts/features.json" '
-  [.core.protocols[].id] | sort ==
+jq -se --slurpfile features "${PROJECT_ROOT}/docker/contracts/features.json" '
+  [.[].core.protocols[].id] | sort ==
     ([$features[0].protocols[] | select(.status=="supported") | .id] | sort)
-' "${TEST_ROOT}/full.json" >/dev/null || fail '默认分享测试缺少支持的协议'
+' "${TEST_ROOT}/full.json" "${TEST_ROOT}/front.json" >/dev/null || fail '默认分享测试缺少支持的协议'
 group='{"id":"share-aaaaaaaaaaaaaaaa","name":"alias-fixture","enabled":true,
   "token":"alias-group-token","account_ids":["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
-  "listener_ids":["entry-1","entry-22","entry-30"]}'
-for fixture in full full-defaults; do
+  "listener_ids":["entry-1","entry-22","entry-30","entry-32"]}'
+for fixture in full full-defaults front front-defaults; do
     dockerSubscriptionRender "${TEST_ROOT}/${fixture}.json" "${group}" "${TEST_ROOT}/${fixture}.group"
     jq --argjson group "${group}" '.subscription.include_base=false |
       .core.protocols |= map(select(.listener_id as $id | ($group.listener_ids | index($id)) != null))' \
         "${TEST_ROOT}/${fixture}.json" >"${TEST_ROOT}/${fixture}.group.json"
     assertShare "${TEST_ROOT}/${fixture}.group.json" "${TEST_ROOT}/${fixture}.group"
 done
-assertShare "${TEST_ROOT}/full-defaults.group.json" "${TEST_ROOT}/full-defaults.group" "${TEST_ROOT}/full.group"
+for fixture in full front; do
+    assertShare "${TEST_ROOT}/${fixture}-defaults.group.json" "${TEST_ROOT}/${fixture}-defaults.group" \
+        "${TEST_ROOT}/${fixture}.group"
+done
 for fixture in stream stream-reality-default stream-both-defaults stream-website-default; do
     jq '.subscription.enabled=true' "${TEST_ROOT}/${fixture}.json" >"${TEST_ROOT}/${fixture}.links.json"
     dockerGenerateSubscription "${TEST_ROOT}/${fixture}.links.json" "${TEST_ROOT}/${fixture}.links"
@@ -445,7 +470,7 @@ for fixture in stream-reality-default stream-both-defaults stream-website-defaul
     assertShare "${TEST_ROOT}/${fixture}.links.json" "${TEST_ROOT}/${fixture}.links" "${TEST_ROOT}/stream.links"
 done
 
-for fixture in legacy mixed tls stream; do
+for fixture in legacy mixed tls stream front; do
     spec="${TEST_ROOT}/${fixture}.json"
     dockerGenerateCompose "${spec}" "${TEST_ROOT}/${fixture}.compose"
     dockerGenerateDeployment "${spec}" "${TEST_ROOT}/${fixture}.deployment"
@@ -465,7 +490,7 @@ project, root = map(Path, sys.argv[1:])
 schema = json.loads((project / "docker/contracts/deployment.schema.json").read_text())
 Draft202012Validator.check_schema(schema)
 validator = Draft202012Validator(schema, format_checker=FormatChecker())
-for name in ("legacy", "mixed", "tls", "stream"):
+for name in ("legacy", "mixed", "tls", "stream", "front"):
     validator.validate(json.loads((root / f"{name}.deployment").read_text()))
 mixed = json.loads((root / "mixed.deployment").read_text())
 missing_target = copy.deepcopy(mixed)
@@ -488,6 +513,14 @@ jq -e '
 ' "${TEST_ROOT}/mixed.compose" >/dev/null || fail 'TCP/UDP 同数字或双 transport 别名映射错误'
 jq -e '(.services.nginx.ports | index("0.0.0.0:36663:8443/tcp")) != null' \
     "${TEST_ROOT}/tls.compose" >/dev/null || fail 'TLS alias 未映射 Nginx TLS 前端'
+jq -e '.services.xray.ports == [] and (.services.nginx.ports | sort) ==
+  (["0.0.0.0:30032:41032/tcp", "[::]:30032:41032/tcp",
+    "0.0.0.0:50032:41032/tcp", "[::]:50032:41032/tcp"] | sort)' \
+    "${TEST_ROOT}/front.compose" >/dev/null || fail 'XHTTP TLS 别名未映射双栈 Nginx TLS 前端'
+jq -e 'any(.listeners[]; .listener_id == "alias-50032-tcp" and .target_listener_id == "entry-32" and
+  .service == "nginx" and .public_port == 50032 and .container_port == 41032 and .transport == "tcp" and
+  .address_families == ["ipv4", "ipv6"])' "${TEST_ROOT}/front.deployment" >/dev/null ||
+    fail 'XHTTP TLS 部署别名未引用前端监听'
 jq -e '
   (.services.nginx.ports | index("0.0.0.0:36664:15443/tcp")) != null and
   (.services.nginx.ports | index("0.0.0.0:36665:15443/tcp")) != null

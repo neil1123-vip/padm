@@ -18,6 +18,7 @@ protocolCapabilityRegistry() {
 29|Trojan TCP TLS fallback|node|advanced|xray|xray|trojan|tcp|tls|fallback_backend|yes|xray|yes|yes|no|no|||04_trojan_TCP_inbounds.json|uri,clash-meta,sing-box|wide|fallback 仅限 TCP+TLS|AnyTLS|fallback 入口|showTrojanAccounts
 30|Shadowsocks|node|advanced|sing-box|sing-box|shadowsocks|tcp|none|none|yes|core|no|no|yes|no|||30_shadowsocks_inbounds.json|uri,clash-meta,sing-box|wide|不作为默认公网节点推荐|VLESS Reality Vision|高级兼容协议|showShadowsocksAccounts
 31|TUIC|node|advanced|sing-box|sing-box|tuic|quic|tls|none|yes|core|yes|yes|yes|no|||09_tuic_inbounds.json|uri,clash-meta,sing-box|modern|UDP/弱网新装引导使用 Hysteria2|Hysteria2|高级 UDP 协议|showTuicAccounts
+32|VLESS XHTTP TLS|node|advanced|xray|xray|vless|xhttp|tls|xhttp_front|yes|nginx|yes|yes|no|yes|||32_VLESS_XHTTP_TLS_inbounds.json|uri,clash-meta|modern|||Nginx HTTPS 网站与 CDN 入口|showVlessXHTTPTlsAccounts
 201|Socks 中继|internal|advanced|both|xray,sing-box|socks|tcp|none|none|no|core|no|no|yes|no|||20_socks5_inbounds.json||wide|||中继与路由菜单能力
 202|HTTP 中继|internal|advanced|both|xray,sing-box|http|tcp|none|none|no|core|no|no|no|no|||||wide|||中继菜单能力
 203|WireGuard|internal|advanced|both|xray,sing-box|wireguard|udp|none|none|no|core|no|no|yes|no|||||wide|||路由能力
@@ -265,7 +266,7 @@ protocolSelectionRequiresUuid() {
     local selection
     selection=$(protocolSelectionNormalizeCsv "$1") || return 0
     [[ -z "${selection//,/}" ]] ||
-        protocolSelectionHasAny "${selection}" 1 2 21 22 23 24 26 27 31
+        protocolSelectionHasAny "${selection}" 1 2 21 22 23 24 26 27 31 32
 }
 
 protocolSelectionIsExactly() {
@@ -408,6 +409,10 @@ protocolCoreUnsupportedReason() {
     if [[ "${core}" == xray ]] && protocolSelectionHasAny "${selection}" 28 &&
         protocolSelectionHasAny "${selection}" 21 22 23 24 25 27 29; then
         printf 'Trojan TCP TLS direct（协议 ID 28）不能与 TLS 回落协议共用入口；需要组合时请选择 Trojan TCP TLS fallback（协议 ID 29）'
+        return 0
+    fi
+    if protocolSelectionHasAny "${selection}" 32 && protocolSelectionHasAny "${selection}" 21 22 23 24 25 27 28 29; then
+        printf 'VLESS XHTTP TLS（协议 ID 32）需要 Nginx 终止 TLS，不能与传统 TLS 入口共用监听端口'
         return 0
     fi
     return 1

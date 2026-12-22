@@ -2576,6 +2576,45 @@ for grpcProtocol in 24 25; do
     done
     export FAKE_SETUP_MODE=ok
 done
+# XHTTP TLS + Nginx 首配复用 webroot 和 HTTPS 订阅，复制时为新入口重新分配内部端口。
+newState xhttp-front-webroot
+xhttpFrontInput=$'1\n13\nproxy.example.com\n1\nxhttp.example.com\n24497\n5\nadmin@example.com\ny\ny\n'
+before=$(snapshot)
+runPty 0 xhttp-front-cancel "${xhttpFrontInput%$'y\n'}"$'n\n' setup "${ASSET_ARGS[@]}"
+[[ "$(snapshot)" == "${before}" && ! -s "${EVENTS}" && ! -s "${VERIFY_LOG}" ]] ||
+    fail '取消 XHTTP TLS 首配改变状态或生成秘密'
+runPty 0 xhttp-front-webroot "${xhttpFrontInput}"$'y\n' setup "${ASSET_ARGS[@]}"
+SPEC="${PADM_DOCKER_INSTALL_DIR}/config/spec.json"
+jq -e '
+  .schema_version == 3 and .core.type == "xray" and .core.secondary_type == null and
+  .tls == {domain:"xhttp.example.com",http01:true} and .subscription.enabled and
+  (.core.protocols | length) == 1 and
+  (.core.protocols[0] | .id == 32 and .core == "xray" and .listener_id == "entry-xhttp-tls" and
+    .server == "proxy.example.com" and .public_port == 24497 and .address_families == ["ipv4"] and
+    .xhttp_front == {domain:"xhttp.example.com",backend_port:31307,tls_port:8443} and
+    .xhttp.host == "xhttp.example.com" and .xhttp.mode == "auto" and
+    (.xhttp.path | test("^/[a-f0-9]{32}$")) and (has("reality") | not))
+' "${SPEC}" >/dev/null || fail 'XHTTP TLS 首配规格错误'
+jq -e '.enabled and .provider == "webroot" and .domain == "xhttp.example.com"' \
+    "${PADM_DOCKER_INSTALL_DIR}/secrets/renewal/xhttp.example.com/request.json" >/dev/null &&
+    ! grep -Eq ' x25519( |$)|derived-stdin' "${EVENTS}" ||
+    fail 'XHTTP TLS 首配未登记 webroot 续期或生成了多余 Reality 密钥'
+publicationLink=$(bash -u "${CLI}" subscription links --base)
+[[ "${publicationLink}" == https://xhttp.example.com:24497/subscriptions/* &&
+    -s "${PADM_DOCKER_INSTALL_DIR}/data/subscription/${publicationLink##*/}" ]] ||
+    fail '只有协议 32 的部署未使用前置 TLS 发布订阅'
+
+runPty 0 xhttp-front-copy $'12\n32\n1\n/new-xhttp/path/\n9\n32\n1\n24498\n8\ny\n' edit "${ASSET_ARGS[@]}"
+jq -e '.core.protocols[0] as $source |
+  $source.xhttp.path == "/new-xhttp/path/" and
+  (.core.protocols | length) == 2 and
+  (.core.protocols[1] | .id == 32 and .listener_id == "entry-1" and .public_port == 24498 and
+    .uuid == $source.uuid and .xhttp == $source.xhttp and
+    .xhttp_front == ($source.xhttp_front + {backend_port:31308,tls_port:8444}))' "${SPEC}" >/dev/null ||
+    fail 'XHTTP TLS 普通编辑或复制未保留账号及隔离后端'
+assertClean
+assertNoSecrets
+
 # 传统 TLS 首配仍走同一候选事务，fallback 后端不承担 TLS。
 for fallbackProtocol in 27 29; do
     fallbackChoice=11; listener=entry-vless-tls-vision

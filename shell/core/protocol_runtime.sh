@@ -1241,17 +1241,31 @@ xrayInstallPortAvailable() {
 
 # 与模板顺序一致，只采集输入，不停止服务或开放防火墙。
 prepareXrayInstallInputs() {
-    local mode=custom entry protocolId portVar
+    local mode=custom entry protocolId portVar xhttpTlsFront
     local -A xrayInstallListeners=()
     [[ -n "${selectCustomInstallType:-}" ]] || mode=all
     for entry in 1:45987 21:31297 22:31299 23:31306 24:31301 25:31304 29:31296; do
         protocolSelectionIncludes "${selectCustomInstallType:-}" "${entry%%:*}" "${mode}" || continue
         xrayInstallListeners[${entry#*:}]="协议 ${entry%%:*} 固定后端"
     done
+    if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+        xrayInstallListeners[31308]="XHTTP TLS 回环后端"
+    fi
     if [[ "${mode}" == all ]] || protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
-        xrayInstallListeners[31300]="Nginx 回落后端"
-        xrayInstallListeners[31302]="Nginx HTTP/2 后端"
+        if ! protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+            xrayInstallListeners[31300]="Nginx 回落后端"
+            xrayInstallListeners[31302]="Nginx HTTP/2 后端"
+        fi
         readInstallTLSPort || return 1
+        if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+            xhttpTlsFront=$(nginxConfigFilePath alone.conf) || return 1
+            # 这两个站点会在同一次核心切换中替换或清除，订阅等其他监听仍须避让。
+            if subscriptionNginxPortConfiguredElsewhere "${port}" "${xhttpTlsFront}" \
+                "${xhttpTlsFront%/*}/sing_box_VMess_HTTPUpgrade.conf"; then
+                errorCard "XHTTP TLS 端口 ${port} 已被其他 Nginx 配置使用"
+                return 1
+            fi
+        fi
         AUTO_PORT=${port}
         xrayInstallListeners[$((10#${port}))]="TLS 入口"
     fi
@@ -1342,6 +1356,11 @@ initXrayRealityProtocolPort() {
     fi
     portRef=$((10#${portRef}))
     [[ "${inputsOnly}" != true ]] || return 0
+    # 只有本次安装已备份的 XHTTP TLS 前端可以提前释放其端口。
+    if [[ "${PADM_CORE_TEMPLATE_TRANSACTION_ACTIVE:-false}" == true &&
+        "${PADM_CORE_INSTALL_XHTTP_FRONT_PORT:-}" == "${portRef}" ]] && nginxRunning; then
+        coreInstallServiceAction "旧 XHTTP TLS 前端停止失败，无法复用 ${portRef} 端口" handleNginx stop || return 1
+    fi
     checkPort "${portRef}" || return 1
     if [[ "${transport}" == "tcp+udp" ]]; then
         allowPortTcpAndUdp "${portRef}" || return 1

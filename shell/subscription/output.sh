@@ -150,6 +150,50 @@ xrayRealityXHTTPSetting() {
     printf '%s' "${value}"
 }
 
+xrayXHTTPExtra() {
+    # 只发布受管的客户端字段，不能把入站密钥或任意嵌套对象带进订阅。
+    jq -cer '
+        def present: with_entries(select(.value != null));
+        def text: if type == "string" and (test("[[:cntrl:]]") | not) then . else error("invalid XHTTP string") end;
+        def interval:
+            if type == "object" then "\(.from)-\(.to)" else . end |
+            if (type == "number" or type == "string") and (tostring | test("^(-?[0-9]+|[0-9]+-[0-9]+)$")) then .
+            else error("invalid XHTTP range") end;
+        def download($padding):
+            if .network != "xhttp" or (.port | type != "number" or . < 1 or . > 65535 or . != floor)
+            then error("invalid XHTTP download endpoint") else . end |
+            {address:(.address | text),port,network,security,
+             xhttpSettings:(.xhttpSettings |
+                ({host,path,mode} | present | map_values(text)) +
+                ({xPaddingBytes:(.xPaddingBytes // $padding)} | present | map_values(interval)))} +
+            if .security == "tls" then
+                {tlsSettings:(.tlsSettings |
+                    if .alpn != ["h2"] and .alpn != ["h3"] then error("invalid XHTTP ALPN") else
+                        ({serverName:(.serverName | text),fingerprint} | present | map_values(text)) + {alpn}
+                    end)}
+            elif .security == "reality" then
+                {realitySettings:(.realitySettings |
+                    {serverName:(.serverName | text),publicKey:(.publicKey | text),shortId,fingerprint,spiderX,mldsa65Verify} |
+                    present | map_values(text))}
+            else error("invalid XHTTP download security") end;
+        .inbounds[0].streamSettings.xhttpSettings |
+        # 旧混合配置在下次保存前，入站对填充和分包大小只认 extra 内的限制。
+        if .extra != null then del(.xPaddingBytes,.scMaxEachPostBytes) else . end |
+        '"$(xhttpFlatSettingsFilter)"' |
+        if .mode == "stream-one" and .downloadSettings != null then error("stream-one conflicts with downloadSettings") else . end |
+        ({xPaddingBytes,scMaxEachPostBytes,scMinPostsIntervalMs,scMaxBufferedPosts,scStreamUpServerSecs} | present | map_values(interval)) +
+        ({noGRPCHeader,noSSEHeader} | present | map_values(if type == "boolean" then . else error("invalid XHTTP flag") end)) +
+        (if .xmux == null then {} else
+            {xmux:(.xmux | ({maxConcurrency,maxConnections,cMaxReuseTimes,hMaxRequestTimes,hMaxReusableSecs} |
+                present | map_values(interval)) + ({hKeepAlivePeriod} | present |
+                map_values(if type == "number" and . == floor then . else error("invalid XHTTP keepalive") end)))}
+        end) +
+        (if .downloadSettings == null then {} else .xPaddingBytes as $padding |
+            {downloadSettings:(.downloadSettings | download($padding))} end) |
+        if length == 0 then "" else . end
+    ' "$1"
+}
+
 serializeVlessRealityXHTTPLink() {
     local id=$1
     local add=$2
@@ -162,9 +206,12 @@ serializeVlessRealityXHTTPLink() {
     local host=${9-${sni}}
     local mode=${10:-}
     local pqv=${11:-}
-    local modeParam=
+    local modeParam='' extraParam=''
     [[ -n "${mode}" ]] && modeParam="&mode=${mode}"
-    printf 'vless://%s@%s:%s?encryption=%s&security=reality%s&type=xhttp&sni=%s&host=%s&fp=chrome&path=%s%s&pbk=%s&sid=6ba85179e30d4fc2#%s' "${id}" "$(formatUriAuthorityHost "${add}")" "${port}" "${encryption}" "${pqv:+&pqv=${pqv}}" "${sni}" "${host}" "${path}" "${modeParam}" "${publicKey}" "${email}"
+    if [[ -n "${12:-}" ]]; then
+        extraParam=$(encodeUriUserInfoComponent "${12}") || return 1
+    fi
+    printf 'vless://%s@%s:%s?encryption=%s&security=reality%s&type=xhttp&sni=%s&host=%s&fp=chrome&path=%s%s&pbk=%s&sid=6ba85179e30d4fc2&support-x25519mlkem768=true%s#%s' "${id}" "$(formatUriAuthorityHost "${add}")" "${port}" "${encryption}" "${pqv:+&pqv=${pqv}}" "${sni}" "${host}" "${path}" "${modeParam}" "${publicKey}" "${extraParam:+&extra=${extraParam}}" "${email}"
 }
 
 appendSingBoxSubscribeLocalConfig() {
@@ -405,6 +452,9 @@ defaultBase64Code() {
         ;;
     vlessXHTTP)
         emitVlessXHTTPSubscribeOutput "${port}" "${email}" "${id}" "${add}" "${path}" "${user}"
+        ;;
+    vlessXHTTPTls)
+        emitVlessXHTTPTlsSubscribeOutput "${port}" "${email}" "${id}" "${add}" "${path}" "${user}"
         ;;
     vlessgrpc)
         emitVlessGrpcSubscribeOutput "${port}" "${email}" "${id}" "${add}" "${path}" "${user}"

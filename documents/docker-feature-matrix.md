@@ -524,8 +524,8 @@ Reality 公钥/short ID/SNI、路径/Host 和其它 XHTTP 参数随来源更新�
 模式 `auto/stream-one/packet-up/stream-up`，TLS 仅接受单一 ALPN `["h2"]`/`["h3"]`，
 Reality 要求公钥和 short ID，安全类型字段不得混用，其它字段拒绝。
 要求 `x-padm-xhttp-download-settings`，旧无字段规格与原下行端口子集兼容；
-状态新增 `download_settings`，URI 仅投影该对象地址、安全身份及三项 XHTTP 参数，
-不继承上行高级参数，服务端不投影客户端字段。其它编辑保留，复制/派生只清新入口绑定。
+状态新增 `download_settings`，URI 投影该对象地址、安全身份及三项 XHTTP 参数，
+同时沿用入口显式设置的 `xPaddingBytes`，服务端不投影客户端字段。其它编辑保留，复制/派生只清新入口绑定。
 外部前置必须已部署并汇入同一 XHTTP handler/认证，不自动建设 TLS/H3/CDN
 拓扑，不支持无会话关联的独立后端。本地 amd64 定向 62.650 秒、真实 28.090 秒通过；
 真实复用既有入口，不另行启动旧 3D.21 矩阵，同一入口仍执行原首部 18 项和原业务 20 项，
@@ -707,7 +707,7 @@ Sigstore bundle、control-bundle；逐字段取消或 EOF 不执行恢复，应�
 | ID | 能力 | 原生入口 | 配置运行状态 | 管理状态 | 核心 | Compose profile | 网络/监听 | 原因 |
 | ---: | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | VLESS Reality Vision | 安装与重装；协议与入口 -> REALITY 管理 | `supported` | `supported` | Xray / sing-box | `core-xray` / `core-sing-box` | bridge / TCP | v3 支持首配、增量新增、编辑、跨核心复制/删除、保身份重建与分享；账号/额度、目标站、Reality 参数及有限 443 共存沿用现有事务。Xray ML-DSA-65 生成/复用、配对校验和 `pqv` 分享见 3D.26；sing-box 拒绝该字段，公网与 arm64 验收另列。 |
-| 2 | VLESS Reality XHTTP | 协议与入口 -> XHTTP 管理 | `supported` | `supported` | Xray | `core-xray` | bridge / TCP | v3 支持首配、增量新增、编辑、同核复制/删除、保身份重建与分享；四预设、XMUX、Padding、首部、packet/stream limits、模式/路径/Host/高级参数及推荐恢复见 3D.4–3D.10。客户端请求首部、同入口下行端口和独立下行设置见 3D.20–3D.22；复制/派生只清除新入口下行绑定。多连接 CDN 上行覆盖保留下行地址，外部前置须回到同一 handler/认证，不自动建设 TLS/H3/CDN；Xray ML-DSA-65 和同身份下行分享见 3D.26。公网前置、宿主/arm64 和性能收益仍待验。 |
+| 2 | VLESS Reality XHTTP | 协议与入口 -> XHTTP 管理 | `supported` | `supported` | Xray | `core-xray` | bridge / TCP | v3 支持首配、增量新增、编辑、同核复制/删除、保身份重建与分享；五种预设、XMUX 连接数或每连接并发限制见 [XHTTP 与 CDN](protocols.md#xhttp-与-cdn)。Padding、首部、packet/stream limits、模式/路径/Host/高级参数及推荐恢复见 3D.4–3D.10。客户端请求首部、同入口下行端口和独立下行设置见 3D.20–3D.22；复制/派生只清除新入口下行绑定。多连接 CDN 上行覆盖保留下行地址，外部前置须回到同一 handler/认证，不自动建设 TLS/H3/CDN；Xray ML-DSA-65 和同身份下行分享见 3D.26。公网前置、宿主/arm64 和性能收益仍待验。 |
 | 3 | Hysteria2 | 协议与入口 -> Hysteria2 管理 | `supported` | `supported` | sing-box | `core-sing-box` | bridge / UDP | v3 支持首配、增量新增、编辑、复制/删除、保身份重建与分享，账号/额度、TLS 轮换和域名迁移复用现有事务。3D.8–3D.9 提供 BBR/Brutal、Salamander/Gecko 和伪装专项；local 先发布受管只读静态网页且无混淆，Gecko 不开放包长参数。端口范围限单 sing-box、单个双族入口、内部监督手动管理，不承诺崩溃或开机自动恢复；5C.9f–5C.9g 已验固定 Mihomo 原范围 URI 导入，公网和 arm64 验收另列。 |
 | 4 | AnyTLS | 安装与重装 -> 自定义安装 | `supported` | `supported` | sing-box | `core-sing-box` | bridge / TCP | v3 支持首配、增量新增、编辑、同核复制/删除、保身份重建与分享；受管 TLS 轮换和域名专项迁移、独立账号/额度与分享组已交付。纯 AnyTLS 使用本地分享，HTTPS 订阅需同域 Nginx TLS 入口；宿主集成组合仍拒绝，公网和 arm64 验收另列。 |
 | 5 | NaiveProxy | 安装与重装 -> TLS 指纹抗性 | `supported` | `supported` | sing-box | `core-sing-box` | bridge / TCP | v3 支持首配、增量新增、编辑、同核复制/删除、保身份重建与原生 URI；入口与 TLS 同域，支持 TLS 轮换和域名专项迁移、独立账号/额度与分享组。仅 TCP，QUIC 和独立 IP/SNI 覆盖仍拒绝；HTTPS 订阅需同域 Nginx TLS 入口，公网和 arm64 验收另列。 |
@@ -722,6 +722,7 @@ Sigstore bundle、control-bundle；逐字段取消或 EOF 不执行恢复，应�
 | 29 | Trojan TCP TLS fallback | 安装与重装 -> 自定义安装 / 传统 TLS 兼容安装 | `supported` | `supported` | Xray | `core-xray` / `nginx` | bridge / TCP + fallback | v3 增删改、同核复制、保身份重建及 URI；Trojan 直接终止 TLS，PROXY v1 HTTP/1.1、HTTP/2 回落，无额外 VLESS 前端。账号/额度、TLS 轮换/迁移、默认页/静态/302、ALPN 和 Nginx 受限修复已交付；宿主集成拒绝，公网与 arm64 验收另列。 |
 | 30 | Shadowsocks | 安装与重装 -> 自定义安装 | `supported` | `supported` | sing-box | `core-sing-box` | bridge / TCP + UDP | v3 SS2022 AES-128 多用户首配、增量新增、编辑、同核复制/删除、保身份重建与 SIP002 链接；同 UUID 已有 SS 保留原密钥。3D.24/25 轮换选中入口自用/服务器密钥，保持其它字段及账号；专项、amd64 双栈实链路及固定 Mihomo 原生公网 IPv4 TCP 轮换已验。无需 TLS，独立账号/额度和分享组已交付；HTTPS 订阅需同域 Nginx TLS 入口，宿主集成组合仍拒绝，arm64 等验收另列。 |
 | 31 | TUIC | 协议与入口 -> Tuic 管理 | `supported` | `supported` | sing-box | `core-sing-box` | bridge / UDP | v3 首配、增量新增、编辑、同核复制/删除、保身份重建与 URI；3D.8 提供拥塞/认证超时/心跳/0-RTT 专项及推荐恢复，独立账号/额度、分享组、TLS 轮换和域名迁移复用现有事务。5C.9d 的监督范围 DNAT 和活动单端口分享限单 sing-box、单个双族入口，5C.9f 已验固定 Mihomo 首尾 URI 导入；不宣称客户端自动换端口或崩溃/开机自动恢复，宿主集成组合仍拒绝，公网和 arm64 验收另列。 |
+| 32 | VLESS XHTTP TLS | 安装与重装 -> 自定义安装；协议与入口 -> XHTTP 管理 | `supported` | `supported` | Xray | `core-xray` / `nginx` | bridge / TCP + Nginx | v3 由 Nginx 终止受管 TLS 和 HTTP/2，将专用路径转给内部 Xray。支持首配、编辑、同核复制/删除、站点、HTTPS 订阅、分享组、CDN 连接地址、XMUX 和独立下行。要求 `x-padm-xhttp-front`。外部 CDN、DNS 和边缘证书由用户管理。 |
 
 ### 内部服务端能力
 

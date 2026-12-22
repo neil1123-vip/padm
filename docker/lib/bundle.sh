@@ -531,7 +531,7 @@ dockerBundleSupportsSpec() {
           (if any($spec[0].core.protocols[]; .id == 3 and .hy2.masquerade == "local") or
             ($spec[0].site.mode == "static" and any($spec[0].core.protocols[]; .id == 3) and
               (any($spec[0].core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or
-                .id == 25 or .id == 27 or .id == 29) | not)) then
+                .id == 25 or .id == 27 or .id == 29 or .id == 32) | not)) then
             $schema[0]["x-padm-hy2-local-site"] == true
           else true end) and
           (if any($spec[0].core.protocols[]; .id == 3 and .hy2.obfs.type == "gecko") then
@@ -547,8 +547,14 @@ dockerBundleSupportsSpec() {
           (if any($spec[0].core.protocols[]; (.fallback_tls // {}) | has("alpn")) then
             $schema[0]["x-padm-fallback-alpn"] == true
           else true end) and
+          (if any($spec[0].core.protocols[]; .id == 32) then
+            $schema[0]["x-padm-xhttp-front"] == true
+          else true end) and
           (if any($spec[0].core.protocols[]; (.xhttp // {}) | has("xmux")) then
             $schema[0]["x-padm-xhttp-xmux"] == true
+          else true end) and
+          (if any($spec[0].core.protocols[]; (.xhttp.xmux // {}) | has("maxConnections")) then
+            $schema[0]["x-padm-xhttp-max-connections"] == true
           else true end) and
           (if any($spec[0].core.protocols[]; (.xhttp // {}) | has("xPaddingBytes")) then
             $schema[0]["x-padm-xhttp-padding"] == true
@@ -603,7 +609,7 @@ dockerBundleSupportsSpec() {
             $schema[0]["x-padm-cdn-grpc-tls"] == true
           else true end) and
           (if any($spec[0].cdn_entries[]?; .listener_id as $listener |
-            any($spec[0].core.protocols[]; .listener_id == $listener and .id == 2)) then
+            any($spec[0].core.protocols[]; .listener_id == $listener and (.id == 2 or .id == 32))) then
             $schema[0]["x-padm-cdn-xhttp"] == true
           else true end) and
           (if ($spec[0].routing.socks5 // {}) | has("domains") then

@@ -653,6 +653,7 @@ currentRealityMldsa65Verify=""
 defaultBase64Code vlessXHTTP 443 user-a-xhttp uuid-a "cdn.example.com" "/ignored"
 expectedXHTTPLink=$(serializeVlessRealityXHTTPLink "uuid-a" "cdn.example.com" "443" "www.microsoft.com" "/custom-xhttp" "pubkey" "user-a-xhttp" none "front.example.com" "packet-up")
 grep -qxF "${expectedXHTTPLink}" "${SUBSCRIBE_CAPTURE_DIR}/default/user-a-xhttp"
+regressionExpectStatus 1 grep -q '&extra=' "${SUBSCRIBE_CAPTURE_DIR}/default/user-a-xhttp" || return 1
 assertDisplayedDefaultSubscribeLink "user-a-xhttp" "通用格式：VLESS Reality XHTTP Vision XMUX"
 ! grep -q 'flow=xtls-rprx-vision' "${SUBSCRIBE_CAPTURE_DIR}/default/user-a-xhttp"
 grep -qx "    server: cdn.example.com" "${SUBSCRIBE_CAPTURE_DIR}/clashMeta/user-a-xhttp"
@@ -663,6 +664,105 @@ grep -qx "      mode: packet-up" "${SUBSCRIBE_CAPTURE_DIR}/clashMeta/user-a-xhtt
 ! grep -q '^    encryption:' "${SUBSCRIBE_CAPTURE_DIR}/clashMeta/user-a-xhttp"
 ! grep -q 'flow: xtls-rprx-vision' "${SUBSCRIBE_CAPTURE_DIR}/clashMeta/user-a-xhttp"
 ! grep -q '&flow=xtls-rprx-vision' "${SUBSCRIBE_CAPTURE_DIR}/screen.log"
+
+updateRoutingJsonConfig "${configPath}12_VLESS_XHTTP_inbounds.json" '
+    .inbounds[0].streamSettings.xhttpSettings.xmux = {
+        maxConnections:"2-4",hMaxRequestTimes:"0-0",hMaxReusableSecs:"17-17"
+    }' || return 1
+defaultBase64Code vlessXHTTP 443 user-a-xhttp-connections uuid-a "cdn.example.com" "/ignored" || return 1
+updateRoutingJsonConfig "${configPath}12_VLESS_XHTTP_inbounds.json" '
+    .inbounds[0].streamSettings.xhttpSettings.xmux = {
+        maxConcurrency:"16-32",hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"
+    }' || return 1
+defaultBase64Code vlessXHTTP 443 user-a-xhttp-xmux uuid-a "cdn.example.com" "/ignored" || return 1
+updateRoutingJsonConfig "${configPath}12_VLESS_XHTTP_inbounds.json" '
+    .inbounds[0].streamSettings.xhttpSettings += {
+        noGRPCHeader:false,noSSEHeader:false,
+        scMinPostsIntervalMs:5,scMaxBufferedPosts:16,scStreamUpServerSecs:"1-2",
+        extra:{xPaddingBytes:"1-1",scMaxEachPostBytes:16384,downloadSettings:{
+            address:"down.example.com",port:8443,network:"xhttp",security:"reality",
+            xhttpSettings:{host:"down.example.com",path:"/custom-xhttp",mode:"auto"},
+            realitySettings:{serverName:"down-sni.example.com",fingerprint:"chrome",
+                publicKey:"down-public",shortId:"0123456789abcdef",
+                privateKey:"fixture-private",mldsa65Seed:"fixture-seed"}
+        },ignored:"fixture-unknown"}
+    }' || return 1
+defaultBase64Code vlessXHTTP 443 user-a-xhttp-advanced uuid-a "cdn.example.com" "/ignored" || return 1
+updateRoutingJsonConfig "${configPath}12_VLESS_XHTTP_inbounds.json" '
+    .inbounds[0].streamSettings.xhttpSettings = {
+        host:"front.example.com",path:"/custom-xhttp",mode:"auto",xPaddingBytes:"1-1",scMaxEachPostBytes:2000000,extra:{
+            xmux:{maxConcurrency:1,hKeepAlivePeriod:-1},scStreamUpServerSecs:-1,downloadSettings:{
+                address:"2001:db8::1",port:443,network:"xhttp",security:"tls",
+                xhttpSettings:{host:"cdn.example.com",path:"/down",mode:"auto"},
+                tlsSettings:{serverName:"cdn.example.com",alpn:["h3"],fingerprint:"chrome"}
+            }
+        }
+    }' || return 1
+defaultBase64Code vlessXHTTP 443 user-a-xhttp-tls uuid-a "cdn.example.com" "/ignored" || return 1
+python3 - "${SUBSCRIBE_CAPTURE_DIR}" <<'PY' || return 1
+import json
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+def outputs(name):
+    root = Path(sys.argv[1])
+    uri = (root / "default" / name).read_text().strip()
+    yaml = (root / "clashMeta" / name).read_text()
+    assert "fixture-" not in yaml
+    assert "      support-x25519mlkem768: true" in yaml.split("    reality-opts:\n", 1)[1]
+    options = yaml.split("    xhttp-opts:\n", 1)[1].split("    reality-opts:\n", 1)[0]
+    fields = dict(line.strip().split(": ", 1) for line in options.splitlines())
+    return parse_qs(urlsplit(uri).query, strict_parsing=True), fields
+
+query, fields = outputs("user-a-xhttp-connections")
+assert json.loads(query["extra"][0])["xmux"] == {
+    "maxConnections": "2-4", "hMaxRequestTimes": "0-0", "hMaxReusableSecs": "17-17"}
+assert json.loads(fields["reuse-settings"]) == {
+    "max-connections": "2-4", "h-max-request-times": "0-0", "h-max-reusable-secs": "17-17"}
+
+query, fields = outputs("user-a-xhttp-xmux")
+xmux = {"maxConcurrency": "16-32", "hMaxRequestTimes": "600-900", "hMaxReusableSecs": "1800-3000"}
+assert json.loads(query["extra"][0]) == {"xmux": xmux}
+assert json.loads(fields["reuse-settings"])["max-concurrency"] == "16-32"
+assert "download-settings" not in fields
+
+query, fields = outputs("user-a-xhttp-advanced")
+assert query["host"] == ["front.example.com"]
+assert query["path"] == ["/custom-xhttp"] and query["mode"] == ["packet-up"]
+assert len(query["extra"]) == 1
+extra = json.loads(query["extra"][0])
+assert extra == {
+    "xmux": xmux,
+    "xPaddingBytes": "1-1", "noGRPCHeader": False, "noSSEHeader": False,
+    "scMaxEachPostBytes": 16384, "scMinPostsIntervalMs": 5, "scMaxBufferedPosts": 16,
+    "scStreamUpServerSecs": "1-2",
+    "downloadSettings": {
+        "address": "down.example.com", "port": 8443, "network": "xhttp", "security": "reality",
+        "xhttpSettings": {"host": "down.example.com", "path": "/custom-xhttp", "mode": "auto", "xPaddingBytes": "1-1"},
+        "realitySettings": {"serverName": "down-sni.example.com", "fingerprint": "chrome",
+                            "publicKey": "down-public", "shortId": "0123456789abcdef"},
+    },
+}, extra
+assert extra["noGRPCHeader"] is False and extra["noSSEHeader"] is False
+assert json.loads(fields["reuse-settings"])["max-concurrency"] == "16-32"
+assert fields["no-grpc-header"] == "false" and json.loads(fields["x-padding-bytes"]) == "1-1"
+down = json.loads(fields["download-settings"])
+assert down["servername"] == "down-sni.example.com"
+assert down["reality-opts"] == {"public-key":"down-public","short-id":"0123456789abcdef",
+                               "support-x25519mlkem768":True}
+
+query, fields = outputs("user-a-xhttp-tls")
+extra = json.loads(query["extra"][0])
+assert extra["xmux"]["maxConcurrency"] == 1
+assert extra["scStreamUpServerSecs"] == -1 and json.loads(fields["reuse-settings"])["h-keep-alive-period"] == -1
+assert "xPaddingBytes" not in extra and "scMaxEachPostBytes" not in extra
+assert "x-padding-bytes" not in fields
+assert extra["downloadSettings"]["tlsSettings"]["alpn"] == ["h3"]
+down = json.loads(fields["download-settings"])
+assert down["server"] == "2001:db8::1" and down["path"] == "/down"
+assert down["alpn"] == ["h3"] and down["tls"] and down["reality-opts"] == {"public-key":""}
+PY
 
 (
     local PADM_VLESS_REALITY_CONFIG_FILE="${TMP_DIR}/vision-subscription-override.json"
@@ -1208,10 +1308,12 @@ runSubscriptionOutputPartialRemoteSourcesRegression() (
     local xhttpBase="${root}/edge-xhttp"
     local configPath="${root}/xray/" singBoxConfigPath= coreInstallType=1
     local configFile="${configPath}07_VLESS_vision_reality_inbounds.json"
+    local xhttpTlsConfig="${configPath}32_VLESS_XHTTP_TLS_inbounds.json"
     local accountId=22222222-2222-2222-2222-222222222222
     local email=sub_team_a xhttpOnlyEmail=sub_xhttp_only
     local xhttpOnlyId=33333333-3333-3333-3333-333333333333
     local emailMd5 adminMd5 xhttpOnlyMd5 decodedDefault clashNodeNames syncPlan
+    local -a decodedLinks
     local SCRIPT_DIR="${PROJECT_ROOT}"
     local goodDefault
     local goodClashMeta
@@ -1231,6 +1333,13 @@ runSubscriptionOutputPartialRemoteSourcesRegression() (
     xhttpOnlyMd5=$(printf '%s\n' "${xhttpOnlyEmail}${subscribeSalt}" | md5sum | awk '{print $1}')
     cat >"${configFile}" <<'JSON'
 {"inbounds":[{"port":443},{"settings":{"clients":[{"email":"admin-vless_reality_vision","id":"11111111-1111-1111-1111-111111111111"}],"decryption":"none"},"streamSettings":{"realitySettings":{"serverNames":["www.ibm.com"],"publicKey":"public-key","privateKey":"private-key","target":"www.ibm.com:443"}}}]}
+JSON
+    cat >"${xhttpTlsConfig}" <<'JSON'
+{"inbounds":[{"protocol":"vless","listen":"127.0.0.1","port":31308,"settings":{
+  "clients":[{"email":"admin-VLESS_XHTTP_TLS","id":"11111111-1111-1111-1111-111111111111"}],"decryption":"none"
+},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{
+  "host":"main.example.com","path":"/frontxhttp/","mode":"auto"
+}}}]}
 JSON
     addSubscriptionSourceState edge-good 'Edge Good' good.example.com 443
     addSubscriptionSourceState edge-bad 'Edge Bad' bad.example.com 443
@@ -1290,11 +1399,19 @@ JSON
 
     generateSubscribeOutputsUnlocked false true "" "" "${syncSnapshots}"
     decodedDefault=$(base64 -d "${publicBase}/default/${adminMd5}")
-    [[ "${decodedDefault}" == "vless://11111111-1111-1111-1111-111111111111@main.example.com:443?"*'#admin-vless_reality_vision' ]]
+    mapfile -t decodedLinks <<<"${decodedDefault}"
+    [[ "${#decodedLinks[@]}" -eq 2 &&
+        "${decodedLinks[0]}" == "vless://11111111-1111-1111-1111-111111111111@main.example.com:443?"*'#admin-vless_reality_vision' &&
+        "${decodedLinks[1]}" == "vless://11111111-1111-1111-1111-111111111111@main.example.com:443?encryption=none&security=tls&type=xhttp&"*'#admin-VLESS_XHTTP_TLS' ]]
     decodedDefault=$(base64 -d "${publicBase}/default/${emailMd5}")
-    [[ "${decodedDefault}" == "vless://${accountId}@main.example.com:443?"*'#sub_team_a-vless_reality_vision'$'\nvless://good\n'"vless://${accountId}@xhttp.example.com:443?"*'&type=xhttp&'*'#sub_team_a_edge-xhttp-vless_xhttp' ]]
+    mapfile -t decodedLinks <<<"${decodedDefault}"
+    [[ "${#decodedLinks[@]}" -eq 4 &&
+        "${decodedLinks[0]}" == "vless://${accountId}@main.example.com:443?"*'#sub_team_a-vless_reality_vision' &&
+        "${decodedLinks[1]}" == "vless://${accountId}@main.example.com:443?encryption=none&security=tls&type=xhttp&"*'#sub_team_a-VLESS_XHTTP_TLS' &&
+        "${decodedLinks[2]}" == "vless://good" &&
+        "${decodedLinks[3]}" == "vless://${accountId}@xhttp.example.com:443?"*'&type=xhttp&'*'#sub_team_a_edge-xhttp-vless_xhttp' ]]
     clashNodeNames=$(sed -n 's/^  - name: //p' "${publicBase}/clashMeta/${emailMd5}")
-    [[ "${clashNodeNames}" == $'"sub_team_a-vless_reality_vision"\nsub_team_a_edge-good\n"sub_team_a_edge-xhttp-vless_xhttp"' ]]
+    [[ "${clashNodeNames}" == $'"sub_team_a-vless_reality_vision"\n"sub_team_a-VLESS_XHTTP_TLS"\nsub_team_a_edge-good\n"sub_team_a_edge-xhttp-vless_xhttp"' ]]
     awk '
         /^  - name: / { remote = ($0 == "  - name: sub_team_a_edge-good") }
         remote && /^    type: vless$/ { type = 1 }
@@ -1491,6 +1608,98 @@ runSubscriptionOutputMixedLocalRemoteAllFailedPublishesLocalRegression() (
 )
 
 runSubscriptionOutputTlsVlessVmessTrojanRegression() {
+    (
+        local root="${TMP_DIR}/subscription-xhttp-tls"
+        local configPath="${root}/conf/" PADM_SUBSCRIBE_LOCAL_DIR="${root}/local"
+        local SUBSCRIBE_CAPTURE_DIR="${PADM_SUBSCRIBE_LOCAL_DIR}"
+        local currentHost=tls.example.com currentDefaultPort=8443 currentPath='' currentCDNAddress=cdn.example.com,2001:db8::
+        local configFile="${configPath}32_VLESS_XHTTP_TLS_inbounds.json"
+        local payload="${PADM_SUBSCRIBE_LOCAL_DIR}/default/team-a"
+        local clash="${PADM_SUBSCRIBE_LOCAL_DIR}/clashMeta/team-a"
+        mkdir -p "${configPath}"
+        cat >"${configFile}" <<'JSON'
+{"inbounds":[{"protocol":"vless","listen":"127.0.0.1","port":31308,"settings":{
+  "clients":[{"email":"team-a-VLESS_XHTTP_TLS","id":"11111111-1111-1111-1111-111111111111"}],"decryption":"none"
+},"streamSettings":{"network":"xhttp","security":"none","xhttpSettings":{
+  "host":"tls.example.com","path":"/frontxhttp/","mode":"auto",
+  "xmux":{"maxConnections":"2-4","hMaxRequestTimes":0,"hMaxReusableSecs":17},
+  "xPaddingBytes":"80-100"
+}}}]}
+JSON
+        showVlessXHTTPTlsAccounts >/dev/null || return 1
+        (
+            # 没有显式 CDN 覆盖时，两个入口各自保留对外地址和端口。
+            local coreInstallType=1 currentInstallProtocolType=,2,32, frontingType= singBoxConfigPath=
+            local nginxConfigPath="${root}/nginx" PADM_VLESS_XHTTP_CONFIG_FILE= realityEntryHost=
+            local PADM_SUBSCRIBE_LOCAL_DIR="${root}/mixed" SUBSCRIBE_CAPTURE_DIR="${root}/mixed"
+            local xrayVLESSRealityXHTTPSNI=target.example.com currentRealityXHTTPPublicKey=pubkey
+            corePortSubscriptionPort() { printf '%s\n' "$1"; }
+            realityStreamPublicPortForProtocol() { :; }
+            cdnAddressFile() { printf '%s/cdn' "${root}"; }
+            realityEntryHostFile() { printf '%s/entry' "${root}"; }
+            mkdir -p "${nginxConfigPath}"
+            printf 'direct.example.net\n' >"${root}/entry"
+            printf '%s\n' '# PADM VLESS XHTTP TLS' 'server {' 'listen 8443 ssl http2;' 'server_name tls.example.com;' \
+                'location ^~ /frontxhttp/ {' 'grpc_pass grpc://127.0.0.1:31308;' '}' '}' >"${nginxConfigPath}/alone.conf"
+            jq '.inbounds[0] |= (.port=9443 | .settings.clients[0].email="team-a-VLESS_Reality_XHTTP" |
+                .streamSettings={network:"xhttp",security:"reality",
+                    realitySettings:{publicKey:"pubkey",serverNames:["target.example.com"]},
+                    xhttpSettings:{path:"/direct",host:"target.example.com",mode:"auto"}})' \
+                "${configFile}" >"${configPath}12_VLESS_XHTTP_inbounds.json" || return 1
+            readConfigHostPathUUID || return 1
+            showVlessRealityXHTTPAccounts >/dev/null || return 1
+            showVlessXHTTPTlsAccounts >/dev/null || return 1
+            grep -qF '@direct.example.net:9443?' "${SUBSCRIBE_CAPTURE_DIR}/default/team-a" || return 1
+            grep -qF '@tls.example.com:8443?' "${SUBSCRIBE_CAPTURE_DIR}/default/team-a"
+        ) || return 1
+        updateRoutingJsonConfig "${configFile}" '
+            .inbounds[0].streamSettings.xhttpSettings.downloadSettings = {
+                address:"edge.example.net",port:443,network:"xhttp",security:"tls",
+                tlsSettings:{serverName:"down.example.net",alpn:["h3"]},
+                xhttpSettings:{host:"down.example.net",path:"/download/"}
+            }' || return 1
+        PADM_SUBSCRIBE_LOCAL_DIR="${root}/split" SUBSCRIBE_CAPTURE_DIR="${root}/split" currentCDNAddress='' \
+            showVlessXHTTPTlsAccounts >/dev/null || return 1
+        python3 - "${payload}" "${clash}" "${root}/split" <<'PY' || return 1
+import json
+import sys
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+links = [urlsplit(line) for line in Path(sys.argv[1]).read_text().splitlines()]
+assert [entry.hostname for entry in links] == ["cdn.example.com", "2001:db8::"]
+for link in links:
+    assert link.port == 8443
+    fields = {key: values[0] for key, values in parse_qs(link.query).items()}
+    extra = json.loads(fields.pop("extra"))
+    assert fields == dict(encryption="none", security="tls", type="xhttp", sni="tls.example.com",
+                         host="tls.example.com", fp="chrome", alpn="h2", path="/frontxhttp/", mode="auto")
+    assert extra == {"xPaddingBytes": "80-100",
+                     "xmux": {"maxConnections": "2-4", "hMaxRequestTimes": 0, "hMaxReusableSecs": 17}}
+yaml = Path(sys.argv[2]).read_text()
+assert "reality-opts:" not in yaml and "skip-cert-verify:" not in yaml
+assert '    server: "2001:db8::"\n' in yaml
+assert yaml.count("      - h2\n") == yaml.count("    servername: tls.example.com\n") == 2
+assert yaml.count('      reuse-settings: {"max-connections":"2-4","h-max-request-times":"0","h-max-reusable-secs":"17"}\n') == 2
+
+split = Path(sys.argv[3])
+uri = urlsplit((split / "default/team-a").read_text().strip())
+assert uri.hostname == "tls.example.com" and uri.port == 8443
+settings = json.loads(parse_qs(uri.query)["extra"][0])["downloadSettings"]
+assert settings == dict(address="edge.example.net", port=443, network="xhttp", security="tls",
+                        tlsSettings=dict(serverName="down.example.net", alpn=["h3"]),
+                        xhttpSettings=dict(host="down.example.net", path="/download/", xPaddingBytes="80-100"))
+line = next(line for line in (split / "clashMeta/team-a").read_text().splitlines()
+            if line.startswith("      download-settings: "))
+assert json.loads(line.split(": ", 1)[1]) == dict(server="edge.example.net", port=443, tls=True,
+                                                 host="down.example.net", path="/download/",
+                                                 servername="down.example.net", alpn=["h3"])
+PY
+        [[ ! -e "${PADM_SUBSCRIBE_LOCAL_DIR}/sing-box/team-a" ]] || return 1
+        updateRoutingJsonConfig "${configFile}" '.inbounds[0].streamSettings.xhttpSettings.downloadSettings = {}' || return 1
+        regressionExpectStatus 1 showVlessXHTTPTlsAccounts >/dev/null 2>&1 || return 1
+        [[ "$(wc -l <"${payload}")" == 2 ]]
+    ) || return 1
     (
         local root="${TMP_DIR}/subscription-multi-cdn-account"
         local coreInstallType=1 currentHost=tls.example.com currentPath=svc- currentDefaultPort=443

@@ -1132,8 +1132,104 @@ nginxVersionAtLeast() {
     [[ "$(printf '%s\n%s\n' "$1" "${BASH_REMATCH[1]}" | sort -V | head -n 1)" == "$1" ]]
 }
 
-# 修改 Nginx 重定向配置
+isXhttpTlsNginxConfig() {
+    local configFile
+    configFile=$(nginxConfigFilePath alone.conf) || return 1
+    [[ -f "${configFile}" ]] && grep -Fxq '# PADM VLESS XHTTP TLS' "${configFile}"
+}
+
+readXhttpTlsNginxPort() {
+    local configFile listenPort
+    configFile=$(nginxConfigFilePath alone.conf) || return 1
+    listenPort=$(awk '$1 == "listen" && $2 ~ /^[0-9]+$/ { print $2; exit }' "${configFile}") || return 1
+    validPortNumber "${listenPort}" || return 1
+    printf '%s\n' "${listenPort}"
+}
+
+# 只核对受管模板。重装释放旧端口时仍允许单独读取损坏的前置配置。
+xhttpTlsNginxMatches() {
+    local configFile=$1 port=$2 host=$3 path=$4
+    awk -v port="${port}" -v host="${host}" -v path="${path}" '
+        { sub(/[[:space:]]*#.*/, "") }
+        $1 == "server" && $2 == "{" { servers++ }
+        $1 == "listen" {
+            sub(/;[[:space:]]*$/, "")
+            if ($2 == port) ipv4++
+            else if ($2 != "[::]:" port) invalid = 1
+            tls = h2 = 0
+            for (i = 3; i <= NF; i++) {
+                if ($i == "ssl") tls = 1
+                if ($i == "http2") h2 = 1
+            }
+            if (!tls) invalid = 1
+            if (!h2) needsHttp2 = 1
+        }
+        $1 == "http2" && $2 == "on;" { http2 = 1 }
+        $1 == "server_name" && $2 == host ";" { nameMatches = 1 }
+        $1 == "location" { inRoute = ($2 == "^~" && $3 == path && $4 == "{") }
+        $1 == "}" { inRoute = 0 }
+        inRoute && $1 == "grpc_pass" && $2 == "grpc://127.0.0.1:31308;" { backendMatches = 1 }
+        END {
+            exit !(servers == 1 && ipv4 == 1 && !invalid && (!needsHttp2 || http2) && nameMatches && backendMatches)
+        }
+    ' "${configFile}"
+}
+
+renderXhttpTlsNginxConfig() {
+    local tlsDir h2Setting= listenOptions="ssl http2"
+    tlsDir=$(tlsManagedDir) || return 1
+    if ! padmIsValidHostName "${domain}" || ! validPortNumber "${port}" ||
+        ! padmIsSafeRoutePathSegment "${currentPath}" ||
+        [[ ! "${tlsDir}" =~ ^/[A-Za-z0-9_./-]+$ || ! "${nginxStaticPath}" =~ ^/[A-Za-z0-9_./-]+$ ]]; then
+        errorCard "XHTTP TLS 前端配置参数不合法" >&2
+        return 1
+    fi
+    if nginxVersionAtLeast 1.25.1; then
+        listenOptions=ssl
+        h2Setting="http2 on;"
+    fi
+    local listenIPv6=
+    if [[ -r /proc/net/if_inet6 ]] && grep -q . /proc/net/if_inet6; then
+        listenIPv6="listen [::]:${port} ${listenOptions};"
+    fi
+    cat <<EOF
+# PADM VLESS XHTTP TLS
+server {
+    listen ${port} ${listenOptions};
+    ${listenIPv6}
+    ${h2Setting}
+    server_name ${domain};
+    ssl_certificate ${tlsDir}/${domain}.crt;
+    ssl_certificate_key ${tlsDir}/${domain}.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    root ${nginxStaticPath};
+
+    location ^~ /${currentPath}xhttp/ {
+        if (\$host != "${domain,,}") { return 421; }
+        grpc_pass grpc://127.0.0.1:31308;
+        grpc_set_header Host ${domain};
+        grpc_set_header X-Forwarded-For \$remote_addr;
+        gzip off;
+        client_max_body_size 0;
+        client_body_timeout 5d;
+        grpc_read_timeout 5d;
+        grpc_send_timeout 5d;
+    }
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+EOF
+}
+
 updateRedirectNginxConf() {
+    if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+        local xhttpTlsConfig
+        xhttpTlsConfig=$(renderXhttpTlsNginxConfig) || return 1
+        writeAloneNginxConfig <<<"${xhttpTlsConfig}"
+        return $?
+    fi
     local redirectDomain=
     if ! padmIsValidHostName "${domain}" || ! validPortNumber "${port}"; then
         errorCard "Nginx 域名或端口不合法" "${domain}:${port}"

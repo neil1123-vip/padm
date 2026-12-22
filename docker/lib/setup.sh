@@ -286,12 +286,12 @@ dockerSetupGenerateSpec() {
     uuid=$(dockerSetupTool "${xrayImage}" uuid 2>/dev/null) || return 1
     [[ "${uuid}" =~ ^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$ ]] || return 1
     token=$(dockerSetupRandomHex "${opsImage}" 32) || return 1
-    if [[ ( "${protocols}" != 2 && "${protocols}" != 6 && "${protocols}" != 7 && "${protocols}" != 8 && "${protocols}" != 9 && "${protocols}" != 10 && "${protocols}" != 11 && "${protocols}" != 12 && "${protocols}" != 13 && "${protocols}" != 14 && "${protocols}" != 15 && "${protocols}" != 16 && "${protocols}" != 17 ) || -n "${secondaryCore}" ]]; then
+    if [[ "${protocols}" =~ ^[1345]$ || -n "${secondaryCore}" ]]; then
         keyPair=$(dockerSetupRealityKeyPair "${xrayImage}" "${opsImage}") || return 1
         read -r privateKey publicKey <<<"${keyPair}"
         shortId=$(dockerSetupRandomHex "${opsImage}" 8) || return 1
     fi
-    if [[ "${protocols}" == 2 || "${protocols}" == 3 || "${protocols}" == 4 || "${protocols}" == 12 || "${protocols}" == 13 ]]; then
+    if [[ "${protocols}" =~ ^([234]|12|13|18)$ ]]; then
         wsPath=$(dockerSetupRandomHex "${opsImage}" 16) || return 1
     fi
     if [[ "${protocols}" == 14 || "${protocols}" == 15 ]]; then
@@ -335,7 +335,7 @@ dockerSetupGenerateSpec() {
       $secrets[9] as $grpcService |
       . + {schema_version: 3, core: {type: $core,
         secondary_type: (if $secondaryCore == "" then null else $secondaryCore end), protocols: [
-        (if $protocols != 2 and $protocols != 6 and $protocols != 7 and $protocols != 8 and $protocols != 9 and $protocols != 10 and $protocols != 11 and $protocols != 12 and $protocols != 13 and $protocols != 14 and $protocols != 15 and $protocols != 16 and $protocols != 17 then {
+        (if ([1,3,4,5] | index($protocols)) != null then {
           id: (if $protocols == 4 then 2 elif $protocols == 5 then 26 else 1 end),
           core: $core, server: $server, public_port: $realityPort, address_families: $families,
           listener_id: (if $protocols == 4 then "entry-reality-xhttp"
@@ -365,6 +365,12 @@ dockerSetupGenerateSpec() {
           name: (if $protocols == 14 then "main-vless-grpc-tls" else "main-trojan-grpc-tls" end), uuid: $uuid,
           grpc_tls: {domain: $domain, service_name: $grpcService,
             backend_port: (if $protocols == 14 then 31301 else 31304 end), tls_port: 8443}
+        } else empty end),
+        (if $protocols == 18 then {
+          id: 32, core: $core, server: $server, public_port: $wsPort, address_families: $families,
+          listener_id: "entry-xhttp-tls", name: "main-xhttp-tls", uuid: $uuid,
+          xhttp_front: {domain: $domain, backend_port: 31307, tls_port: 8443},
+          xhttp: {path: ("/" + $wsPath), host: $domain, mode: "auto"}
         } else empty end),
         (if $protocols == 16 or $protocols == 17 then {
           id: (if $protocols == 16 then 27 else 29 end),
@@ -410,13 +416,13 @@ dockerSetupGenerateSpec() {
           reality: {server_name: $sni, target_host: $target, target_port: $targetPort,
             private_key: $privateKey, public_key: $publicKey, short_id: $shortId}
         } else empty end)]},
-        tls: (if $protocols == 2 or $protocols == 3 or $protocols == 6 or $protocols == 7 or $protocols == 8 or $protocols == 10 or $protocols == 11 or $protocols == 12 or $protocols == 13 or $protocols == 14 or $protocols == 15 or $protocols == 16 or $protocols == 17 then
+        tls: (if ([2,3,6,7,8,10,11,12,13,14,15,16,17,18] | index($protocols)) != null then
           {domain: $domain} + (if $http01 then {http01:true} else {} end) else null end),
         subscription: {enabled: $subscription, token: $token}, host_integrations: []} |
       if $currentSchema[0]["x-padm-site-content"] == true and
         $releaseSchema[0]["x-padm-site-content"] == true and
         any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or
-          .id == 25 or .id == 27 or .id == 29)
+          .id == 25 or .id == 27 or .id == 29 or .id == 32)
       then .site = {mode:"default"} else . end
     ' >"${output}" || return 1
     rm -f -- "${inputsFile}" || return 1
@@ -785,9 +791,10 @@ dockerSetupCommand() {
         menuItem 10 'Trojan gRPC TLS'
         menuItem 11 'VLESS TLS Vision'
         menuItem 12 'Trojan TLS fallback'
+        menuItem 13 'VLESS XHTTP TLS + Nginx'
         menuReturnItem 0 '取消'
         menuClose
-        protocolOptions=(0 1 2 3 4 5 11 12 13 14 15 16 17)
+        protocolOptions=(0 1 2 3 4 5 11 12 13 14 15 16 17 18)
         ;;
     2|4)
         core=sing-box
@@ -828,8 +835,8 @@ dockerSetupCommand() {
     3) families='["ipv4","ipv6"]' ;;
     *) return "${PADM_DOCKER_RC_USAGE}" ;;
     esac
-    if [[ ( "${protocols}" != 2 && "${protocols}" != 6 && "${protocols}" != 7 && "${protocols}" != 8 && "${protocols}" != 9 && "${protocols}" != 10 && "${protocols}" != 11 && "${protocols}" != 12 && "${protocols}" != 13 && "${protocols}" != 14 && "${protocols}" != 15 && "${protocols}" != 16 && "${protocols}" != 17 ) || -n "${secondaryCore}" ]]; then
-        if [[ "${protocols}" != 2 && "${protocols}" != 6 && "${protocols}" != 7 && "${protocols}" != 8 && "${protocols}" != 9 && "${protocols}" != 10 && "${protocols}" != 11 && "${protocols}" != 12 && "${protocols}" != 13 && "${protocols}" != 14 && "${protocols}" != 15 && "${protocols}" != 16 && "${protocols}" != 17 ]]; then
+    if [[ "${protocols}" =~ ^[1345]$ || -n "${secondaryCore}" ]]; then
+        if [[ "${protocols}" =~ ^[1345]$ ]]; then
             dockerSetupRead realityPort '主核心 Reality 入口端口 [443]: ' 443 || return 0
         fi
         echoContent title '\n┌─ REALITY 目标站选择 ───────────────────────────────────────'
@@ -887,7 +894,7 @@ dockerSetupCommand() {
     if [[ "${protocols}" == 9 ]]; then
         dockerSetupRead wsPort "Shadowsocks TCP/UDP 入口端口 [${wsPort}]: " "${wsPort}" || return 0
     fi
-    if [[ "${protocols}" == 2 || "${protocols}" == 3 || "${protocols}" == 6 || "${protocols}" == 7 || "${protocols}" == 8 || "${protocols}" == 10 || "${protocols}" == 11 || "${protocols}" == 12 || "${protocols}" == 13 || "${protocols}" == 14 || "${protocols}" == 15 || "${protocols}" == 16 || "${protocols}" == 17 ]]; then
+    if [[ ! "${protocols}" =~ ^[1459]$ ]]; then
         [[ "${protocols}" != 3 ]] || wsPort=8443
         if [[ "${protocols}" == 6 ]]; then
             dockerSetupRead domain 'Hysteria2 TLS 域名（0 取消）: ' || return 0
@@ -905,6 +912,8 @@ dockerSetupCommand() {
             dockerSetupRead domain 'gRPC TLS 域名（0 取消）: ' || return 0
         elif [[ "${protocols}" == 16 || "${protocols}" == 17 ]]; then
             dockerSetupRead domain 'TCP TLS fallback 域名（0 取消）: ' || return 0
+        elif [[ "${protocols}" == 18 ]]; then
+            dockerSetupRead domain 'XHTTP TLS 域名（0 取消）: ' || return 0
         else
             dockerSetupRead domain 'WS TLS 域名（0 取消）: ' || return 0
         fi
@@ -947,6 +956,8 @@ dockerSetupCommand() {
             dockerSetupRead wsPort "gRPC TLS 入口端口 [${wsPort}]: " "${wsPort}" || return 0
         elif [[ "${protocols}" == 16 || "${protocols}" == 17 ]]; then
             dockerSetupRead wsPort "TCP TLS fallback 入口端口 [${wsPort}]: " "${wsPort}" || return 0
+        elif [[ "${protocols}" == 18 ]]; then
+            dockerSetupRead wsPort "XHTTP TLS 入口端口 [${wsPort}]: " "${wsPort}" || return 0
         elif [[ "${protocols}" == 10 ]]; then
             dockerSetupRead wsPort "TUIC UDP 入口端口 [${wsPort}]: " "${wsPort}" || return 0
             dockerSetupRead tuicCongestion '拥塞控制 [cubic/bbr/new_reno，默认 cubic]: ' cubic || return 0
@@ -996,7 +1007,7 @@ dockerSetupCommand() {
             printf 'HTTP-01 需要域名解析到本机且公网 80 可达；确认后临时使用宿主 80，冲突时不停止无关服务。\n'
             ;;
         5)
-            case "${protocols}" in 2|3|12|13|14|15|16|17) ;; *)
+            case "${protocols}" in 2|3|12|13|14|15|16|17|18) ;; *)
                 dockerError 'webroot 首配需要 Nginx TLS 协议，当前协议请选择 DNS-01 或 standalone'
                 return "${PADM_DOCKER_RC_USAGE}" ;;
             esac
@@ -1013,9 +1024,7 @@ dockerSetupCommand() {
             ;;
         *) return "${PADM_DOCKER_RC_USAGE}" ;;
         esac
-        if [[ "${protocols}" == 2 || "${protocols}" == 3 ||
-            "${protocols}" == 12 || "${protocols}" == 13 || "${protocols}" == 14 || "${protocols}" == 15 ||
-            "${protocols}" == 16 || "${protocols}" == 17 ]]; then
+        if [[ "${protocols}" =~ ^([23]|1[2-8])$ ]]; then
             dockerSetupRead answer '启用 HTTPS 订阅发布？[y/N]: ' n || return 0
             case "${answer}" in
             y|Y|yes|YES) subscription=true ;;
@@ -1031,8 +1040,8 @@ dockerSetupCommand() {
     [[ "${protocols}" != 3 || "${realityPort}" != "${wsPort}" ]] ||
         { dockerError 'Reality 和 WS TLS 不能使用同一入口端口'; return "${PADM_DOCKER_RC_CONFLICT}"; }
     if [[ -n "${secondaryCore}" ]] &&
-        { [[ "${protocols}" != 2 && "${protocols}" != 6 && "${protocols}" != 7 && "${protocols}" != 8 && "${protocols}" != 9 && "${protocols}" != 10 && "${protocols}" != 11 && "${protocols}" != 12 && "${protocols}" != 13 && "${protocols}" != 14 && "${protocols}" != 15 && "${protocols}" != 16 && "${protocols}" != 17 && "${secondaryPort}" == "${realityPort}" ]] ||
-          [[ ( "${protocols}" == 2 || "${protocols}" == 3 || "${protocols}" == 6 || "${protocols}" == 7 || "${protocols}" == 8 || "${protocols}" == 9 || "${protocols}" == 10 || "${protocols}" == 11 || "${protocols}" == 12 || "${protocols}" == 13 || "${protocols}" == 14 || "${protocols}" == 15 || "${protocols}" == 16 || "${protocols}" == 17 ) && "${secondaryPort}" == "${wsPort}" ]]; }; then
+        { [[ "${protocols}" =~ ^[1345]$ && "${secondaryPort}" == "${realityPort}" ]] ||
+          [[ ! "${protocols}" =~ ^[145]$ && "${secondaryPort}" == "${wsPort}" ]]; }; then
         dockerError '主副核心不能使用同一入口端口'
         return "${PADM_DOCKER_RC_CONFLICT}"
     fi
@@ -1041,7 +1050,7 @@ dockerSetupCommand() {
     menuLine "协议组合: ${protocols}"
     menuLine "服务器: ${server}"
     menuLine "地址族: ${families}"
-    [[ "${protocols}" == 2 || "${protocols}" == 6 || "${protocols}" == 7 || "${protocols}" == 8 || "${protocols}" == 9 || "${protocols}" == 10 || "${protocols}" == 11 || "${protocols}" == 12 || "${protocols}" == 13 || "${protocols}" == 14 || "${protocols}" == 15 || "${protocols}" == 16 || "${protocols}" == 17 ]] ||
+    [[ ! "${protocols}" =~ ^[1345]$ ]] ||
         menuLine "Reality: ${realityPort} -> ${target}:${targetPort}，SNI ${sni}"
     if [[ "${protocols}" == 2 || "${protocols}" == 3 ]]; then
         menuLine "WS TLS: ${domain}:${wsPort}，证书方式 ${tlsMode}，订阅 ${subscription}"
@@ -1057,6 +1066,8 @@ dockerSetupCommand() {
         menuLine "VLESS TLS Vision: ${server}:${wsPort}，TLS 域名 ${domain}，证书方式 ${tlsMode}，fallback HTTP/HTTP2 31300/31302"
     elif [[ "${protocols}" == 17 ]]; then
         menuLine "Trojan TLS fallback: ${server}:${wsPort}，TLS 域名 ${domain}，证书方式 ${tlsMode}，fallback HTTP/HTTP2 31300/31302"
+    elif [[ "${protocols}" == 18 ]]; then
+        menuLine "VLESS XHTTP TLS + Nginx: ${server}:${wsPort}，TLS 域名 ${domain}，证书方式 ${tlsMode}"
     elif [[ "${protocols}" == 6 ]]; then
         menuLine "Hysteria2: ${domain}:${wsPort}/udp，证书方式 ${tlsMode}，拥塞 ${hy2Mode}，服务端上行/下行 ${hy2Up}/${hy2Down} Mbps，混淆 ${hy2Obfs}"
     elif [[ "${protocols}" == 7 ]]; then
@@ -1070,8 +1081,7 @@ dockerSetupCommand() {
     elif [[ "${protocols}" == 11 ]]; then
         menuLine "Trojan direct: ${server}:${wsPort}/tcp，TLS 域名 ${domain}，证书方式 ${tlsMode}"
     fi
-    [[ "${protocols}" != 12 && "${protocols}" != 13 && "${protocols}" != 14 && "${protocols}" != 15 &&
-        "${protocols}" != 16 && "${protocols}" != 17 ]] ||
+    [[ ! "${protocols}" =~ ^1[2-8]$ ]] ||
         menuLine "HTTPS 订阅发布: ${subscription}"
     [[ -z "${secondaryCore}" ]] || menuLine "副核心: ${secondaryCore}，Reality 入口端口 ${secondaryPort}"
     menuLine '确认后将验证发布、生成账号参数并配置服务。'
@@ -1127,7 +1137,7 @@ dockerSetupCommand() {
             return "${PADM_DOCKER_RC_HOST}"
         dockerConfigurePortsAvailable "${candidate}/spec.json" || return "${PADM_DOCKER_RC_CONFLICT}"
     fi
-    if [[ "${protocols}" == 2 || "${protocols}" == 3 || "${protocols}" == 6 || "${protocols}" == 7 || "${protocols}" == 8 || "${protocols}" == 10 || "${protocols}" == 11 || "${protocols}" == 12 || "${protocols}" == 13 || "${protocols}" == 14 || "${protocols}" == 15 || "${protocols}" == 16 || "${protocols}" == 17 ]]; then
+    if [[ ! "${protocols}" =~ ^[1459]$ ]]; then
         dockerSetupStageCertificate "${candidate}" "${tlsMode}" "${domain}" "${cert}" "${key}" \
             "${email}" "${provider}" "${credentials}" || return "${PADM_DOCKER_RC_STATE}"
         dockerConfigureApply "${candidate}/spec.json" "${candidate}/tls" "${candidate}/acme" "${applyMode}" '' '' '' "${sharesSource}" || status=$?
@@ -1238,8 +1248,8 @@ dockerEditPreview() {
     jq -r '.core.protocols[] |
       "  入口 \(.listener_id // (.id | tostring))，核心 \(.core // "未迁移")，协议 \(.id): \(.server):\(.public_port) [\(.address_families | join(","))]"' \
         "${draft}" || return 1
-    jq -r '.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) |
-      (.websocket // .httpupgrade // .grpc_tls) as $transport |
+    jq -r '.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) |
+      (.websocket // .httpupgrade // .grpc_tls // .xhttp_front) as $transport |
       "    内部端口 \(.listener_id): Nginx TLS \($transport.tls_port) -> \(.core):\($transport.backend_port)"' \
         "${draft}" || return 1
     jq -r '.cdn_entries[]? | "  CDN 入口 \(.listener_id): \(.addresses | join(","))"' "${draft}"
@@ -1560,13 +1570,163 @@ dockerTunDiagnose() (
       $base + $observed + {container_id:$cid}'
 )
 
+dockerXhttpContainerHealth() {
+    local root=$1 ids id snapshot
+    local -a containers=()
+    # 漂移的编排可能引用外部编排文件，容器状态查询只接受本地独立正文。
+    jq -es 'length == 1 and (.[0] | (has("include") | not) and
+        all(.services[]; has("extends") | not))' "${root}/compose.json" >/dev/null || return 1
+    ids=$(DOCKER_COMPOSE_TIMEOUT=10 dockerComposeRun ps --all -q) || return 1
+    if [[ -z "${ids}" ]]; then
+        printf '{"xray":false,"nginx":false,"nginx-stream":false}\n'
+        return
+    fi
+    mapfile -t containers <<<"${ids}"
+    for id in "${containers[@]}"; do [[ "${id}" =~ ^[a-f0-9]{12,64}$ ]] || return 1; done
+    snapshot=$(timeout --foreground -k 2 10 docker container inspect "${containers[@]}") || return 1
+    jq -ce --arg root "${root}" --arg project "${PADM_DOCKER_PROJECT}" --arg ids "${ids}" '
+      def containers($name): [.[] | select(.Config.Labels["com.docker.compose.service"] == $name)];
+      def healthy($name): containers($name) |
+        if length == 0 then false
+        elif length != 1 then null
+        else .[0] |
+          if (.State.Running | type) != "boolean" then null
+          elif (.State.Running | not) or .State.Status != "running" or .State.Restarting == true then false
+          elif .State.Health == null then (if $name == "nginx" then true else null end)
+          else .State.Health.Status == "healthy" end
+        end;
+      ($ids | split("\n")) as $requested |
+      select(type == "array" and length == ($requested | length)) |
+      . as $containers |
+      select(all($requested[]; . as $id | any($containers[]; .Id | startswith($id))) and
+        all(.[]; .Config.Labels as $labels |
+          $labels["com.docker.compose.project"] == $project and
+          $labels["com.docker.compose.project.working_dir"] == $root and
+          $labels["com.docker.compose.project.config_files"] == ($root + "/compose.json"))) |
+      {xray:healthy("xray"),nginx:healthy("nginx"),"nginx-stream":healthy("nginx-stream")}
+    ' <<<"${snapshot}"
+}
+
+dockerXhttpConfigMatches() {
+    local spec=$1 root=$2 workspace=$3 path unsafe state
+    local xray="${root}/config/xray" nginx="${root}/config/nginx" expected="${workspace}/xray.json"
+    for path in compose.json deployment.json images.env config/xray/config.json config/xray/users.base \
+        config/sing-box/config.json; do
+        dockerTrafficSafePath "${root}" "${root}/${path}" &&
+            [[ ! -e "${root}/${path}" || -f "${root}/${path}" ]] || return 1
+    done
+    dockerManagedSpecMatchesDeployment "${spec}" "${root}/deployment.json" "${root}/images.env" || return 1
+    dockerGenerateImagesEnv "${spec}" "${workspace}/images.expected.env" "${root}" &&
+        LC_ALL=C sort "${root}/images.env" >"${workspace}/images.actual.sorted" &&
+        LC_ALL=C sort "${workspace}/images.expected.env" >"${workspace}/images.expected.sorted" &&
+        cmp -s -- "${workspace}/images.expected.sorted" "${workspace}/images.actual.sorted" || return 1
+
+    # Xray 会加载配置目录中的其他 JSON，不能仅比较主文件后报告一致。
+    [[ -f "${xray}/config.json" ]] &&
+        unsafe=$(find "${xray}" -mindepth 1 ! -path "${xray}/config.json" ! -path "${xray}/users.base" \
+            ! -path "${xray}/geo" ! -path "${xray}/geo/*" -print -quit) && [[ -z "${unsafe}" ]] &&
+        dockerGenerateXrayConfig "${spec}" "${expected}" || return 1
+    if [[ -f "${xray}/users.base" ]]; then
+        jq -en --slurpfile want "${expected}" --slurpfile have "${xray}/users.base" '$want == $have' >/dev/null &&
+            state=$(dockerTrafficReadState) &&
+            dockerTrafficRender xray "${expected}" "${state}" >"${workspace}/xray-runtime.json" || return 1
+        expected="${workspace}/xray-runtime.json"
+    else
+        [[ ! -e "${root}/data/traffic/state.json" && ! -L "${root}/data/traffic/state.json" ]] || return 1
+    fi
+    jq -en --slurpfile want "${expected}" --slurpfile have "${xray}/config.json" '$want == $have' >/dev/null || return 1
+
+    # 只重新生成并核对链路相关服务；编辑基线还会运行主控规划容器。
+    dockerGenerateCompose "${spec}" "${workspace}/compose.expected.json" "${root}" &&
+        jq -en --slurpfile want "${workspace}/compose.expected.json" --slurpfile have "${root}/compose.json" '
+          def comparable:
+            .services |= with_entries(select(.key == "xray" or .key == "nginx" or .key == "nginx-stream") |
+              .value.labels |= del(."io.padm.release"));
+          ($want | map(comparable)) == ($have | map(comparable))
+        ' >/dev/null || return 1
+    if jq -e '.services | has("nginx") or has("nginx-stream")' "${workspace}/compose.expected.json" >/dev/null; then
+        dockerTrafficSafePath "${root}" "${nginx}" && [[ -d "${nginx}" ]] &&
+            unsafe=$(find "${nginx}" ! -type f ! -type d -print -quit) && [[ -z "${unsafe}" ]] &&
+            mkdir -p -- "${workspace}/nginx" &&
+            dockerGenerateNginxConfig "${spec}" "${workspace}/nginx/default.conf" &&
+            dockerGenerateRealityStreamConfig "${spec}" "${workspace}/nginx/stream/reality.conf" &&
+            dockerGenerateRealityStreamMain "${spec}" "${workspace}/nginx/stream/host-main" &&
+            dockerNginxDirectoryMatches "${spec}" "${workspace}/nginx" "${nginx}" || return 1
+    fi
+}
+
+dockerXhttpDiagnose() (
+    local spec=$1 root=$2 workspace=$3 listener=$4 clientLog=$5 health='{}' configMatch=false entries
+    # 规格与部署均在持锁的私有快照中校验。基线漂移作为诊断字段返回。
+    if dockerXhttpConfigMatches "${workspace}/original.json" "${root}" "${workspace}" >/dev/null 2>&1; then
+        configMatch=true
+    fi
+    if dockerTrafficSafePath "${root}" "${root}/compose.json" &&
+        dockerTrafficSafePath "${root}" "${root}/deployment.json" &&
+        dockerTrafficSafePath "${root}" "${root}/images.env"; then
+        health=$(dockerXhttpContainerHealth "${root}" 2>/dev/null) || health='{}'
+    fi
+    entries=$(jq -ce --arg listener "${listener}" --argjson health "${health}" --argjson configMatch "${configMatch}" \
+        --rawfile clientLog <(printf '%s' "${clientLog}") '
+      . as $spec |
+      [.core.protocols[] | select(.core == "xray" and (.id == 2 or .id == 32)) |
+        select($listener == "" or $listener == .listener_id) |
+        .listener_id as $id |
+        (.xhttp.download != null or .xhttp.download_port != null) as $down |
+        ($spec.reality_stream.listener_id == $id) as $split |
+        # 连接地址与端口沿用分享链接解析顺序，CDN 仅替换地址。
+        ([$spec.cdn_entries[]? | select(.listener_id == $id) | .addresses][0]) as $cdn |
+        ([$spec.port_aliases[]? | select(.listener_id == $id and .share_default == true) | .public_port][0] //
+          if $split then 443 else .public_port end) as $port |
+        {listener_id:$id,protocol:.id,mode:.xhttp.mode,host:.xhttp.host,port:$port,
+          addresses:($cdn // [.server]),cdn_override:($cdn != null),xmux:.xhttp.xmux,
+          download_enabled:$down,
+          download_security:(.xhttp.download.security //
+            if $down then (if .id == 32 then "tls" else "reality" end) else null end),
+          download_alpn:(.xhttp.download.alpn[0] //
+            if .xhttp.download_port != null and .id == 32 then "h2" else null end),
+          xray_running:$health.xray,
+          nginx_running:(if $split and $spec.reality_stream.host_website.network_mode == "host" then $health["nginx-stream"]
+            elif .id == 32 or $split then $health.nginx else null end),
+          config_match:$configMatch,
+          extra_keys:(.xhttp | del(.host,.path,.mode,.download,.download_port) | keys |
+            if $down then . + ["downloadSettings"] | sort else . end),client_log:$clientLog}] |
+      select($listener == "" or length == 1)
+    ' "${spec}") || {
+        dockerError 'XHTTP 诊断只支持已有 Xray 协议 2 或 32 入口'
+        return "${PADM_DOCKER_RC_STATE}"
+    }
+    # 使用子进程加载原生共用报告逻辑，避免污染 Docker 菜单和清理状态。
+    # shellcheck source=/dev/null
+    source "${DOCKER_BUNDLE_SOURCE_ROOT}/shell/core/runtime.sh" || return "${PADM_DOCKER_RC_STATE}"
+    set -o pipefail
+    entries=$(printf '%s\n' "${entries}" | jq -c '.[]' | xhttpDiagnosticReport | jq -s '{entries:.}') ||
+        return "${PADM_DOCKER_RC_STATE}"
+    printf '%s\n' "${entries}"
+)
+
 dockerProtocolCommand() (
     local action=${1:-} listener= root workspace original normalized selected status targetAction=
     local selectedHost selectedPort selectedSni
+    local clientLog= logStatus=0
     local -a targetArgs=()
     [[ "$#" -gt 0 ]] && shift
     case "${action}" in
     list|stream-status|routing-status|port-alias-status|tproxy-status|redirect-status|tun-status|tun-diagnose) [[ "$#" -eq 0 ]] || return "${PADM_DOCKER_RC_USAGE}" ;;
+    xhttp-diagnose)
+        [[ "$#" -le 2 && "${1:-}" != --* ]] || return "${PADM_DOCKER_RC_USAGE}"
+        listener=${1:-}
+        if [[ "$#" -eq 2 ]]; then
+            [[ -n "${listener}" && "$2" == --client-log-stdin ]] || return "${PADM_DOCKER_RC_USAGE}"
+            # 先读取一行再取部署锁；日志不进入命令参数、磁盘或错误回显。
+            local LC_ALL=C
+            IFS= read -r -s -n 4097 -t 10 clientLog || logStatus=$?
+            if [[ "${logStatus}" -gt 1 || "${#clientLog}" -gt 4096 ]]; then
+                dockerError '客户端日志读取超时或单行超过 4096 字节'
+                return "${PADM_DOCKER_RC_USAGE}"
+            fi
+        fi
+        ;;
     links|cdn-status|xhttp-status|encryption-status|hy2-status|tuic-status|alpn-status|targets|check-target|target-status|select-target|block-current-target)
         [[ "$#" -le 1 && "${1:-}" != --* ]] || return "${PADM_DOCKER_RC_USAGE}"
         listener=${1:-}
@@ -1628,6 +1788,11 @@ dockerProtocolCommand() (
     normalized="${workspace}/normalized.json"
     cp -- "${root}/config/spec.json" "${original}" &&
         chmod 0600 "${original}" || return "${PADM_DOCKER_RC_STATE}"
+    if [[ "${action}" == xhttp-diagnose ]]; then
+        dockerConfigureSpecMigrate "${original}" "${normalized}" || return "${PADM_DOCKER_RC_STATE}"
+        dockerXhttpDiagnose "${normalized}" "${root}" "${workspace}" "${listener}" "${clientLog}"
+        return $?
+    fi
     if [[ "${action}" == alpn-status ]]; then
         dockerManagedSpecMatchesDeployment "${original}" "${root}/deployment.json" "${root}/images.env" &&
             dockerFallbackAlpnStatus "${original}" "${workspace}" "${listener}" ||
@@ -1693,11 +1858,10 @@ dockerProtocolCommand() (
     fi
     if [[ "${action}" == xhttp-status ]]; then
         jq --arg listener "${listener}" '
-          [.core.protocols[] | select(.id == 2 and .core == "xray") |
+          [.core.protocols[] | select((.id == 2 or .id == 32) and .core == "xray") |
             select($listener == "" or .listener_id == $listener) |
             {listener_id,protocol:.id,path:.xhttp.path,host:.xhttp.host,mode:.xhttp.mode,
-             xmux:(.xhttp.xmux // {maxConcurrency:"16-32",
-               hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}),
+             xmux:.xhttp.xmux,
              explicit:(.xhttp | has("xmux")),
              xPaddingBytes:(.xhttp.xPaddingBytes // "100-1000"),
              padding_explicit:(.xhttp | has("xPaddingBytes")),
@@ -1721,7 +1885,7 @@ dockerProtocolCommand() (
           if $listener != "" and ($entries | length) == 0 then error("入口不支持 XHTTP 管理")
           else {entries:$entries} end
         ' "${normalized}" || {
-            dockerError 'XHTTP 管理只支持已有 v3 Xray 协议 2 入口'
+            dockerError 'XHTTP 管理只支持已有 v3 Xray 协议 2 或 32 入口'
             return "${PADM_DOCKER_RC_STATE}"
         }
         return 0
@@ -1729,7 +1893,7 @@ dockerProtocolCommand() (
     if [[ "${action}" == cdn-status ]]; then
         jq --arg listener "${listener}" '
           . as $request |
-          [.core.protocols[] | select(.id == 2 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) |
+          [.core.protocols[] | select(.id == 2 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) |
             select($listener == "" or .listener_id == $listener) |
             . as $entry |
             ([$request.cdn_entries[]? | select(.listener_id == $entry.listener_id)][0]) as $cdn |
@@ -1738,7 +1902,7 @@ dockerProtocolCommand() (
           if $listener != "" and ($entries | length) == 0 then error("入口不支持 CDN 地址覆盖")
           else {enabled:has("cdn_entries"),entries:$entries} end
         ' "${normalized}" || {
-            dockerError 'CDN 地址覆盖只支持已有协议 2/21/22/23/24/25 入口'
+            dockerError 'CDN 地址覆盖只支持已有协议 2/21/22/23/24/25/32 入口'
             return "${PADM_DOCKER_RC_STATE}"
         }
         return 0
@@ -1851,6 +2015,7 @@ dockerProtocolCommand() (
             elif .id == 25 then "Trojan gRPC TLS"
             elif .id == 27 then "VLESS TCP TLS Vision"
             elif .id == 29 then "Trojan TCP TLS fallback"
+            elif .id == 32 then "VLESS XHTTP TLS + Nginx"
             else "WS TLS" end)  \(.server | authority):\(.public_port)  [\(.address_families | join(","))]  \(.name)"' \
             "${normalized}"
         return $?
@@ -2018,7 +2183,7 @@ dockerEditEntryRemove() {
         (.reality_stream.listener_id != $key and .reality_stream.website_listener_id != $key)) and
       (all(.host_integrations[]; .type != "fail2ban") or
         all(.core.protocols[] | select(.listener_id == $key);
-          (.id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25) or
+          (.id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 32) or
           (.id == 21 and (.public_port as $port |
             all($spec.host_integrations[] | select(.type == "fail2ban");
               (.settings.ports | index($port)) == null)))))
@@ -2041,12 +2206,12 @@ dockerEditEntryRemove() {
         if .cdn_entries == [] then del(.cdn_entries) else . end
       else . end |
       if all(.core.protocols[]; .core != $primary) then error("主核心至少保留一个入口")
-      elif any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29) then .
+      elif any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32) then .
       elif any(.core.protocols[]; .id == 3 or .id == 4 or .id == 5 or .id == 28 or .id == 31)
       then .subscription.enabled = false
       else .tls = null | .subscription.enabled = false end |
       .core.secondary_type = ([.core.protocols[] | select(.core != $primary) | .core] | first // null) |
-      if any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)
+      if any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32)
       then . else
         del(.tls.http01) |
         if .site.mode == "static" and any(.core.protocols[]; .id == 3)
@@ -2064,7 +2229,10 @@ dockerEditEntryAdd() {
         --argjson targetProtocol "${targetProtocol}" --arg action "${action}" \
         --slurpfile ssCredentials "${8:-/dev/null}" --arg tlsDomain "${9:-}" --arg tlsMode "${10:-}" '
       def reality: . == 1 or . == 2 or . == 26;
-      def nginx: . == 21 or . == 22 or . == 23 or . == 24 or . == 25;
+      def nginx: . == 21 or . == 22 or . == 23 or . == 24 or . == 25 or . == 32;
+      def transport:
+        if . == 23 then "httpupgrade" elif . == 24 or . == 25 then "grpc_tls"
+        elif . == 32 then "xhttp_front" else "websocket" end;
       def available($start; $used):
         first(range($start; 65536) | . as $p | select(($used | index($p)) == null)) //
           error("没有空闲内部端口");
@@ -2126,6 +2294,9 @@ dockerEditEntryAdd() {
          elif $targetProtocol == 23 then {httpupgrade:{domain:$r.tls.domain,path:($newId+"path")}}
          elif $targetProtocol == 24 or $targetProtocol == 25 then
            {grpc_tls:{domain:$r.tls.domain,service_name:"grpc"}}
+         elif $targetProtocol == 32 then
+           {xhttp_front:{domain:$r.tls.domain},
+            xhttp:{path:("/" + $newId + "xhttp"),host:$r.tls.domain,mode:"auto"}}
          elif $targetProtocol == 27 or $targetProtocol == 29 then
            {fallback_tls:{domain:$r.tls.domain}}
          elif $targetProtocol == 30 then
@@ -2155,32 +2326,26 @@ dockerEditEntryAdd() {
        .listener_id = $newId | .core = $targetCore | .public_port = $port |
        # 核心内部监听与 Nginx 监听分别分配，复制和新增使用同一套冲突检查。
        if (.id | nginx) then
-         (if .id == 23 then "httpupgrade"
-          elif .id == 24 or .id == 25 then "grpc_tls" else "websocket" end) as $transport |
+         (.id | transport) as $transport |
          ([$r.core.protocols[] | select(.core == $targetCore) |
-           if .id == 21 or .id == 22 then .websocket.backend_port
-           elif .id == 23 then .httpupgrade.backend_port
-           elif .id == 24 or .id == 25 then .grpc_tls.backend_port else .public_port end] +
+           if (.id | nginx) then .[.id | transport].backend_port else .public_port end] +
           [$r.host_integrations[] | select(.type == "tproxy" or .type == "redirect") | .settings.port] +
           [if $targetCore == "xray" then 10085 else 10087 end]) as $used |
          .[$transport].backend_port = available(
            (if .id == 23 then 31306 elif .id == 24 then 31301
-            elif .id == 25 then 31304 else 31297 end); $used)
+            elif .id == 25 then 31304 elif .id == 32 then 31307 else 31297 end); $used)
        else . end |
        if (.id | nginx) or
          (($action == "protocol" and $targetProtocol != $source.id) and (.id == 27 or .id == 29)) then
          ([$r.core.protocols[] |
-           if .id == 21 or .id == 22 then .websocket.tls_port
-           elif .id == 23 then .httpupgrade.tls_port
-           elif .id == 24 or .id == 25 then .grpc_tls.tls_port
+           if (.id | nginx) then .[.id | transport].tls_port
            elif .id == 27 or .id == 29 then .fallback_tls.http_port, .fallback_tls.http2_port
            else empty end] + [8080]) as $used |
          if .id == 27 or .id == 29 then
            .fallback_tls.http_port = available(31300; $used) |
            .fallback_tls.http2_port = available(31302; $used + [.fallback_tls.http_port])
          else
-           (if .id == 23 then "httpupgrade"
-            elif .id == 24 or .id == 25 then "grpc_tls" else "websocket" end) as $transport |
+           (.id | transport) as $transport |
            .[$transport].tls_port = available(8443; $used)
          end
        else . end) as $new |
@@ -2273,8 +2438,8 @@ dockerEditFields() {
                 menuClose
                 dockerSetupRead coreChoice "目标核心 [1=Xray, 2=sing-box，空输入保留 ${sourceCore}，0=取消]: " "${defaultValue}" || return 3
                 case "${coreChoice}" in 1) targetCore=xray ;; 2) targetCore=sing-box ;; *) return 1 ;; esac
-                if [[ ( "${targetProtocol}" == 21 || "${targetProtocol}" == 22 || "${targetProtocol}" == 24 || "${targetProtocol}" == 25 || "${targetProtocol}" == 27 || "${targetProtocol}" == 29 || "${targetProtocol}" == 2 ) && "${targetCore}" != xray ]]; then
-                    dockerError 'WS TLS、gRPC TLS、TCP TLS fallback 和 Reality XHTTP 入口仅支持 Xray，不能复制到 sing-box'
+                if [[ "${targetProtocol}" =~ ^(2|21|22|24|25|27|29|32)$ && "${targetCore}" != xray ]]; then
+                    dockerError '所选入口仅支持 Xray，不能复制到 sing-box'
                     return 1
                 fi
                 if [[ "${targetProtocol}" == 3 && "${targetCore}" != sing-box ]]; then
@@ -2334,15 +2499,24 @@ dockerEditFields() {
                 else return 1; fi
                 ;;
             12)
-                if [[ "${protocol}" == 2 ]]; then
+                if [[ "${protocol}" == 2 || "${protocol}" == 32 ]]; then
                     echoContent title '\n┌─ XHTTP 参数 ───────────────────────────────────────'
                     menuItem 1 '路径'
-                    menuItem 2 'Host'
+                    if [[ "${protocol}" == 32 ]]; then
+                        menuLine 'Host 跟随受管证书域名，可通过 TLS 域名迁移修改。'
+                    else
+                        menuItem 2 'Host'
+                    fi
                     menuItem 3 '模式'
                     menuReturnItem 0 '取消'
                     menuClose
                     dockerSetupReadChoice value '请选择 XHTTP 参数（0 或回车取消）: ' || return 3
-                    case "${value}" in 1) field=xhttp.path ;; 2) field=xhttp.host ;; 3) field=xhttp.mode ;; *) return 1 ;; esac
+                    case "${value}" in
+                    1) field=xhttp.path ;;
+                    2) [[ "${protocol}" != 32 ]] || return 1; field=xhttp.host ;;
+                    3) field=xhttp.mode ;;
+                    *) return 1 ;;
+                    esac
                 elif [[ "${protocol}" == 26 ]]; then
                     field=grpc.service_name
                 elif [[ "${protocol}" == 24 || "${protocol}" == 25 ]]; then
@@ -2520,7 +2694,7 @@ dockerEditTlsDomainChange() {
     local specFile=$1 domain=$2 target=$3
     dockerDomainIsValid "${domain}" || return 1
     jq --arg domain "${domain}" --arg tlsMode "${4:-}" '
-      ["websocket","httpupgrade","grpc_tls","hy2","anytls","naive",
+      ["websocket","httpupgrade","grpc_tls","xhttp_front","hy2","anytls","naive",
        "fallback_tls","trojan","tuic"] as $fields |
       .tls.domain as $old |
       if ($old | type) != "string" or $old == $domain or
@@ -2533,12 +2707,13 @@ dockerEditTlsDomainChange() {
           if any($fields[]; . as $kind | $entry | has($kind)) then
             reduce $fields[] as $kind (.;
               if has($kind) then .[$kind].domain = $domain else . end) |
+            if .id == 32 then .xhttp.host = $domain else . end |
             if .server == $old then .server = $domain else . end
           else . end)
       end |
       if $tlsMode == "5" then
         if any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or
-          .id == 24 or .id == 25 or .id == 27 or .id == 29)
+          .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32)
         then .tls.http01 = true else error("webroot 需要 Nginx TLS 协议") end
       else . end
     ' "${specFile}" >"${target}"
@@ -2601,7 +2776,7 @@ dockerEditCommand() {
             [[ "$#" -ge 4 && -n "$2" && "$2" != --* && -z "${entryAction}" &&
                 "$3" =~ ^[1-9][0-9]?$ && "$4" =~ ^[1-9][0-9]{0,4}$ &&
                 "$4" -le 65535 ]] || return "${PADM_DOCKER_RC_USAGE}"
-            case "$3" in 1|2|3|4|5|21|22|23|24|25|26|27|28|29|30|31) ;;
+            case "$3" in 1|2|3|4|5|21|22|23|24|25|26|27|28|29|30|31|32) ;;
                 *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
             entryAction=add entryListener=$2 entryProtocol=$3 entryPort=$4
             shift 4
@@ -3123,17 +3298,17 @@ dockerEditCommand() {
         --xhttp-preset)
             [[ "$#" -ge 3 && -n "$2" && "$2" != --* && -z "${xhttpAction}" ]] ||
                 return "${PADM_DOCKER_RC_USAGE}"
-            case "$3" in daily|compatible|stream|single) ;; *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
+            case "$3" in kernel|daily|compatible|stream|single) ;; *) return "${PADM_DOCKER_RC_USAGE}" ;; esac
             xhttpAction=preset xhttpListener=$2 xhttpPreset=$3
             shift 3
             ;;
-        --xhttp-xmux|--xhttp-concurrency)
+        --xhttp-xmux|--xhttp-concurrency|--xhttp-connections)
             xhttpArgCount=5
             [[ "$1" != --xhttp-concurrency ]] || xhttpArgCount=3
             [[ "$#" -ge "${xhttpArgCount}" && -n "$2" && "$2" != --* && -z "${xhttpAction}" ]] ||
                 return "${PADM_DOCKER_RC_USAGE}"
             xhttpValues=$(jq -cen --arg action "${1#--xhttp-}" \
-                --arg concurrency "$3" --arg requests "${4:-}" --arg seconds "${5:-}" '
+                --arg limit "$3" --arg requests "${4:-}" --arg seconds "${5:-}" '
               def value($min):
                 if test("^(0|[1-9][0-9]{0,9})\\z") then
                   tonumber | if . >= $min and . <= 2147483647 then . else error("范围越界") end
@@ -3142,8 +3317,9 @@ dockerEditCommand() {
                   if .[0] >= $min and .[0] <= .[1] and .[1] <= 2147483647
                   then $raw else error("范围越界或反转") end
                 else error("不是规范整数或范围") end;
-              {maxConcurrency:($concurrency | value(1))} +
-                (if $action == "xmux" then
+              (if $action == "connections" then {maxConnections:($limit | value(1))}
+               else {maxConcurrency:($limit | value(1))} end) +
+                (if $action != "concurrency" then
                   {hMaxRequestTimes:($requests | value(0)),hMaxReusableSecs:($seconds | value(0))}
                  else {} end)
             ' 2>/dev/null) || return "${PADM_DOCKER_RC_USAGE}"
@@ -3719,19 +3895,20 @@ dockerEditCommand() {
     if [[ -n "${internalListener}" ]]; then
         jq --arg listener "${internalListener}" --argjson backend "${internalBackend}" --argjson tls "${internalTls}" '
           [.core.protocols[] | select(.listener_id == $listener and
-            (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25))] as $selected |
+            (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32))] as $selected |
           if ($selected | length) != 1 or any(.host_integrations[]; .type == "fail2ban") then
             error("需要唯一受管 Nginx TLS 入口且无站点 Fail2ban")
           else
             .core.protocols |= map(if .listener_id == $listener then
               (if .id == 21 or .id == 22 then "websocket"
-               elif .id == 23 then "httpupgrade" else "grpc_tls" end) as $transport |
+               elif .id == 23 then "httpupgrade"
+               elif .id == 32 then "xhttp_front" else "grpc_tls" end) as $transport |
               .[$transport].backend_port = $backend | .[$transport].tls_port = $tls
             else . end)
           end
         ' "${draft}" >"${draft}.next" 2>/dev/null &&
             chmod 0600 "${draft}.next" && mv -f -- "${draft}.next" "${draft}" || {
-            dockerError '内部端口管理仅支持已有 WS/HTTPUpgrade/gRPC TLS 入口；带站点 Fail2ban 时需先停用防护'
+            dockerError '内部端口管理需要受管 Nginx TLS 入口；带站点 Fail2ban 时需先停用防护'
             return "${PADM_DOCKER_RC_STATE}"
         }
     fi
@@ -4038,13 +4215,14 @@ dockerEditCommand() {
             --arg preset "${xhttpPreset}" --argjson values "${xhttpValues}" --argjson padding "${xhttpPadding}" \
             --argjson noGrpc "${xhttpNoGrpc}" --argjson noSse "${xhttpNoSse}" --argjson limits "${xhttpLimits}" '
           if .schema_version != 3 or
-            ([.core.protocols[] | select(.listener_id == $listener and .id == 2 and .core == "xray")] | length) != 1
+            ([.core.protocols[] | select(.listener_id == $listener and (.id == 2 or .id == 32) and .core == "xray")] | length) != 1
           then error("入口不支持 XHTTP 管理")
           else .core.protocols |= map(if .listener_id == $listener then
             if $action == "clear" then del(.xhttp.xmux)
-            elif $action == "xmux" then .xhttp.xmux = $values
+            elif $action == "xmux" or $action == "connections" then .xhttp.xmux = $values
             elif $action == "concurrency" then
-              .xhttp.xmux = ((.xhttp.xmux // {hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}) + $values)
+              .xhttp.xmux = ((.xhttp.xmux // {hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}) |
+                del(.maxConnections) + $values)
             elif $action == "mode" or $action == "path-host" or $action == "advanced" or $action == "defaults"
               then .xhttp += $values
             elif $action == "padding" then .xhttp.xPaddingBytes = $padding
@@ -4063,20 +4241,22 @@ dockerEditCommand() {
             else
               .xhttp.mode = (if $preset == "compatible" then "packet-up"
                 elif $preset == "stream" then "stream-up" else "auto" end) |
-              .xhttp.xmux = {maxConcurrency:(if $preset == "single" then 1 else "16-32" end),
-                hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}
+              if $preset == "daily" or $preset == "single" then
+                .xhttp.xmux = {maxConcurrency:(if $preset == "single" then 1 else "16-32" end),
+                  hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}
+              else del(.xhttp.xmux) end
             end
           else . end) end
         ' "${draft}" >"${draft}.next" 2>/dev/null &&
             chmod 0600 "${draft}.next" && mv -f -- "${draft}.next" "${draft}" || {
-            dockerError 'XHTTP 管理只支持已有 v3 Xray 协议 2 入口，未提交配置'
+            dockerError 'XHTTP 管理只支持已有 v3 Xray 协议 2 或 32 入口，未提交配置'
             return "${PADM_DOCKER_RC_STATE}"
         }
     fi
     if [[ -n "${cdnAction}" ]]; then
         jq --arg listener "${cdnListener}" --arg action "${cdnAction}" --arg addresses "${cdnAddresses}" '
           if ([.core.protocols[] | select(.listener_id == $listener and
-            (.id == 2 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25))] | length) != 1 then
+            (.id == 2 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32))] | length) != 1 then
             error("入口不支持 CDN 地址覆盖")
           elif $action == "clear" then
             if has("cdn_entries") then
@@ -4089,7 +4269,7 @@ dockerEditCommand() {
           end
         ' "${draft}" >"${draft}.next" 2>/dev/null &&
             chmod 0600 "${draft}.next" && mv -f -- "${draft}.next" "${draft}" || {
-            dockerError 'CDN 地址覆盖只支持已有协议 2/21/22/23/24/25 入口，未提交配置'
+            dockerError 'CDN 地址覆盖只支持已有协议 2/21/22/23/24/25/32 入口，未提交配置'
             return "${PADM_DOCKER_RC_STATE}"
         }
     fi
@@ -4544,7 +4724,7 @@ dockerEditCommand() {
     fi
     if [[ -n "${http01}" ]]; then
         jq -e 'any(.core.protocols[];
-          .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)' \
+          .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32)' \
             "${normalized}" >/dev/null || {
             dockerError 'HTTP-01 入口管理需要已有受管 Nginx TLS 或 fallback 入口'
             return "${PADM_DOCKER_RC_STATE}"
@@ -4579,12 +4759,12 @@ dockerEditCommand() {
     jq -en --arg mode "${siteMode}" --slurpfile before "${normalized}" --slurpfile after "${draft}" '
       if $mode != "" or $before[0].site != $after[0].site then
         any($before[0].core.protocols[];
-          .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or
+          .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32 or
           (.id == 3 and .core == "sing-box" and
             ($mode == "static" or ($mode == "" and $after[0].site == null and
               all($after[0].core.protocols[];
                 .id != 3 and .id != 21 and .id != 22 and .id != 23 and .id != 24 and
-                .id != 25 and .id != 27 and .id != 29)))))
+                .id != 25 and .id != 27 and .id != 29 and .id != 32)))))
       else true end
     ' >/dev/null 2>&1 || {
         dockerError '站点管理需要已有 Nginx TLS/fallback 入口；Hysteria2 仅支持受管静态网页'
@@ -4649,7 +4829,7 @@ dockerEditCommand() {
     # 删除最后一个 Nginx 入口时只清理 HTTP-01 开关，不丢掉其它 TLS 入口的域名。
     jq --slurpfile before "${normalized}" 'if $before[0].tls.http01 == true and
       all(.core.protocols[];
-        .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 27 and .id != 29)
+        .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 27 and .id != 29 and .id != 32)
       then del(.tls.http01) else . end' "${draft}" >"${draft}.next" &&
         chmod 0600 "${draft}.next" && mv -f -- "${draft}.next" "${draft}" ||
         return "${PADM_DOCKER_RC_STATE}"
@@ -4972,7 +5152,7 @@ dockerEditCompatibilityValidate() {
       [$new.core.protocols[].listener_id] as $newIds |
       ($old.tls.http01 == $new.tls.http01 or
         all($new.core.protocols[];
-          .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 27 and .id != 29) or
+          .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 27 and .id != 29 and .id != 32) or
         ($old | del(.tls.http01)) == ($new | del(.tls.http01))) and
       # 保留共存绑定的原端口与地址族，关闭时恢复直连不能依赖已被改写的输入。
       ($old.reality_stream == null or
@@ -4984,11 +5164,12 @@ dockerEditCompatibilityValidate() {
        (if $internal_listener != "" then
         # 从原规格重算唯一结果，不放宽普通导入或其它入口的内部端口。
         ([$old.core.protocols[] | select(.listener_id == $internal_listener and
-          (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25))] | length) == 1 and
+          (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32))] | length) == 1 and
         all($old.host_integrations[]; .type != "fail2ban") and
         $new == ($old | .core.protocols |= map(if .listener_id == $internal_listener then
           (if .id == 21 or .id == 22 then "websocket"
-           elif .id == 23 then "httpupgrade" else "grpc_tls" end) as $transport |
+           elif .id == 23 then "httpupgrade"
+           elif .id == 32 then "xhttp_front" else "grpc_tls" end) as $transport |
           .[$transport].backend_port = ($internal_backend | tonumber) |
           .[$transport].tls_port = ($internal_tls | tonumber)
         else . end))
@@ -5055,7 +5236,7 @@ dockerEditCompatibilityValidate() {
                 .xhttp.scMaxEachPostBytes,.xhttp.scMinPostsIntervalMs,
                 .xhttp.scMaxBufferedPosts,.xhttp.scStreamUpServerSecs)
             elif $xhttp_action == "preset" then del(.xhttp.mode, .xhttp.xmux)
-            elif $xhttp_action == "concurrency" then del(.xhttp.xmux.maxConcurrency)
+            elif $xhttp_action == "concurrency" then del(.xhttp.xmux.maxConcurrency,.xhttp.xmux.maxConnections)
             elif $xhttp_action == "padding" or $xhttp_action == "padding-clear" then del(.xhttp.xPaddingBytes)
             elif $xhttp_action == "headers" or $xhttp_action == "headers-clear" then del(.xhttp.noGRPCHeader,.xhttp.noSSEHeader)
             elif $xhttp_action == "request-headers" or $xhttp_action == "request-headers-clear" then del(.xhttp.headers)
@@ -5158,7 +5339,10 @@ dockerEditCompatibilityValidate() {
         .accounts |= map(.listeners |= map(select(. as $id | ($newIds | index($id)) != null)))
         else . end | root | del(.port_aliases, .cdn_entries)) ==
         ($new | root | del(.port_aliases, .cdn_entries)) and
-      ($new.tls | del(.http01)) == (if any($new.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 3 or .id == 4 or .id == 5 or .id == 28 or .id == 31) then ($old.tls | del(.http01)) else null end) and
+      ($new.tls | del(.http01)) == (if any($new.core.protocols[];
+        .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or
+        .id == 3 or .id == 4 or .id == 5 or .id == 28 or .id == 31 or .id == 32)
+        then ($old.tls | del(.http01)) else null end) and
       all($new.core.protocols[];
         . as $entry | [$old.core.protocols[] | select(.listener_id == $entry.listener_id)] as $existing |
         if ($existing | length) == 1 then ($existing[0] | fixed) == ($entry | fixed)
@@ -5173,7 +5357,7 @@ dockerEditCompatibilityValidate() {
            ($entry.id == 30 and $entry.core == "sing-box") or
            ($entry.id == 31 and $entry.core == "sing-box") or
            ($entry.id == 23 and ($entry.core == "xray" or $entry.core == "sing-box")) or
-           (($entry.id == 21 or $entry.id == 22 or $entry.id == 24 or $entry.id == 25) and $entry.core == "xray")) and
+           (($entry.id == 21 or $entry.id == 22 or $entry.id == 24 or $entry.id == 25 or $entry.id == 32) and $entry.core == "xray")) and
           any($old.core.protocols[];
             .listener_id as $sourceId | any($new.core.protocols[]; .listener_id == $sourceId) and
             (if reality and ($entry | reality) then
@@ -5182,10 +5366,11 @@ dockerEditCompatibilityValidate() {
                 ((.xhttp // {}) | del(.path,.host,.mode,.download_port,.download)) ==
                   (($entry.xhttp // {}) | del(.path,.host,.mode)))
             else
-              (fixed | del(.listener_id, .core, .websocket.backend_port, .websocket.tls_port,
-                .httpupgrade.backend_port, .httpupgrade.tls_port, .grpc_tls.backend_port, .grpc_tls.tls_port)) ==
-              ($entry | fixed | del(.listener_id, .core, .websocket.backend_port, .websocket.tls_port,
-                .httpupgrade.backend_port, .httpupgrade.tls_port, .grpc_tls.backend_port, .grpc_tls.tls_port))
+              def copied: fixed | del(.listener_id, .core, .websocket.backend_port, .websocket.tls_port,
+                .httpupgrade.backend_port, .httpupgrade.tls_port, .grpc_tls.backend_port, .grpc_tls.tls_port,
+                .xhttp_front.backend_port, .xhttp_front.tls_port);
+              (copied | if .id == 32 then del(.xhttp.download_port,.xhttp.download) else . end) ==
+                ($entry | copied)
             end))
         end)
        end)

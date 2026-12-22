@@ -257,11 +257,196 @@ runInstallWorkflowRegression() (
         [[ -z "${customPort}" ]]
     )
 
+    (
+        # CDN 可以保留代理，且新入口须等旧核心释放端口后生效。
+        set -E
+        trap 'printf "原生 XHTTP TLS 安装回归失败：%s:%s\n" "${BASH_SOURCE[0]}" "${LINENO}" >&2' ERR
+        source "${PROJECT_ROOT}/shell/core/services.sh"
+        local root="${TMP_DIR}/native-xhttp-front"
+        local PADM_XRAY_CONF_DIR="${root}/xray" PADM_TLS_DIR="${root}/tls"
+        local nginxConfigPath="${root}/nginx/" nginxStaticPath="${root}/static"
+        local configPath="${PADM_XRAY_CONF_DIR}/" singBoxConfigPath=
+        local domain=edge.example.com currentHost= currentPath=entry customPath= currentPort= customPort= btDomain=
+        local currentInstallProtocolType= frontingType= coreInstallType=1
+        local selectCustomInstallType=,32, AUTO_PORT=8443 PADM_INSTALL_CLIENTS_PREPARED=true
+        local currentClients='[{"id":"11111111-1111-4111-8111-111111111111","email":"alice"},
+            {"id":"22222222-2222-4222-8222-222222222222","email":"bob"}]'
+        local xhttpConfig="${configPath}32_VLESS_XHTTP_TLS_inbounds.json"
+        local nginxConfig="${nginxConfigPath}alone.conf"
+        local events= SERVICE_ACTIONS= failedService=
+        mkdir -p "${PADM_XRAY_CONF_DIR}" "${PADM_TLS_DIR}" "${nginxConfigPath}" "${nginxStaticPath}"
+        installTools() { :; }
+        installTLS() { events+=$'tls\n'; }
+        allowPort() { events+="allow:$1"$'\n'; }
+        checkPortOpen() { return 61; }
+        nginxBlog() { :; }
+        nginx() { [[ "$1" != -v ]] || printf 'nginx version: nginx/1.26.3\n' >&2; }
+        installXray() { :; }
+        addXrayOutbound() { :; }
+        installSniffing() { :; }
+        initXrayConfig() { initXrayConfigApply "$@"; }
+        installXrayService() { :; }
+        installCronTLS() { :; }
+        handleSingBox() { events+="sing-box:$1"$'\n'; }
+        handleNginx() { events+="nginx:$1"$'\n'; }
+        runServiceAction() {
+            events+="$1:$2"$'\n'
+            [[ "$1" != "${failedService}" ]]
+        }
+        persistRealityEntryProfile() { :; }
+        checkGFWStatue() { :; }
+        cleanUp() { :; }
+        showAccounts() { events+=$'accounts\n'; }
+
+        AUTO_PORT=31308
+        regressionExpectStatus 1 prepareXrayInstallInputs
+        AUTO_PORT=8443
+        local oldUpgrade="${nginxConfigPath}sing_box_VMess_HTTPUpgrade.conf"
+        printf 'listen 8443 ssl;\n' >"${oldUpgrade}"
+        printf 'listen 8443 ssl;\n' >"${nginxConfigPath}subscribe.conf"
+        regressionExpectStatus 1 prepareXrayInstallInputs
+        rm -f -- "${nginxConfigPath}subscribe.conf"
+        prepareXrayInstallInputs
+        customXrayInstallApply
+        [[ ! -e "${oldUpgrade}" ]]
+        [[ "${events}" == $'allow:8443\ntls\nsing-box:stop\nxray:restart\nnginx:restart\naccounts\n' ]] || {
+            printf '原生 XHTTP TLS 安装服务顺序异常：%q\n' "${events}" >&2
+            return 1
+        }
+        grep -Fxq '    listen 8443 ssl;' "${nginxConfig}"
+        grep -Fxq '    http2 on;' "${nginxConfig}"
+        grep -Fxq '    location ^~ /entryxhttp/ {' "${nginxConfig}"
+        grep -Fxq '        grpc_pass grpc://127.0.0.1:31308;' "${nginxConfig}"
+        grep -Fxq '        grpc_set_header Host edge.example.com;' "${nginxConfig}"
+        grep -Fxq '        grpc_read_timeout 5d;' "${nginxConfig}"
+        (
+            # 使用回归镜像内的真实版本选择 HTTP/2 指令，并校验证书和整份配置。
+            unset -f nginx
+            command openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+                -subj "/CN=${domain}" -keyout "${PADM_TLS_DIR}/${domain}.key" -out "${PADM_TLS_DIR}/${domain}.crt"
+            printf 'pid %s/nginx.pid;\nerror_log stderr;\nevents {}\nhttp {\naccess_log off;\n' "${root}" >"${root}/test.conf"
+            renderXhttpTlsNginxConfig >>"${root}/test.conf"
+            printf '}\n' >>"${root}/test.conf"
+            nginx -t -p "${root}/" -c "${root}/test.conf"
+        )
+        jq -e '.inbounds[0] | .listen == "127.0.0.1" and .port == 31308 and
+            .settings.clients[0].email == "alice-VLESS_XHTTP_TLS" and
+            (.streamSettings | .network == "xhttp" and .security == "none" and .xhttpSettings.mode == "auto")' "${xhttpConfig}" >/dev/null
+        readInstallProtocolType
+        readConfigHostPathUUID
+        readCustomPort
+        [[ "${currentHost}" == edge.example.com && "${currentPort}" == 8443 && "${customPort}" == 8443 &&
+            "${currentPath}" == entry && "${currentUUID}" == 11111111-1111-4111-8111-111111111111 ]]
+        (
+            # 从菜单新增的默认入口转到 TLS 前端，刷新订阅时读取别名端口。
+            local refreshedPort= hysteriaPort= aliasFile="${configPath}02_dokodemodoor_inbounds_5443_default.json"
+            local directFile="${configPath}12_VLESS_XHTTP_inbounds.json"
+            readInstallType() { :; }
+            readSingBoxConfig() { :; }
+            reloadXrayProtocolCore() { :; }
+            refreshManagedProtocolSubscriptions() {
+                readConfigHostPathUUID || return 1
+                refreshedPort=${currentDefaultPort}
+            }
+            addCorePort <<< $'2\n5443\n5443\n0'
+            [[ "${refreshedPort}" == 5443 ]]
+            jq -e '.inbounds[0] | .port == 5443 and .settings.port == 8443' "${aliasFile}" >/dev/null
+            printf '%s\n' '{"inbounds":[{"port":9443}]}' >"${directFile}"
+            [[ "$(corePortForwardTarget)" == 8443 ]]
+            rm -- "${aliasFile}"
+            regressionExpectStatus 1 corePortForwardTarget
+            rm -- "${directFile}"
+        )
+        cp "${nginxConfig}" "${root}/original.conf"
+        sed -i '/http2 on;/d' "${nginxConfig}"
+        regressionExpectStatus 2 readConfigHostPathUUID
+        sed '/grpc_pass /i\    }\n    location /other/ {' "${root}/original.conf" >"${nginxConfig}"
+        regressionExpectStatus 2 readConfigHostPathUUID
+        regressionExpectStatus 1 corePortForwardTarget
+        cp "${root}/original.conf" "${nginxConfig}"
+        sed -i 's|location \^~ /entryxhttp/|location ^~ /wrongxhttp/|' "${nginxConfig}"
+        regressionExpectStatus 2 readConfigHostPathUUID
+        (
+            # 启动只能进入重装，旧配置需明确放弃复用。
+            local cronName= PADM_XHTTP_TLS_REINSTALL_REQUIRED=false menuMode= AUTO_REUSE_LAST=
+            local unrelatedReadInvalid=false
+            eval "$(awk '/^initScriptRuntime\(\)/,/^}/ { print } /^runMainMenu\(\)/,/^}/ { print }' "${PROJECT_ROOT}/install.sh")"
+            parseInstallArgs() { :; }
+            autoInstallValidateRequiredInputs() { :; }
+            initVar() { :; }
+            checkSystem() { :; }
+            checkCPUVendor() { :; }
+            readInstallType() { :; }
+            readCustomPort() { return 1; }
+            readSingBoxConfig() { [[ "${unrelatedReadInvalid}" == false ]]; }
+            checkRoot() { :; }
+            handleScriptCommand() { :; }
+            menu() { menuMode=${1:-}; }
+
+            unrelatedReadInvalid=true
+            regressionExpectStatus 1 initScriptRuntime fixture
+            unrelatedReadInvalid=false
+            cronName=InstallSubscription
+            regressionExpectStatus 1 initScriptRuntime fixture
+            cronName=RenewTLS
+            initScriptRuntime fixture
+            cronName=
+            initScriptRuntime fixture
+            [[ "${PADM_XHTTP_TLS_REINSTALL_REQUIRED}" == true ]]
+            runMainMenu fixture
+            [[ "${menuMode}" == install ]]
+            local nginxConfigPath="${root}/missing/"
+            regressionExpectStatus 2 readConfigHostPathUUID
+            initScriptRuntime fixture
+            [[ "${PADM_XHTTP_TLS_REINSTALL_REQUIRED}" == true ]]
+            regressionExpectStatus 1 readLastInstallationConfig <<< ''
+            readLastInstallationConfig <<< n
+            [[ "${PADM_INSTALL_RESET_HISTORY}" == true && -z "${lastInstallationConfig}" ]]
+            coreTemplateCollectInitialClients xray false true <<< y
+            jq -e --slurpfile original "${xhttpConfig}" \
+                'length == 2 and . == $original[0].inbounds[0].settings.clients' <<<"$(initXrayClients 32)" >/dev/null
+            local AUTO_INSTALL=true
+            regressionExpectStatus 1 readLastInstallationConfig
+            AUTO_REUSE_LAST=no
+            readLastInstallationConfig
+            [[ "${PADM_INSTALL_RESET_HISTORY}" == true && "$(jq length <<<"${currentClients}")" == 2 ]]
+        )
+
+        events=
+        failedService=xray
+        regressionExpectStatus 1 completeCoreInstall xray 11 12
+        [[ "${events}" == $'sing-box:stop\nxray:restart\n' ]]
+        events=
+        failedService=nginx
+        regressionExpectStatus 1 completeCoreInstall xray 11 12
+        [[ "${events}" == $'sing-box:stop\nxray:restart\nnginx:restart\n' ]]
+        events=
+        failedService=
+        local PADM_CORE_INSTALL_HAS_XHTTP_FRONT=true
+        selectCustomInstallType=,1,
+        (
+            # 原 Nginx 的端口检查在 Xray 模板生成期间即可通过。
+            local PADM_CORE_TEMPLATE_TRANSACTION_ACTIVE=true PADM_CORE_INSTALL_XHTTP_FRONT_PORT=8443
+            local realityPort=8443 oldFrontRunning=true AUTO_PORT=8443
+            nginxRunning() { [[ "${oldFrontRunning}" == true ]]; }
+            handleNginx() { [[ "$1" == stop ]] && oldFrontRunning=false; }
+            checkPort() { [[ "$1" == 8443 ]] && ! nginxRunning; }
+            realityStreamValidateState() { :; }
+            realityStreamSplitEnabled() { return 1; }
+            initXrayRealityPort
+        )
+        completeCoreInstall xray 11 12
+        [[ ! -e "${nginxConfig}" && "${events}" == $'sing-box:stop\nnginx:stop\nxray:restart\nnginx:refresh\naccounts\n' ]]
+    )
+
     # 菜单连续编号，中文逗号多选映射为协议 ID，旧的跳号输入原地纠错。
     exec {inputFd}< <(printf '999\n0,1\n21\n1，10\nnext-parent-action\n')
     selectCoreInstallProtocols xray <&"${inputFd}"
     [[ "${selectCustomInstallType}" == ",1,28," && "${errors}" == "3" ]]
-    [[ "${renderedIds}" == $'1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n0\n' ]]
+    [[ "${renderedIds}" == $'1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n0\n' ]] || {
+        printf 'Xray 协议菜单编号与预期不符：%q\n' "${renderedIds}" >&2
+        return 1
+    }
     read -r -u "${inputFd}" nextInput
     [[ "${nextInput}" == "next-parent-action" ]]
     exec {inputFd}<&-
@@ -3810,13 +3995,13 @@ runRuntimeAndRealityRegression() {
     grpcLink=$(serializeVlessRealityGrpcLink "uuid-a" "2001:db8::10" "8443" "www.microsoft.com" "pubkey" "pqv" "user-a")
     [[ "${grpcLink}" == "vless://uuid-a@[2001:db8::10]:8443?encryption=none&security=reality&pqv=pqv&type=grpc&sni=www.microsoft.com&fp=chrome&pbk=pubkey&sid=6ba85179e30d4fc2&path=grpc&serviceName=grpc#user-a" ]]
     xhttpLink=$(serializeVlessRealityXHTTPLink "uuid-a" "cdn.example.com" "443" "www.microsoft.com" "/xHTTP" "pubkey" "user-a")
-    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=www.microsoft.com&fp=chrome&path=/xHTTP&pbk=pubkey&sid=6ba85179e30d4fc2#user-a" ]]
+    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=www.microsoft.com&fp=chrome&path=/xHTTP&pbk=pubkey&sid=6ba85179e30d4fc2&support-x25519mlkem768=true#user-a" ]]
     xhttpLink=$(serializeVlessRealityXHTTPLink "uuid-a" "cdn.example.com" "443" "www.microsoft.com" "/custom" "pubkey" "user-a" none "front.example.com" "stream-one")
-    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=front.example.com&fp=chrome&path=/custom&mode=stream-one&pbk=pubkey&sid=6ba85179e30d4fc2#user-a" ]]
+    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=front.example.com&fp=chrome&path=/custom&mode=stream-one&pbk=pubkey&sid=6ba85179e30d4fc2&support-x25519mlkem768=true#user-a" ]]
     xhttpLink=$(serializeVlessRealityXHTTPLink "uuid-a" "cdn.example.com" "443" "www.microsoft.com" "/custom" "pubkey" "user-a" none "front.example.com" "stream-one" "pqv")
-    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&pqv=pqv&type=xhttp&sni=www.microsoft.com&host=front.example.com&fp=chrome&path=/custom&mode=stream-one&pbk=pubkey&sid=6ba85179e30d4fc2#user-a" ]]
+    [[ "${xhttpLink}" == "vless://uuid-a@cdn.example.com:443?encryption=none&security=reality&pqv=pqv&type=xhttp&sni=www.microsoft.com&host=front.example.com&fp=chrome&path=/custom&mode=stream-one&pbk=pubkey&sid=6ba85179e30d4fc2&support-x25519mlkem768=true#user-a" ]]
     xhttpLink=$(serializeVlessRealityXHTTPLink "uuid-a" "2001:db8::10" "443" "www.microsoft.com" "/xHTTP" "pubkey" "user-a")
-    [[ "${xhttpLink}" == "vless://uuid-a@[2001:db8::10]:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=www.microsoft.com&fp=chrome&path=/xHTTP&pbk=pubkey&sid=6ba85179e30d4fc2#user-a" ]]
+    [[ "${xhttpLink}" == "vless://uuid-a@[2001:db8::10]:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&host=www.microsoft.com&fp=chrome&path=/xHTTP&pbk=pubkey&sid=6ba85179e30d4fc2&support-x25519mlkem768=true#user-a" ]]
     realityEntryHost=
     currentHost=
     domain=2001:db8::30

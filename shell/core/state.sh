@@ -45,7 +45,10 @@ readAcmeTLS() {
 # 读取默认自定义端口
 readCustomPort() {
     customPort=
-    if [[ -n "${configPath}" && -n "${frontingType}" && -z "${realityStatus}" && "${coreInstallType}" == "1" ]]; then
+    if [[ "${coreInstallType}" == 1 ]] && protocolSelectionHasAny "${currentInstallProtocolType:-}" 32; then
+        validPortNumber "${currentPort:-}" || return 1
+        [[ "${currentPort}" == 443 ]] || customPort=${currentPort}
+    elif [[ -n "${configPath}" && -n "${frontingType}" && -z "${realityStatus}" && "${coreInstallType}" == "1" ]]; then
         local port=
         port=$(jq -r .inbounds[0].port "${configPath}${frontingType}.json") || return 1
         validPortNumber "${port}" || return 1
@@ -708,6 +711,9 @@ PADM_INSTALL_INPUT_VARIABLES=(
 resetLastInstallationConfigInputs() {
     local inputVariable
     for inputVariable in "${PADM_INSTALL_INPUT_VARIABLES[@]}"; do
+        if [[ "${1:-}" == keep-clients && ( "${inputVariable}" == currentClients || "${inputVariable}" == currentUUID ) ]]; then
+            continue
+        fi
         printf -v "${inputVariable}" '%s' ''
     done
 }
@@ -718,6 +724,24 @@ readLastInstallationConfig() {
     lastInstallationConfig=
     PADM_INSTALL_RESET_HISTORY=false
     [[ -n "${configPath:-}" ]] || return 0
+    if [[ "${PADM_XHTTP_TLS_REINSTALL_REQUIRED:-false}" == true ]]; then
+        if [[ -n "${AUTO_INSTALL:-}" ]]; then
+            lastInstallationConfigStatus=${AUTO_REUSE_LAST:-}
+        else
+            menuReadChoice reuse_last "旧 XHTTP TLS 前端配置无法复用，输入 n 重新填写，用户另行确认，回车取消：" lastInstallationConfigStatus true || return 1
+        fi
+        case "${lastInstallationConfigStatus}" in
+        n | N | no | NO | No | false | FALSE | False | 0)
+            resetLastInstallationConfigInputs keep-clients
+            PADM_INSTALL_RESET_HISTORY=true
+            return 0
+            ;;
+        *)
+            errorCard "重装需要明确放弃复用旧参数" "交互安装输入 n，自动安装传入 --reuse-last no"
+            return 1
+            ;;
+        esac
+    fi
     if [[ -z "${AUTO_INSTALL:-}" ]]; then
         showLastInstallationConfig || return 1
     fi
@@ -756,6 +780,38 @@ cdnStoredAddress() {
     if [[ -f "${addressFile}" ]]; then
         head -1 -- "${addressFile}"
     fi
+}
+
+readXhttpTlsEntry() {
+    local configFile=$1 xhttpTlsFront xhttpTlsIdentity xhttpTlsHost xhttpTlsPath xhttpTlsPublicPort
+    xhttpTlsIdentity=$(jq -er '
+        .inbounds[0] |
+        select(.listen == "127.0.0.1" and .port == 31308 and .protocol == "vless") |
+        .streamSettings |
+        select(.network == "xhttp" and .security == "none") |
+        [.xhttpSettings.host, .xhttpSettings.path] |
+        select(all(.[]; type == "string" and length > 0)) | @tsv
+    ' "${configFile}") || return 1
+    IFS=$'\t' read -r xhttpTlsHost xhttpTlsPath <<<"${xhttpTlsIdentity}"
+    padmIsValidHostName "${xhttpTlsHost}" || return 1
+    [[ "${xhttpTlsPath}" == /*xhttp/ ]] || return 1
+    local xhttpTlsPathPrefix=${xhttpTlsPath#/}
+    xhttpTlsPathPrefix=${xhttpTlsPathPrefix%xhttp/}
+    padmIsSafeRoutePathSegment "${xhttpTlsPathPrefix}" || return 1
+    # 前端损坏时仍可独立复用已校验的 Xray 账号。
+    currentClients=$(jq -ec '.inbounds[0].settings.clients | select(type == "array")' "${configFile}") || return 1
+    currentUUID=$(jq -r '.[0].id // empty' <<<"${currentClients}") || return 1
+    # 仅前置文件缺失或不一致返回 2，允许入口引导放弃复用后重装。
+    xhttpTlsFront=$(nginxConfigFilePath alone.conf) || return 1
+    [[ -e "${xhttpTlsFront}" || -L "${xhttpTlsFront}" ]] || return 2
+    [[ -f "${xhttpTlsFront}" && -r "${xhttpTlsFront}" ]] || return 1
+    isXhttpTlsNginxConfig || return 2
+    xhttpTlsPublicPort=$(readXhttpTlsNginxPort) || return 2
+    [[ "${xhttpTlsPublicPort}" != 31308 ]] || return 2
+    xhttpTlsNginxMatches "${xhttpTlsFront}" "${xhttpTlsPublicPort}" "${xhttpTlsHost}" "${xhttpTlsPath}" || return 2
+    currentPort=${xhttpTlsPublicPort}
+    currentHost=${xhttpTlsHost}
+    currentPath=${xhttpTlsPathPrefix}
 }
 
 # 检查文件目录以及path路径
@@ -819,6 +875,11 @@ readConfigHostPathUUID() {
             fi
             currentPath=$(jq -r .inbounds[0].streamSettings.xhttpSettings.path "${configPath}12_VLESS_XHTTP_inbounds.json" | awk -F "[/]" '{print $2}')
             currentPath=${currentPath%xHTTP}
+        fi
+        if currentProtocolHas 32; then
+            configFile=$(protocolConfigFile 32) || return 1
+            readXhttpTlsEntry "${configFile}" || return $?
+            currentDefaultPort=$(corePortSubscriptionPort "${currentPort}") || return 1
         fi
         # 回落前端没有用户时，从实际启用的协议读取，保留重装凭据。
         if ! jq -e 'type == "array" and length > 0' <<<"${currentClients:-[]}" >/dev/null 2>&1; then
@@ -926,7 +987,10 @@ readConfigHostPathUUID() {
         realityEntryHost=$(head -1 "${realityEntryHostPath}")
     fi
     currentCDNAddress=$(cdnStoredAddress) || return 1
-    currentCDNAddress=${currentCDNAddress:-${currentHost}}
+    # 未指定 CDN 时，协议 32 使用证书域名，协议 2 仍使用自己的 Reality 连接地址。
+    if ! protocolSelectionHasAny "${currentInstallProtocolType:-}" 32; then
+        currentCDNAddress=${currentCDNAddress:-${currentHost}}
+    fi
     if [[ -n "${currentClients}" ]]; then
         jq -e 'type == "array"' <<<"${currentClients}" >/dev/null 2>&1 || return 1
     fi

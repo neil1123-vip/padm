@@ -461,7 +461,8 @@ runDockerXhttpEditRegression() {
             xhttp-padding runDockerXhttpPaddingRegression \
             xhttp-headers runDockerXhttpHeadersRegression \
             xhttp-limits runDockerXhttpLimitsRegression \
-            xhttp-download runDockerXhttpDownloadRegression
+            xhttp-download runDockerXhttpDownloadRegression \
+            xhttp-front runDockerXhttpFrontRegression
 }
 
 runDockerXhttpPresetRegression() {
@@ -541,6 +542,16 @@ runDockerSetupTrojanRegression() {
 
 runDockerSetupHttpupgradeRegression() {
     PADM_DOCKER_SETUP_TRANSPORT_GROUP=httpupgrade runDockerSetupRegression transports
+}
+
+runDockerXhttpFrontRegression() {
+    bash -n "${PROJECT_ROOT}/docker/tests/xhttp-front.sh" &&
+        shellcheck --severity=error "${PROJECT_ROOT}/docker/tests/xhttp-front.sh" || return 1
+    bash "${PROJECT_ROOT}/docker/tests/xhttp-front.sh"
+}
+
+runDockerXhttpFrontRealRegression() {
+    python3 "${PROJECT_ROOT}/docker/tests/xhttp-front-real.py" "$@"
 }
 
 runDockerXhttpRealRegression() {
@@ -1417,6 +1428,9 @@ registerRegressionFunctionLeaf docker-xhttp-limits runDockerXhttpLimitsRegressio
 registerRegressionFunctionLeaf docker-xhttp-download runDockerXhttpDownloadRegression
 registerRegressionFunctionLeaf docker-xhttp-rollback runDockerXhttpRollbackRegression
 registerRegressionFunctionLeaf docker-xhttp-real runDockerXhttpRealRegression
+registerRegressionFunctionLeaf docker-xhttp-front runDockerXhttpFrontRegression
+registerRegressionFunctionLeaf docker-xhttp-front-real runDockerXhttpFrontRealRegression
+registerRegressionFunctionLeaf docker-xhttp-benchmark runDockerXhttpFrontRealRegression --benchmark
 registerRegressionFunctionLeaf docker-hy2-sites-real runDockerHy2SitesRealRegression
 registerRegressionFunctionLeaf docker-entry-port-alias-real runDockerEntryPortAliasRealRegression
 registerRegressionFunctionLeaf docker-routing-dns-hosts runDockerRoutingSocks5Regression

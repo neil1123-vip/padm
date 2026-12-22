@@ -446,7 +446,7 @@ showVlessRealityXHTTPAccounts() (
     set -o pipefail
     # VLESS Reality XHTTP
     if currentProtocolHas 2; then
-        subscribeSectionTitle "VLESS Reality XHTTP" "CDN推荐"
+        subscribeSectionTitle "VLESS Reality XHTTP" "Reality 直连"
 
         local path xhttpPort streamPublicPort xhttpEntryPort xrayConfigDir configFile
         xrayConfigDir="${configPath:-${PADM_XRAY_CONF_DIR:-/etc/padm/xray/conf}}"
@@ -479,6 +479,25 @@ showVlessRealityXHTTPAccounts() (
             done < <(echo "${currentCDNAddress}" | tr ',' '\n')
         done
     fi
+)
+
+showVlessXHTTPTlsAccounts() (
+    set -o pipefail
+    local configFile="${configPath%/}/32_VLESS_XHTTP_TLS_inbounds.json"
+    local -a addresses
+    padmIsValidHostName "${currentHost}" || return 1
+    IFS=, read -r -a addresses <<<"${currentCDNAddress:-${currentHost}}" || return 1
+    subscribeSectionTitle "VLESS XHTTP TLS" "Nginx HTTPS 前置"
+    jq -c '.inbounds[0].settings.clients | if type == "array" then .[] else error("invalid clients") end' "${configFile}" | while read -r user; do
+        local email accountId profile address count=''
+        profile=$(subscriptionAccountProfile "${user}") || return 1
+        IFS=$'\037' read -r email accountId _ _ _ _ <<<"${profile}"
+        for address in "${addresses[@]}"; do
+            subscribeAccountTitle "${email}${count}"
+            defaultBase64Code vlessXHTTPTls "${currentDefaultPort}" "${email}" "${accountId}" "${address}" "" "${email}${count}" || return 1
+            count=$((count + 1))
+        done
+    done
 )
 
 showAnyTlsAccounts() (

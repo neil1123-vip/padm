@@ -13,7 +13,8 @@
 | 目标 | 推荐协议 | 说明 |
 | --- | --- | --- |
 | 🧭 直连或自用 | `1` VLESS Reality Vision | 使用 Reality 目标站，可通过自有域名或服务器 IP 连接。 |
-| 🌐 CDN / 反代 | `2` VLESS Reality XHTTP | 由 Xray 提供 XHTTP 和 XMUX，客户端需支持 XHTTP。 |
+| 🌐 CDN / HTTPS 反代 | `32` VLESS XHTTP TLS | Nginx 处理受管 TLS 和 HTTP/2，再按路径转发给 Xray。 |
+| 🌐 直连 XHTTP | `2` VLESS Reality XHTTP | Xray 直接处理 Reality 握手和 XHTTP。 |
 | 📍 没有域名 | 无域名 Reality | 安装菜单的第 `3` 项，使用服务器 IP 或自定义入口。 |
 | 🛡️ TLS 指纹抗性 | `5` NaiveProxy | 使用 sing-box，需要真实域名和可信证书。 |
 | 📶 UDP、移动网络或弱网 | `3` Hysteria2 | 需要 UDP 直达本机，可按需启用端口跳跃。 |
@@ -27,14 +28,15 @@
 | ID | 能力 | 项目生成核心 | Nginx 模式 | UDP | CDN | 推荐场景 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `1` | VLESS Reality Vision | Xray / sing-box | `none` | 否 | 否 | 新手直连、有域名或无域名 Reality 首选。 |
-| `2` | VLESS Reality XHTTP | Xray | `none` | 否 | 条件支持 | 新建 CDN / 反代首选；XHTTP 在本项目中是 Xray-only。 |
+| `2` | VLESS Reality XHTTP | Xray | `none` | 否 | 条件支持 | 直连 Reality 与 XHTTP。 |
+| `32` | VLESS XHTTP TLS | Xray | `xhttp_front` | 否 | 支持 | TLS 在 Nginx 终止，XHTTP 转发到 Xray 内部端口。 |
 | `3` | Hysteria2 | sing-box | `none` | 是 | 否 | 移动网络、UDP、弱网和端口跳跃场景；节点流量不经过 CDN/Nginx。 |
 | `4` | AnyTLS | sing-box | `none` | 否 | 否 | 明确需要 sing-box AnyTLS 且客户端支持时选择。 |
 | `5` | NaiveProxy | sing-box | `none` | 否 | 否 | 明确需要 TLS 指纹抗性且有真实域名和可信证书时选择。 |
 
 ### 高级公网节点能力
 
-gRPC、WebSocket 和 HTTPUpgrade 仍可在自定义安装中选择，主要用于兼容和迁移。新建直连节点可优先选择 Reality Vision，CDN 或反代可优先选择 Reality XHTTP。
+gRPC、WebSocket 和 HTTPUpgrade 仍可在自定义安装中选择，主要用于兼容和迁移。使用终止 TLS 的 CDN 或 HTTPS 反代时，选择 VLESS XHTTP TLS。
 
 | ID | 能力 | 项目生成核心 | Nginx 模式 | 使用边界 |
 | --- | --- | --- | --- | --- |
@@ -65,7 +67,7 @@ gRPC、WebSocket 和 HTTPUpgrade 仍可在自定义安装中选择，主要用�
 | `none` | 核心直接监听公网并处理节点流量。 | Reality Vision、Reality XHTTP、Hysteria2、AnyTLS、NaiveProxy、Reality gRPC、Trojan direct、Shadowsocks、TUIC。 |
 | `http_front` | Nginx HTTP/1.1 反代，显式处理 `Upgrade` / `Connection`。 | WS / HTTPUpgrade 能力 `21..23`。 |
 | `grpc_front` | Nginx HTTP/2 + `grpc_pass` 反代。 | gRPC TLS 能力 `24..25`。 |
-| `xhttp_front` | 预留给显式 XHTTP TLS/CDN/反代能力；默认不套到 Reality XHTTP。 | 当前无默认公网节点使用。 |
+| `xhttp_front` | Nginx 终止 TLS，按专用路径通过明文 HTTP/2 转发到 Xray。 | VLESS XHTTP TLS。 |
 | `fallback_backend` | Xray fallback 后端，只允许 TCP+TLS 能力使用。 | `27`、`29`。 |
 | `acme_only` | Nginx 可服务证书申请或订阅发布，不代表节点流量经过 Nginx。 | 证书与订阅服务。 |
 
@@ -130,15 +132,46 @@ A 级目标列表每项显示三行，分别是目标、评级、PQC 和证书�
 
 ## XHTTP 与 CDN
 
-安装 VLESS Reality XHTTP（协议 ID `2`）后，从 `协议与入口 → XHTTP 管理` 调整传输参数。
+原生版进入 `安装与重装 → 5. 自定义安装 → Xray-core → 12. VLESS XHTTP TLS`。命令行使用协议 ID `32`（`--protocols 32`）。填写域名和公开端口，使用该域名的受管证书。Nginx 保留同域静态站点，通过 `grpc_pass` 将专用 XHTTP 路径转发到回环端口 `31308`。
+
+原生版的 HTTPS 订阅使用独立端口。协议 `32` 不能与传统 WS、gRPC、HTTPUpgrade 或 TCP TLS 入口混选。更改协议 `32` 的路径或 Host 需要重装，以同步 Nginx 和 Xray。前置配置丢失或不匹配时，按提示输入 `n` 重新填写参数，再单独确认复用已有用户。
+
+先用源站域名验证证书、HTTP/2 与订阅生成的 XHTTP 链接。接入 CDN 时，自行配置 DNS、边缘证书及回源，保留请求路径和受管域名的 Host/SNI。CDN 必须能转发所选模式的请求，且连接地址需支持订阅中的公开端口。CDN 转发能力以实际线路验证为准。
+
+安装 XHTTP 入口后，从 `协议与入口 → XHTTP 管理` 调整传输参数。协议 `32` 的客户端链接使用 `security=tls` 和 `alpn=h2`，主入口的 Host/SNI 使用受管证书域名。原生版同时安装 `2` 和 `32` 时，默认分别使用各自的连接地址。手动设置的 CDN 地址会同时应用到两个入口。
 
 | 层级 | 内容 |
 | --- | --- |
 | ✅ 普通设置 | 查看当前配置、选择场景预设、切换 `auto` / `packet-up` / `stream-up`。 |
 | 🧪 高级设置 | 调整 XMUX、path/host、首部开关和四项原生 packet/stream limits。 |
 | ⚠️ 实验功能 | 配置或关闭上下行分离 `downloadSettings`。 |
+| 链路诊断与客户端兼容性 | 原生菜单 `5`、Docker 菜单 `27`。核对入口配置、运行状态、预期模式和客户端拨号选择。 |
 
-日常及 CDN 场景的推荐值为 `mode=auto`、`xmux.maxConcurrency=16-32`、`hMaxRequestTimes=600-900`、`hMaxReusableSecs=1800-3000`。修改时先写入临时配置并用 Xray 校验，失败时回滚并显示日志路径。
+#### 如何核对实际拨号
+
+`auto` 是配置值。使用 Xray 客户端时，协议 `2` 的 REALITY 上行预计使用 `stream-one`，设置独立下行后预计使用 `stream-up`。协议 `32` 的 TLS 上行预计使用 `packet-up`。这两种受管入口的上行均预计使用 HTTP/2，独立下行的版本单独显示。
+
+原生版选择 `5`，按回车可只检查本机。要核对拨号选择，在客户端开启 Xray 的 `info` 日志，重新连接，粘贴一行包含 `XHTTP is dialing to` 的完整日志。Docker 版请使用[诊断命令](docker-guide.md#xhttp-链路诊断)。日志只表明客户端选择了哪种方式，握手和数据传输仍可能失败。
+
+诊断用当前订阅地址、默认分享端口和 Host 匹配上行。通过其他端口别名连接时可能无法匹配。使用独立下行时，还要在客户端核对 `XHTTP is downloading from` 中的目标端口和 HTTP 版本。若客户端转换链接后丢失 `extra`，请核对 XMUX、下行和高级参数，再实际测试上传与下载。
+
+原生版和 Docker 版使用相同的预设。应用预设会替换现有 XMUX 配置。只改连接复用时，在高级设置中单独调整 XMUX，保留当前传输模式。
+
+| 预设 | Docker 参数 | 上行 mode | 客户端 XMUX |
+| --- | --- | --- | --- |
+| 内核默认 | `kernel` | `auto` | 跟随内核 |
+| 日常均衡 | `daily` | `auto` | 每条连接并发 `16-32` |
+| CDN 兼容 | `compatible` | `packet-up` | 跟随内核 |
+| 流式上传 | `stream` | `stream-up` | 跟随内核 |
+| 每连接单请求测速 | `single` | `auto` | 每条连接并发 `1` |
+
+日常和测速预设的 `hMaxRequestTimes` 为 `600-900`，`hMaxReusableSecs` 为 `1800-3000`。自定义时，`maxConcurrency` 限制每条连接的并发量，`maxConnections` 限制底层连接数。两者互斥。选择跟随内核后，订阅省略 `xmux`。
+
+模式变更后请刷新订阅并重新连接。CDN 兼容预设只调整上行模式与复用参数，普通 HTTPS CDN 终止 TLS 时无法直接转发 Reality 握手。
+
+启用独立下行时，上下行入口必须转发到同一个 XHTTP 处理器，上行不能使用 `stream-one`。旧配置在下次保存 XHTTP 设置时把高级参数合并到 `extra`，同名参数以 `extra` 内的值为准。关闭独立下行后，这些参数会移回外层。
+
+通用链接通过 `extra` 传递 XMUX、填充、分包和独立下行配置。使用 Mihomo 时建议直接导入 Clash Meta YAML 订阅，尤其是 Reality 上行搭配 TLS 下行时，避免链接转换时丢失下行设置。
 
 XHTTP 在本项目中由 Xray 生成；sing-box 当前没有 XHTTP transport，因此不会输出 sing-box XHTTP 客户端配置。
 

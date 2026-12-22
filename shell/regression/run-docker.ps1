@@ -344,7 +344,8 @@ try {
         'docker-http-relay-published-real', 'docker-entry-port-alias-real', 'docker-port-hopping-target-real',
         'docker-port-hopping-change-real', 'docker-port-hopping-auto-real', 'docker-port-hopping-tuic-real',
         'docker-port-hopping-recovery-real', 'docker-port-hopping-share-real', 'docker-cdn-entries-real',
-        'docker-alpn-real', 'docker-xhttp-real', 'docker-hy2-sites-real', 'docker-fail2ban-real',
+        'docker-alpn-real', 'docker-xhttp-real', 'docker-xhttp-front-real', 'docker-xhttp-benchmark',
+        'docker-hy2-sites-real', 'docker-fail2ban-real',
         'docker-fail2ban-source-real', 'docker-control-fail2ban-real',
         'docker-tproxy-real', 'docker-redirect-real', 'docker-tun-real', 'docker-shadowsocks-real',
         'docker-subscription-publication-real', 'docker-subscription-site-real', 'docker-acme-recovery-real',
@@ -397,7 +398,7 @@ try {
     & $docker cp $snapshot "${container}:/snapshot.tar"
     if ($LASTEXITCODE -ne 0) { throw 'Source snapshot copy failed.' }
     if ($Selector -in @('docker-port-hopping-share-real', 'docker-vless-encryption-real',
-        'docker-vless-encryption-focused', 'docker-xhttp-real')) {
+        'docker-vless-encryption-focused', 'docker-xhttp-real', 'docker-xhttp-front-real')) {
         # 固定实际导入器版本，仅复制到本次容器，不更新共用工具镜像。
         $uriClientReference = 'metacubex/mihomo:v1.19.28@sha256:e6acd921addecfd59a8e2d38203f88356d635b54de6c0673db0e015139989312'
         $uriClientInfo = & $docker image inspect $uriClientReference
@@ -559,10 +560,17 @@ try {
                 ops = 'padm-local/padm-ops:control-4c4b'
                 curl = 'padm-local/padm-static-site-h3-client:20261012'
             }
-        } elseif ($Selector -in @('docker-http-relay-published-real', 'docker-xhttp-real')) {
+        } elseif ($Selector -in @('docker-http-relay-published-real', 'docker-xhttp-real', 'docker-xhttp-front-real', 'docker-xhttp-benchmark')) {
             $references = [ordered]@{
                 xray = 'padm-local/padm-xray:control-4c4b'
                 ops = 'padm-local/padm-ops:control-4c4b'
+            }
+            if ($Selector -in @('docker-xhttp-front-real', 'docker-xhttp-benchmark')) {
+                $references['nginx'] = 'padm-local/padm-nginx:control-4c4b'
+            }
+            if ($Selector -eq 'docker-xhttp-benchmark') {
+                # 与 v3.44.7 持续传输记录使用同一份 Xray 26.11.9。
+                $references['xray'] = 'ghcr.io/neil1123-vip/padm-xray@sha256:60167cebb872a0fed89ea8108e168d3ecf0dab0fff33ea982d97ed3a3d2244f2'
             }
         } elseif ($Selector -eq 'docker-entry-port-alias-real') {
             $references = [ordered]@{

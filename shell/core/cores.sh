@@ -1961,6 +1961,13 @@ runCoreInstall() {
     local tuicAlgorithm="${tuicAlgorithm:-}"
     local dnsAPIStatus dnsAPIType cfAPIToken cfZoneID aliKey aliSecret sslIPv6
     local AUTO_UUID="${AUTO_UUID:-}" AUTO_USER="${AUTO_USER:-}" AUTO_PORT="${AUTO_PORT:-}"
+    local PADM_CORE_INSTALL_HAS_XHTTP_FRONT=false PADM_CORE_INSTALL_XHTTP_FRONT_PORT=
+    if isXhttpTlsNginxConfig; then
+        if ! PADM_CORE_INSTALL_XHTTP_FRONT_PORT=$(readXhttpTlsNginxPort); then
+            [[ "${PADM_XHTTP_TLS_REINSTALL_REQUIRED:-false}" == true ]] || return 1
+        fi
+        PADM_CORE_INSTALL_HAS_XHTTP_FRONT=true
+    fi
     local -A previousInputs=()
     for inputVariable in "${PADM_INSTALL_INPUT_VARIABLES[@]}" lastInstallationConfig; do
         [[ ! -v "${inputVariable}" ]] || previousInputs["${inputVariable}"]=${!inputVariable}
@@ -2808,6 +2815,7 @@ CORE_CLIENT_NAME_SUFFIXES=(
     'VLESS_TCP/TLS_Vision'
     'VLESS_WS'
     'VLESS_Reality_XHTTP'
+    'VLESS_XHTTP_TLS'
     'Trojan_gRPC'
     'VMess_WS'
     'trojan_tcp'
@@ -2892,6 +2900,7 @@ initXrayClients() {
         appendSelectedCoreClient users "${type}" 21 '{id:$uuid,email:$email}' --arg uuid "${uuid}" --arg email "${email}-VLESS_WS" || return 1
         # VLESS XHTTP
         appendSelectedCoreClient users "${type}" 2 '{id:$uuid,email:$email}' --arg uuid "${uuid}" --arg email "${email}-VLESS_Reality_XHTTP" || return 1
+        appendSelectedCoreClient users "${type}" 32 '{id:$uuid,email:$email}' --arg uuid "${uuid}" --arg email "${email}-VLESS_XHTTP_TLS" || return 1
         # Trojan gRPC
         appendSelectedCoreClient users "${type}" 25 '{password:$password,email:$email}' --arg password "${uuid}" --arg email "${email}-Trojan_gRPC" || return 1
         # VMess WS
@@ -3028,6 +3037,17 @@ configureRealityDomainMode() {
 # 安装输入在事务外确认，取消时不备份或恢复服务。
 prepareCoreInstallInputs() {
     local core=$1 nextPath hysteria2Host
+    if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+        if [[ -n "${btDomain:-}" ]]; then
+            errorCard "VLESS XHTTP TLS 需要 PADM 管理 Nginx 的 HTTPS 入口"
+            return 1
+        fi
+        realityStreamValidateState || return 1
+        if realityStreamSplitEnabled; then
+            errorCard "请先关闭原生 Reality 443 共存，再安装 VLESS XHTTP TLS"
+            return 1
+        fi
+    fi
     readLastInstallationConfig || return 1
     if [[ -z "${selectCustomInstallType:-}" ]] || protocolSelectionNeedsPath "${selectCustomInstallType}"; then
         if [[ -n "${currentPath:-}" ]] && ! padmIsSafeRoutePathSegment "${currentPath}"; then
@@ -3100,13 +3120,32 @@ completeCoreInstall() {
     *) return 1 ;;
     esac
     coreInstallServiceAction "旧 ${oldCore} 服务停止失败，已取消核心切换" "${oldHandler}" stop || return 1
+    if [[ "${PADM_CORE_INSTALL_HAS_XHTTP_FRONT:-false}" == true ]]; then
+        # 新核心启动前先释放原来由 Nginx 持有的公网端口。
+        coreInstallServiceAction "旧 XHTTP TLS 前端停止失败，已取消入口切换" handleNginx stop || return 1
+        if ! protocolSelectionHasAny "${selectCustomInstallType:-}" 32 && isXhttpTlsNginxConfig; then
+            removeManagedFileIfPresent "$(nginxConfigFilePath alone.conf)" || return 1
+        fi
+    fi
     serviceQueueRestart "${core}"
-    if [[ -z "${selectCustomInstallType:-}" ]]; then
+    if [[ "${PADM_CORE_INSTALL_HAS_XHTTP_FRONT:-false}" == true ]] &&
+        ! protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+        serviceQueueRefresh nginx
+    elif [[ -z "${selectCustomInstallType:-}" ]]; then
         serviceQueueStart nginx
     elif [[ "${core}" == "sing-box" ]] && nginxRuntimeRequired; then
         serviceQueueRestart nginx
     fi
     serviceQueueApply || return 1
+    if protocolSelectionHasAny "${selectCustomInstallType:-}" 32; then
+        coreInstallServiceAction "Nginx XHTTP TLS 前端启用失败，已取消安装" runServiceAction nginx restart || return 1
+        if [[ "${PADM_CORE_INSTALL_TRANSACTION_ACTIVE:-}" == true ]] && ! coreStartupServiceEnabled nginx; then
+            coreSetStartupServiceEnabled nginx true || {
+                errorCard "Nginx 开机自启配置失败，已取消安装"
+                return 1
+            }
+        fi
+    fi
     if protocolSelectionHasAny "${selectCustomInstallType:-}" 1 2 26; then
         persistRealityEntryProfile || return 1
     fi
@@ -3172,7 +3211,7 @@ selectCoreInstallProtocols() {
         echoContent title "\n┌─ ${core} · 选择协议 ──────────────────────────────────"
         menuLine "输入协议编号，可用中英文逗号分隔多个编号"
         if [[ "${core}" == "xray" ]]; then
-            menuLine "直连可选 1，需要 XHTTP 时选 2"
+            menuLine "直连可选 Reality Vision 或 Reality XHTTP，HTTPS CDN 回源可选 VLESS XHTTP TLS"
         else
             menuLine "首次安装可选 1 或 2。XHTTP 需使用 Xray。"
         fi
@@ -3236,7 +3275,17 @@ customXrayInstallApply() {
     # check1Panel
     totalProgress=12
     installTools 1 || return 1
-    if [[ -n "${btDomain}" ]]; then
+    if protocolSelectionHasAny "${selectCustomInstallType}" 32; then
+        progressCard 2 "配置 XHTTP TLS 前端"
+        readInstallTLSPort || return 1
+        statusCard "XHTTP TLS 入口" "${domain}:${port}"
+        allowPort "${port}" || return 1
+        installTLS 3 || return 1
+        # 切换到 Xray 后，这个站点不会再有 sing-box 后端。
+        local oldNginxSite
+        oldNginxSite=$(nginxConfigFilePath sing_box_VMess_HTTPUpgrade.conf) || return 1
+        removeManagedFileIfPresent "${oldNginxSite}" || return 1
+    elif [[ -n "${btDomain:-}" ]]; then
         if protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
             skipTlsCertificateStatusCard "检测到宝塔面板/1Panel"
             customPortFunction || return 1
@@ -3257,14 +3306,16 @@ customXrayInstallApply() {
     if protocolSelectionNeedsPath "${selectCustomInstallType}"; then
         randomPathFunction 4 || return 1
     fi
-    if [[ -n "${btDomain}" ]] && protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
+    if [[ -n "${btDomain:-}" ]] && protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
         statusCard "跳过伪装网站" "检测到宝塔面板/1Panel"
     elif protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
         nginxBlog 6 || return 1
     fi
     if protocolSelectionNeedsLocalCertificate "${selectCustomInstallType}"; then
         updateRedirectNginxConf || return 1
-        coreInstallServiceAction "Nginx 服务启动失败，已取消 Xray 安装" handleNginx start || return 1
+        if ! protocolSelectionHasAny "${selectCustomInstallType}" 32; then
+            coreInstallServiceAction "Nginx 服务启动失败，已取消 Xray 安装" handleNginx start || return 1
+        fi
     fi
 
     # 安装 Xray

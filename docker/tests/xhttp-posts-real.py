@@ -64,18 +64,22 @@ def launch_mihomo(binary, config, prefix):
            + "?" + urllib.parse.urlencode(query) + "#observe")
     source = prefix.parent / "uri.txt"
     source.write_text(uri + "\n")
+    return launch_mihomo_provider(binary, source, config["inbounds"][0]["port"], prefix)
+
+
+def launch_mihomo_provider(binary, source, socks_port, prefix, *, env=None):
     projected = {
         "mode": "rule", "log-level": "debug", "ipv6": False,
         "proxy-providers": {"source": {"type": "file", "path": str(source),
             "health-check": {"enable": False}, "override": {"ip-version": "ipv4"}}},
         "proxy-groups": [{"name": "entry", "type": "select", "use": ["source"]}],
         "listeners": [{"name": "entry", "type": "socks", "listen": "127.0.0.1",
-                       "port": config["inbounds"][0]["port"], "proxy": "entry"}],
+                       "port": socks_port, "proxy": "entry"}],
         "rules": ["MATCH,REJECT"]}
     prefix.with_suffix(".json").write_text(json.dumps(projected, indent=2))
     log = prefix.with_suffix(".log").open("wb")
     process = subprocess.Popen([binary, "-d", str(prefix.parent), "-f", str(prefix.with_suffix(".json"))],
-                               stdout=log, stderr=log)
+                               stdout=log, stderr=log, env=env)
     return process, log
 
 
@@ -91,19 +95,26 @@ def ready(process, listen):
     raise AssertionError("监听没有就绪")
 
 
+def ready_mihomo(process, listen):
+    ready(process, listen)
+    # SOCKS 端口先于本地订阅加载就绪，等待节点进入代理组。
+    time.sleep(.5)
+
+
 def negative_checks(case, client_cancel=False, terminal_required=True):
     original = case / "decoded/tshark.pdml"
     report = json.loads((case / "case.json").read_text())
+    lifecycle = json.loads((case / "lifecycle.json").read_text()) if client_cancel else None
     rejected = []
 
-    def expect(name, mutate, cancel=client_cancel):
+    def expect(name, mutate, cancel=client_cancel, strict=terminal_required):
         tree = ET.parse(original)
         mutate(tree)
         path = case / ("negative-" + name + ".pdml")
         tree.write(path)
         try:
             decoded = observer["parse"](path, report["mode"], report["path"], report["port"],
-                                        client_cancel=cancel, terminal_required=terminal_required)
+                                        client_cancel=cancel, terminal_required=strict, lifecycle=lifecycle)
             verify_business(decoded, report, report["destination"])
         except (AssertionError, ValueError):
             rejected.append(name)
@@ -127,6 +138,46 @@ def negative_checks(case, client_cancel=False, terminal_required=True):
 
     expect("truncated", truncate)
     if client_cancel:
+        def must_reject(label, check, *args):
+            try:
+                check(*args)
+            except AssertionError:
+                rejected.append(label)
+            else:
+                raise AssertionError("负控未拒绝：" + label)
+
+        # 即使本次抓包没有 FIN，也独立验证同一结束帧在两个方向的不同约束。
+        tail = dict(frame_number=11, tcp_stream=0, http2_stream=1, direction="response",
+                    type=0, end_stream=True, data_bytes=0)
+        observer["check_client_fin"]([tail, dict(tail, type=8, end_stream=False)], 10, {(0, 1)})
+        for label, change in (("foreign-connection-after-fin", dict(tcp_stream=1)),
+                              ("foreign-stream-after-fin", dict(http2_stream=3)),
+                              ("request-after-fin", dict(direction="request")),
+                              ("body-after-fin", dict(data_bytes=1)),
+                              ("unfinished-data-after-fin", dict(end_stream=False))):
+            must_reject(label, observer["check_client_fin"], [dict(tail, **change)], 10, {(0, 1)})
+
+        # 同一包内仍须先结束响应，随后才允许 POST 的 NO_ERROR。
+        cancel = dict(frame_number=9, direction="request", http2_stream=3, time_epoch="3")
+        no_error = dict(tail, type=3, end_stream=False, reset_error="0")
+        check_post = observer["check_post_close"]
+        check_post(no_error, tail, [cancel, tail, no_error], cancel)
+        must_reject("early-no-error", check_post, no_error, tail, [cancel, no_error, tail], cancel)
+        bad = dict(no_error, reset_error="2")
+        must_reject("server-error", check_post, bad, tail, [cancel, tail, bad], cancel)
+
+        times = dict(business_complete_epoch=1, socks_shutdown_epoch=2, client_exited_epoch=5,
+                     server_stop_epoch=6, capture_stop_epoch=7)
+        rst = dict(direction="request", frame_number=12, time_epoch="4", data_bytes=0)
+        check_resets = observer["check_cancel_resets"]
+        check_resets([rst], [rst], [cancel, tail], cancel, times)
+        for label, change in (("early-reset", dict(time_epoch="1")),
+                              ("reset-before-cancel", dict(frame_number=8)),
+                              ("server-tcp-reset", dict(direction="response")),
+                              ("reset-with-data", dict(data_bytes=1))):
+            event = dict(rst, **change)
+            must_reject(label, check_resets, [event], [event], [cancel, tail], cancel, times)
+
         def terminal(tree, change):
             matched = False
             for packet in tree.getroot().findall("packet"):
@@ -171,6 +222,21 @@ def negative_checks(case, client_cancel=False, terminal_required=True):
             for index, packet in enumerate(root.findall("packet"), 1):
                 observer["fields"](packet, "frame.number")[0].set("show", str(index))
 
+        def missing_syn(tree):
+            for item in observer["fields"](tree.getroot(), "tcp.flags.syn"):
+                item.set("show", "False")
+
+        def conflicting_close(tree):
+            for packet in tree.getroot().findall("packet"):
+                if observer["one"](packet, "tcp.dstport") != str(report["port"]):
+                    continue
+                flags = [observer["fields"](packet, name)[0] for name in ("tcp.flags.fin", "tcp.flags.reset")]
+                if any(flag.get("show") in ("1", "True") for flag in flags):
+                    for flag in flags:
+                        flag.set("show", "True")
+                    return
+            raise AssertionError("缺少可变异的客户端关闭报文")
+
         def missing_cancel(tree):
             for item in observer["fields"](tree.getroot(), "http2.rst_stream.error"):
                 item.set("show", "0")
@@ -184,6 +250,8 @@ def negative_checks(case, client_cancel=False, terminal_required=True):
             expect("missing-client-fin", lambda tree: terminal(tree, remove_fin))
             expect("foreign-connection-fin", lambda tree: terminal(tree, wrong_connection))
             expect("server-fin", lambda tree: terminal(tree, wrong_direction))
+        expect("missing-client-syn", missing_syn)
+        expect("conflicting-fin-reset", conflicting_close)
         expect("missing-client-cancel", missing_cancel)
         expect("business-corrupt", body)
         expect("server-first-fin", lambda tree: server_fin(tree, "before-http2"))
@@ -195,8 +263,22 @@ def negative_checks(case, client_cancel=False, terminal_required=True):
         tree.write(path)
         try:
             decoded = observer["parse"](path, report["mode"], report["path"], report["port"],
-                                        client_cancel=True, terminal_required=terminal_required)
+                                        client_cancel=True, terminal_required=terminal_required, lifecycle=lifecycle)
             verify_business(decoded, report, report["destination"])
+            if not decoded["termination"]["client_fin"]:
+                expect("reset-is-not-fin", lambda tree: None, strict=True)
+
+                def change_reset(tree, change):
+                    packet = next(item for item in tree.getroot().findall("packet")
+                                  if observer["one"](item, "tcp.flags.reset") in ("1", "True"))
+                    change(packet)
+
+                def early_reset(packet):
+                    observer["fields"](packet, "frame.time_epoch")[0].set(
+                        "show", str(lifecycle["business_complete_epoch"]))
+
+                expect("server-reset", lambda tree: change_reset(tree, wrong_direction))
+                expect("reset-before-shutdown", lambda tree: change_reset(tree, early_reset))
         finally:
             path.unlink()
         expect("strict-end-stream", lambda tree: None, cancel=False)
@@ -365,10 +447,11 @@ def main():
                                    if client_kind == "mihomo" else
                                    launch(arguments.xray, client_config, case / "client"))
                     processes.append((client, log))
-                    ready(client, socks)
+                    (ready_mihomo if client_kind == "mihomo" else ready)(client, socks)
                     with transfer["connect"](("127.0.0.1", socks), echo.server_address) as connection:
                         proof = transfer["exchange"](connection, 1048576)
                         lifecycle["business_complete_epoch"] = time.time()
+                        lifecycle["socks_shutdown_epoch"] = time.time()
                         connection.shutdown(socket.SHUT_WR)
                         connection.settimeout(5)
                         assert connection.recv(1) == b"", "回显结束后有额外字节"
@@ -377,21 +460,26 @@ def main():
                 finally:
                     for process, log in reversed(processes):
                         if client_cancel and process is server:
-                            assert server.poll() is None, "客户端关闭期间服务端已退出"
+                            lifecycle["server_alive"] = server.poll() is None
                             lifecycle["server_stop_epoch"] = time.time()
                         if client_cancel and process is client:
+                            lifecycle["client_alive"] = client.poll() is None
                             lifecycle["client_stop_requested_epoch"] = time.time()
                         stop(process)
                         if client_cancel and process is client:
                             lifecycle["client_exited_epoch"] = time.time()
                         log.close()
                     if capture is not None:
-                        time.sleep(1)
+                        # 等待末尾 FIN 对应的内核抓包缓冲区交付，避免刚到超时边界就停止。
+                        time.sleep(2 if client_cancel else 1)
                         lifecycle["capture_stop_epoch"] = time.time()
                         capture.send_signal(signal.SIGINT)
                         capture.wait(timeout=5)
                     capture_log.close()
                     (case / "lifecycle.json").write_text(json.dumps(lifecycle, indent=2))
+                if client_cancel:
+                    assert lifecycle["client_alive"], "客户端在请求停止前已退出"
+                    assert lifecycle["server_alive"], "客户端关闭期间服务端已退出"
                 assert re.search(r"^0 packets dropped by kernel$", (case / "tcpdump.log").read_text(),
                                  re.M), "抓包丢包"
                 binding = {"security": security, "mode": mode, "port": public, "path": path,
@@ -406,26 +494,35 @@ def main():
                            "server_config_sha256": observer["sha"](case / "server.json"), **proof}
                 binding["lifecycle_sha256"] = observer["sha"](case / "lifecycle.json")
                 (case / "case.json").write_text(json.dumps(binding, indent=2))
-                # Mihomo 停止时的 TCP FIN 分段受进程退出时序影响；正向门禁以解密业务和生命周期为准。
+                # 本机取消例按实际 TCP 事件报告，不能将主动取消后的复位当作 FIN。
                 observed = observer["observe"](
                     pcap, keylog, public, mode, path, case / "decoded",
-                    client_cancel=client_cancel, terminal_required=not client_cancel)
+                    client_cancel=client_cancel, terminal_required=not client_cancel, lifecycle=lifecycle)
                 verify_business(observed, proof, echo.server_address)
                 if client_cancel:
-                    assert lifecycle["business_complete_epoch"] <= lifecycle[
-                        "client_stop_requested_epoch"] < lifecycle["server_stop_epoch"], (
+                    termination = observed["termination"]
+                    fin = termination["client_fin"]
+                    print("mihomo-cancel", termination["evidence"], "tcp-reset-frames",
+                          [r["frame_number"] for r in termination["tcp_resets"]], "post-no-error",
+                          [r["frame_number"] for r in termination["server_resets"]], flush=True)
+                    if fin:
+                        later = [(row["frame_number"], row["direction"], row["type"], row["data_bytes"])
+                                 for row in observed["frames"] if row["frame_number"] > fin["frame_number"]]
+                        print(f'client-fin={fin["frame_number"]} subsequent-h2={later}', flush=True)
+                    assert lifecycle["socks_shutdown_epoch"] <= lifecycle["socks_eof_epoch"] <= lifecycle[
+                        "client_stop_requested_epoch"] <= lifecycle["client_exited_epoch"] < lifecycle["server_stop_epoch"], (
                             "客户端停止不在业务完成与服务端停止之间")
                 if mode == "packet-up":
                     assert observed["post_count"] > 1
                 else:
                     assert max(row["body_bytes"] for row in observed["requests"]) > 16384
-                # 负控仍覆盖解密业务；终止分段不稳定时只跳过依赖 SYN/FIN 的变异。
+                # 变异测试不得将传输错误或缺失 CANCEL 误判为成功。
                 rejected = negative_checks(case, client_cancel, terminal_required=not client_cancel)
                 if security == "reality" and mode == "packet-up":
                     rejected.extend(negative_inputs(case, public))
                 proofs.append({"case": case.name, "post_count": observed["post_count"],
                                "post_body_bytes": observed["post_body_bytes"],
-                               "termination_policy": ("client-process-stop" if client_cancel
+                               "termination_policy": (observed["termination"]["evidence"] if client_cancel
                                                       else observed["termination_policy"]),
                                "tcp_connections": observed["tcp_connections"], "negative_checks": rejected})
                 print(json.dumps(proofs[-1]), flush=True)

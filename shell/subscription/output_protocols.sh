@@ -141,12 +141,85 @@ EOF
 
 }
 
+serializeMihomoXHTTPOptions() {
+    # Mihomo 下行默认沿用上行身份，普通 TLS 下行要显式清除 REALITY。
+    jq -r --arg security "${2:-reality}" '
+        def present: with_entries(select(.value != null));
+        def reuse:
+            ({"max-concurrency":.maxConcurrency,"max-connections":.maxConnections,
+             "c-max-reuse-times":.cMaxReuseTimes,"h-max-request-times":.hMaxRequestTimes,
+             "h-max-reusable-secs":.hMaxReusableSecs} | present | map_values(tostring)) +
+             ({"h-keep-alive-period":.hKeepAlivePeriod} | present);
+        def download:
+            {server:.address,port,tls:true,path:.xhttpSettings.path,host:.xhttpSettings.host} +
+            if .security == "tls" then
+                {servername:.tlsSettings.serverName,alpn:.tlsSettings.alpn} +
+                (if $security == "reality" then {"reality-opts":{"public-key":""}} else {} end)
+            else
+                {servername:.realitySettings.serverName,"reality-opts":(.realitySettings |
+                    {"public-key":.publicKey,"short-id":.shortId,"support-x25519mlkem768":true} | present)}
+            end | present;
+        ({"x-padding-bytes":.xPaddingBytes,"sc-max-each-post-bytes":.scMaxEachPostBytes,
+          "sc-min-posts-interval-ms":.scMinPostsIntervalMs} | present | map_values(tostring)) +
+        {"no-grpc-header":.noGRPCHeader,
+         "reuse-settings":(.xmux | if . != null then reuse else null end),
+         "download-settings":(.downloadSettings | if . != null then download else null end)} |
+        present | to_entries | map("\n      \(.key): \(.value | tojson)") | join("")
+    ' <<<"$1"
+}
+
+emitVlessXHTTPTlsSubscribeOutput() {
+    local port=$1 email=$2 id=$3 add=$4 user=$6
+    local configFile="${configPath%/}/32_VLESS_XHTTP_TLS_inbounds.json"
+    local values host path mode extra extraParam='' optionsYaml='' defaultLink serverYaml
+    validUuidValue "${id}" && padmIsValidHostName "${currentHost}" && subscribeOutputSafeHostValue "${add}" || return 1
+    values=$(jq -ser '
+        select(length == 1) | .[0].inbounds[0] |
+        select(.protocol == "vless" and .settings.decryption == "none") |
+        .streamSettings | select(.network == "xhttp" and (.security // "none") == "none") |
+        .xhttpSettings | [.host,.path,(.mode // "auto")] |
+        select(all(.[]; type == "string" and (test("[[:cntrl:]]") | not))) | join("\u001f")
+    ' "${configFile}") || return 1
+    IFS=$'\037' read -r host path mode <<<"${values}"
+    padmIsValidHostName "${host}" && [[ "${host,,}" == "${currentHost,,}" && "${path}" == /*/ ]] &&
+        subscribeOutputSafeRouteValue "${path}" || return 1
+    case "${mode}" in auto|packet-up|stream-up) ;; *) return 1 ;; esac
+    extra=$(xrayXHTTPExtra "${configFile}") && serverYaml=$(serializeYamlString "${add}") || return 1
+    if [[ -n "${extra}" ]]; then
+        extraParam=$(encodeUriUserInfoComponent "${extra}") &&
+            optionsYaml=$(serializeMihomoXHTTPOptions "${extra}" tls) || return 1
+    fi
+    printf -v defaultLink 'vless://%s@%s:%s?encryption=none&security=tls&type=xhttp&sni=%s&host=%s&fp=chrome&alpn=h2&path=%s&mode=%s%s#%s' \
+        "${id}" "$(formatUriAuthorityHost "${add}")" "${port}" "${currentHost}" "${host}" "${path}" "${mode}" "${extraParam:+&extra=${extraParam}}" "${email}"
+    subscribeOutputTitle "通用格式：VLESS XHTTP TLS"
+    showProtocolShareLink "${defaultLink}"
+    appendDefaultSubscribeLine "${user}" "${defaultLink}" || return 1
+    appendClashMetaSubscribeLines "${user}" <<EOF
+  - name: "${email}"
+    type: vless
+    server: ${serverYaml}
+    port: ${port}
+    uuid: ${id}
+    udp: true
+    tls: true
+    network: xhttp
+    client-fingerprint: chrome
+    alpn:
+      - h2
+    servername: ${currentHost}
+    xhttp-opts:
+      path: ${path}
+      host: ${host}
+      mode: ${mode}${optionsYaml}
+EOF
+}
+
 emitVlessXHTTPSubscribeOutput() {
     local port=$1 email=$2 id=$3 add=$4 path=$5 user=$6
     local xrayConfigDir=${configPath:-${PADM_XRAY_CONF_DIR:-/etc/padm/xray/conf}}
     local xhttpConfigFile=${PADM_VLESS_XHTTP_CONFIG_FILE:-${xrayConfigDir%/}/12_VLESS_XHTTP_inbounds.json}
     local vlessEncryption mihomoEncryption=
-    local defaultLink xhttpHost xhttpMode publicKeyYaml realityMldsa65Verify=
+    local defaultLink xhttpHost xhttpMode publicKeyYaml realityMldsa65Verify='' xhttpExtra='' xhttpOptionsYaml=''
     local realitySNI=${xrayVLESSRealityXHTTPSNI} publicKey=${currentRealityXHTTPPublicKey}
     if ! vlessEncryption=$(vlessEncryptionForConfig "${xhttpConfigFile}" 0); then
         errorCard "订阅输出生成失败" "VLESS Encryption 配置与状态不一致，请重新启用或关闭实验功能后重试"
@@ -156,6 +229,10 @@ emitVlessXHTTPSubscribeOutput() {
         mihomoEncryption=$(serializeYamlString "${vlessEncryption}") || return 1
     fi
     if [[ -f "${xhttpConfigFile}" ]]; then
+        xhttpExtra=$(xrayXHTTPExtra "${xhttpConfigFile}") || { errorCard "订阅输出生成失败" "XHTTP 高级配置读取失败"; return 1; }
+        if [[ -n "${xhttpExtra}" ]]; then
+            xhttpOptionsYaml=$(serializeMihomoXHTTPOptions "${xhttpExtra}") || return 1
+        fi
         realitySNI=$(jq -r --arg fallback "${realitySNI}" '.inbounds[0].streamSettings.realitySettings.serverNames[0] | if . == null then $fallback elif type == "string" and (any(explode[]; . < 32 or . == 127) | not) then . else error("invalid serverName") end' "${xhttpConfigFile}") || return 1
         publicKey=$(jq -r --arg fallback "${publicKey}" '.inbounds[0].streamSettings.realitySettings.publicKey | if . == null then $fallback elif type == "string" and (any(explode[]; . < 32 or . == 127) | not) then . else error("invalid publicKey") end' "${xhttpConfigFile}") || return 1
         realityMldsa65Verify=$(jq -r '.inbounds[0].streamSettings.realitySettings.mldsa65Verify | if . == null then empty elif type == "string" and (any(explode[]; . < 32 or . == 127) | not) then . else error("invalid mldsa65Verify") end' "${xhttpConfigFile}") || return 1
@@ -187,7 +264,7 @@ emitVlessXHTTPSubscribeOutput() {
         return 1
         ;;
     esac
-    defaultLink=$(serializeVlessRealityXHTTPLink "${id}" "${add}" "${port}" "${realitySNI}" "${path}" "${publicKey}" "${email}" "${vlessEncryption}" "${xhttpHost}" "${xhttpMode}" "${realityMldsa65Verify}") || return 1
+    defaultLink=$(serializeVlessRealityXHTTPLink "${id}" "${add}" "${port}" "${realitySNI}" "${path}" "${publicKey}" "${email}" "${vlessEncryption}" "${xhttpHost}" "${xhttpMode}" "${realityMldsa65Verify}" "${xhttpExtra}") || return 1
 
     subscribeOutputTitle "通用格式：VLESS Reality XHTTP Vision XMUX"
     showProtocolShareLink "${defaultLink}"
@@ -213,10 +290,11 @@ ${mihomoEncryption:+    encryption: ${mihomoEncryption}
     xhttp-opts:
       path: ${path}
       host: ${xhttpHostYaml}
-      mode: ${xhttpMode}
+      mode: ${xhttpMode}${xhttpOptionsYaml}
     reality-opts:
       public-key: ${publicKeyYaml}
       short-id: 6ba85179e30d4fc2
+      support-x25519mlkem768: true
 EOF
 
 }

@@ -122,7 +122,7 @@ dockerRenewalAccountCheck() {
               length == 1 and (.[0] |
               .schema_version == 3 and .tls.http01 == true and .tls.domain == $domain and
               any(.core.protocols[];
-                .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29))
+                .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32))
             ' "${root}/config/spec.json" >/dev/null 2>&1 || {
             dockerError 'webroot 自动续期需要当前 TLS 域名已显式启用受管 Nginx HTTP-01 入口'
             return 1

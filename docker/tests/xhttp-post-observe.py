@@ -28,8 +28,43 @@ def unique(headers, name):
     return values[0] if values else None
 
 
+def check_client_fin(frames, fin, streams):
+    # 客户端 FIN 只关闭发送方向。允许服务端在途的窗口更新和无正文结束帧。
+    for row in frames:
+        if row["frame_number"] <= fin:
+            continue
+        assert ((row["tcp_stream"], row["http2_stream"]) in streams and
+                row["direction"] == "response" and not row["data_bytes"] and
+                (row["type"] == 8 or (row["type"] in (0, 1) and row["end_stream"]))), (
+            f'客户端 FIN {fin} 后出现异常 HTTP/2 帧 {row["frame_number"]}：'
+            f'{row["direction"]} type={row["type"]} bytes={row["data_bytes"]}')
+
+
+def check_cancel_resets(resets, events, frames, cancel, lifecycle):
+    # 仅本机主动关闭 SOCKS 写端的取消测试可以记录复位。严格取证仍要求真实 FIN。
+    assert all(r["direction"] == "request" and not r["data_bytes"] for r in resets), "非客户端空载复位"
+    first = resets[0]["frame_number"]
+    assert max(row["frame_number"] for row in frames) < first, "业务或取消前发生复位"
+    assert not any(row["data_bytes"] and row["frame_number"] >= first for row in events), "复位后仍有载荷"
+    assert (lifecycle["business_complete_epoch"] <= lifecycle["socks_shutdown_epoch"] <=
+            float(cancel["time_epoch"]) <= float(resets[0]["time_epoch"]) <=
+            float(resets[-1]["time_epoch"]) <= lifecycle["client_exited_epoch"] <=
+            lifecycle["server_stop_epoch"] <= lifecycle["capture_stop_epoch"]), "复位与客户端取消时序不符"
+
+
+def check_post_close(row, post, frames, cancel):
+    # RFC 9113 §8.1：服务端完整响应后可用 NO_ERROR 结束未发送完的请求。
+    position = frames.index(row)
+    assert (row["direction"] == "response" and row["reset_error"] == "0" and
+            row["http2_stream"] == post["http2_stream"] and row["tcp_stream"] == post["tcp_stream"] and
+            position > frames.index(cancel)), "非下行取消后的 POST NO_ERROR"
+    assert any(frame["direction"] == "response" and frame["type"] in (0, 1) and frame["end_stream"] and
+               frame["http2_stream"] == row["http2_stream"] and frame["tcp_stream"] == row["tcp_stream"]
+               for frame in frames[:position]), "POST 响应结束前服务端已复位"
+
+
 def parse(pdml, mode, path, port, success=True, maxpost=16384, client_cancel=False,
-          terminal_required=True):
+          terminal_required=True, lifecycle=None):
     assert mode in ("packet-up", "stream-up") and path.startswith("/")
     assert not client_cancel or (success and mode == "stream-up"), "取消观察仅用于完整 stream-up 业务"
     base = path.rstrip("/") + "/"
@@ -169,35 +204,46 @@ def parse(pdml, mode, path, port, success=True, maxpost=16384, client_cancel=Fal
         events = [row for row in tcp_events if row["tcp_stream"] == tcp]
         starts = [row for row in events if row["direction"] == "request"
                   and row["syn"] and not row["ack"]]
+        assert starts and starts[0]["frame_number"] < min(row["frame_number"] for row in frames), (
+            "缺少业务前同连接的客户端 SYN")
         closes = [row for row in events if row["direction"] == "request" and row["fin"]]
-        if terminal_required or starts or closes:
-            assert starts and closes, "缺少同连接的客户端 SYN/FIN"
+        assert not any(row["reset"] for row in closes), "同一客户端报文不能同时作为 FIN 和 RST"
+        tcp_resets = [row for row in events if row["reset"]]
         close = closes[0] if closes else None
-        if close:
-            assert starts[0]["frame_number"] < min(row["frame_number"] for row in frames)
-            assert max(row["frame_number"] for row in frames) <= close["frame_number"], (
-                "FIN 早于 HTTP/2 结束")
-        resets = [row for row in frames if row["type"] == 3]
-        assert resets and all(row["direction"] == "request" and row["reset_error"] == "8"
+        resets = [row for row in frames if row["type"] == 3 and row["direction"] == "request"]
+        assert resets and all(row["reset_error"] == "8"
                               and row["tcp_stream"] == tcp for row in resets), "非客户端 CANCEL"
+        cancels = [row for row in resets if row["http2_stream"] == gets[0]["http2_stream"]]
+        assert len(cancels) == 1, "须有一次下行取消"
+        if lifecycle:
+            assert lifecycle["socks_shutdown_epoch"] <= float(cancels[0]["time_epoch"]) <= lifecycle[
+                "client_exited_epoch"], "下行取消不在主动关闭期间"
+        server_resets = [row for row in frames if row["type"] == 3 and row["direction"] == "response"]
+        if server_resets:
+            assert len(server_resets) == 1 and not terminal_required and lifecycle, "非客户端 CANCEL"
+            check_post_close(server_resets[0], posts[0], frames, cancels[0])
         first_cancel = min(row["frame_number"] for row in resets)
         # 转发链路可先收到服务端 FIN；关闭因果以客户端 CANCEL 为准。
         assert not any(row["direction"] == "response" and row["fin"]
                        and row["frame_number"] <= first_cancel
                        for row in events), "客户端 CANCEL 前服务端已发送 FIN"
         if close:
+            check_client_fin([row for row in frames if row not in server_resets], close["frame_number"],
+                             {(tcp, row["http2_stream"]) for row in requests})
             assert not any(row["reset"] and row["frame_number"] < close["frame_number"]
                            for row in events), "客户端 FIN 前发生 TCP 复位"
             assert not any(row["direction"] == "request" and row["data_bytes"]
                            and row["frame_number"] > close["frame_number"] for row in events), (
                 "FIN 后仍有上传")
-        assert any(row["http2_stream"] == gets[0]["http2_stream"] for row in resets), "缺少下行取消"
+        else:
+            assert not terminal_required and lifecycle and tcp_resets, "缺少同连接的客户端 FIN"
+            check_cancel_resets(tcp_resets, events, frames, cancels[0], lifecycle)
         assert first_cancel > max(
             row["frame_number"] for row in frames if row["data_bytes"]), "完整业务前已取消"
         assert gets[0]["request_end_stream"], "GET 请求不完整"
-        termination = {"kind": "client-cancel", "evidence": "tcp-fin" if close else "lifecycle",
-                       "client_syn": starts[0] if starts else None,
-                       "client_fin": close, "resets": resets}
+        termination = {"kind": "client-cancel", "evidence": "tcp-fin" if close else "tcp-reset-after-cancel",
+                       "client_syn": starts[0], "client_fin": close, "tcp_resets": tcp_resets,
+                       "server_resets": server_resets, "resets": resets}
     return {
         "schema": 1, "mode": mode, "success_expected": success,
         "termination_policy": "client-cancel" if client_cancel else "end-stream",
@@ -209,7 +255,7 @@ def parse(pdml, mode, path, port, success=True, maxpost=16384, client_cancel=Fal
 
 
 def observe(pcap, keylog, port, mode, path, output, success=True, maxpost=16384,
-            client_cancel=False, terminal_required=True):
+            client_cancel=False, terminal_required=True, lifecycle=None):
     pcap, keylog, output = Path(pcap), Path(keylog), Path(output)
     output.mkdir(parents=True, exist_ok=True)
     assert pcap.stat().st_size > 24, "空抓包"
@@ -233,7 +279,7 @@ def observe(pcap, keylog, port, mode, path, output, success=True, maxpost=16384,
     assert not re.search(r"cut short|truncat|malformed|decryption failed",
                          result.stderr.decode(errors="replace"), re.I), "tshark 拒绝不完整抓包"
     proof = parse(output / "tshark.pdml", mode, path, port, success, maxpost, client_cancel,
-                  terminal_required)
+                  terminal_required, lifecycle)
     proof.update(pcap_sha256=sha(pcap), keylog_sha256=sha(keylog),
                  pdml_sha256=sha(output / "tshark.pdml"),
                  observer_sha256=sha(__file__), port=port, base_path=path)

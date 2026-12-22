@@ -4058,7 +4058,8 @@ runCoreStartupSwitchRollbackRegression() (
     local release=debian selectCustomInstallType=",999," SERVICE_ACTIONS=
     local PADM_CORE_INSTALL_SERVICE_BACKUP_DIR= PADM_CORE_INSTALL_SERVICE_NAME=
     local PADM_CORE_TEMPLATE_TRANSACTION_ACTIVE=false
-    local -a modes=(success output-fail disable-fail restore-fail target-service-restore-fail)
+    local domain=install.example.com port=8443
+    local -a modes=(success output-fail cert-fail disable-fail restore-fail target-service-restore-fail)
     [[ "${1:-}" != signal ]] || modes=(INT TERM)
 
     coreTemplateConfigBackupCreate() {
@@ -4068,6 +4069,9 @@ runCoreStartupSwitchRollbackRegression() (
     checkLogBackupRestore() { padmRestoreManagedFileBackupManifest "$1"; }
     singBoxInstalled() { return 1; }
     nginxRuntimeRequired() { return 1; }
+    nginxRunning() { grep -qx true "${fixture}/nginx.running"; }
+    handleNginx() { startupSwitchService nginx "$1"; }
+    checkNginxConfig() { :; }
     xrayRunning() { grep -qx true "${fixture}/xray.running"; }
     singBoxRunning() { grep -qx true "${fixture}/sing-box.running"; }
     handleXray() { startupSwitchService xray "$1"; }
@@ -4095,7 +4099,7 @@ runCoreStartupSwitchRollbackRegression() (
         case "$1" in
         show)
             local service
-            for service in xray sing-box; do
+            for service in xray sing-box nginx; do
                 if grep -qx true "${fixture}/${service}.enabled"; then
                     printf '%s | default\n' "${service}"
                 fi
@@ -4106,6 +4110,20 @@ runCoreStartupSwitchRollbackRegression() (
         del) startupSwitchRegistration "$2" false ;;
         *) return 1 ;;
         esac
+    }
+    isXhttpTlsNginxConfig() { return 1; }
+    prepareCoreInstallInputs() { :; }
+    readInstallTLSPort() { :; }
+    allowPort() { :; }
+    installTools() {
+        # 模拟软件包先启动 Nginx，再由依赖安装阶段登记开机自启。
+        if ! coreStartupServiceEnabled nginx; then
+            startupSwitchService nginx start && bootStartup nginx
+        fi
+    }
+    installTLS() {
+        printf 'tls:cert-fail\n' >>"${fixture}/actions"
+        return 1
     }
     serviceQueueRestart() { :; }
     serviceQueueApply() { startupSwitchService "${core}" start; }
@@ -4141,6 +4159,7 @@ runCoreStartupSwitchRollbackRegression() (
             [[ "${core}" != sing-box ]] || oldCore=xray
             for enabled in true false; do
                 for mode in "${modes[@]}"; do
+                    [[ "${mode}" != cert-fail || "${core}" == xray ]] || continue
                     [[ "${enabled}" == true || ( "${mode}" != disable-fail && "${mode}" != restore-fail ) ]] || continue
                     fixture="${root}/${platform}-${core}-${enabled}-${mode}"
                     mkdir -p "${fixture}"
@@ -4150,10 +4169,30 @@ runCoreStartupSwitchRollbackRegression() (
                     printf true >"${fixture}/${oldCore}.running"
                     printf false >"${fixture}/${core}.enabled"
                     printf '%s\n' "${enabled}" >"${fixture}/${oldCore}.enabled"
+                    printf '%s\n' "${enabled}" >"${fixture}/nginx.enabled"
+                    printf '%s\n' "${enabled}" >"${fixture}/nginx.running"
+                    selectCustomInstallType=,999,
+                    if [[ "${core}" == xray && ( "${mode}" == success || "${mode}" == output-fail || "${mode}" == cert-fail ) ]]; then
+                        selectCustomInstallType=,32,
+                    fi
                     : >"${fixture}/actions"
                     : >"${fixture}/errors"
                     status=0
-                    ( coreSwitchConfigTransaction "${core}" completeCoreInstall "${core}" 5 6 ) >/dev/null 2>&1 || status=$?
+                    if [[ "${mode}" == cert-fail ]]; then
+                        ( runCoreInstall xray customXrayInstallApply ) >/dev/null 2>&1 || status=$?
+                        grep -qx 'tls:cert-fail' "${fixture}/actions"
+                        grep -qx "${enabled}" "${fixture}/nginx.running"
+                    else
+                        ( coreSwitchConfigTransaction "${core}" completeCoreInstall "${core}" 5 6 ) >/dev/null 2>&1 || status=$?
+                    fi
+                    if [[ "${selectCustomInstallType}" == ,32, ]]; then
+                        [[ "${enabled}" == true ]] || grep -qx 'startup:nginx:true' "${fixture}/actions"
+                        if [[ "${mode}" == success ]]; then
+                            grep -qx true "${fixture}/nginx.enabled"
+                        else
+                            grep -qx "${enabled}" "${fixture}/nginx.enabled"
+                        fi
+                    fi
                     if [[ "${mode}" == success ]]; then
                         [[ "${status}" == 0 && "$(<"${fixture}/${oldCore}.enabled")" == false &&
                             "$(<"${fixture}/${oldCore}.running")" == false && "$(<"${fixture}/${core}.running")" == true ]]
@@ -4162,7 +4201,7 @@ runCoreStartupSwitchRollbackRegression() (
                         case "${mode}" in
                         INT) [[ "${status}" == 130 ]] ;;
                         TERM) [[ "${status}" == 143 ]] ;;
-                        disable-fail) [[ "${status}" == 1 ]] ;;
+                        cert-fail | disable-fail) [[ "${status}" == 1 ]] ;;
                         *) [[ "${status}" == 7 ]] ;;
                         esac
                         [[ "$(<"${fixture}/xray.conf")" == old && "$(<"${fixture}/sing-box.conf")" == old &&
@@ -4180,7 +4219,7 @@ runCoreStartupSwitchRollbackRegression() (
                             ! grep -q '失败，已恢复旧配置' "${fixture}/errors"
                         else
                             [[ "$(<"${fixture}/${oldCore}.enabled")" == "${enabled}" ]]
-                            [[ "${enabled}" != true ]] || grep -qx "startup:${oldCore}:true" "${fixture}/actions"
+                            [[ "${enabled}" != true || "${mode}" == cert-fail ]] || grep -qx "startup:${oldCore}:true" "${fixture}/actions"
                         fi
                     fi
                 done

@@ -41,8 +41,10 @@ BOB=22222222-2222-4222-8222-222222222222
 DISABLED=33333333-3333-4333-8333-333333333333
 LEGACY="${TEST_ROOT}/legacy.json"
 SPEC="${TEST_ROOT}/accounts.json"
+FRONT_SPEC="${TEST_ROOT}/xhttp-front.json"
+FRONT_LEGACY="${TEST_ROOT}/xhttp-front-legacy.json"
 
-# 16 个支持协议共用原自用账号，新增账号使用不同的稳定 ID 和认证 UUID。
+# 主规格覆盖 16 个入口，协议 32 使用单独规格。新增账号的稳定 ID 和认证 UUID 不同。
 jq -n --arg self "${SELF}" --arg alice "${ALICE}" --arg bob "${BOB}" --arg disabled "${DISABLED}" '
   def entry($id):
     {id:$id, core:(if [3,4,5,30,31] | index($id) != null then "sing-box" else "xray" end),
@@ -92,12 +94,24 @@ jq -n --arg self "${SELF}" --arg alice "${ALICE}" --arg bob "${BOB}" --arg disab
         listeners:[$ids[] | "entry-"+tostring]}]}
 ' >"${SPEC}"
 jq 'del(.accounts)' "${SPEC}" >"${LEGACY}"
+jq '
+  .core.secondary_type = null |
+  .core.protocols |= map(select(.id == 21) |
+    .id = 32 | .listener_id = "entry-32" | .name = "protocol-32" | .public_port = 30032 |
+    .xhttp_front = (.websocket | del(.path)) |
+    .xhttp = {path:"/account-xhttp-front",host:.xhttp_front.domain,mode:"auto"} | del(.websocket)) |
+  .accounts |= map(select(.listeners | index("entry-21")) |
+    .listeners = ["entry-32"] | .shadowsocks_password = null)
+' "${SPEC}" >"${FRONT_SPEC}"
+jq 'del(.accounts)' "${FRONT_SPEC}" >"${FRONT_LEGACY}"
 dockerConfigureSpecValidate "${SPEC}" || fail '追加账号规格被拒绝'
 dockerConfigureSpecValidate "${LEGACY}" || fail '旧规格被拒绝'
-jq -e --slurpfile matrix "${PROJECT_ROOT}/docker/contracts/features.json" '
-  [.core.protocols[].id] | sort ==
+dockerConfigureSpecValidate "${FRONT_SPEC}" || fail 'XHTTP TLS 追加账号规格被拒绝'
+dockerConfigureSpecValidate "${FRONT_LEGACY}" || fail 'XHTTP TLS 自用规格被拒绝'
+jq -se --slurpfile matrix "${PROJECT_ROOT}/docker/contracts/features.json" '
+  [.[].core.protocols[].id] | sort ==
     ([$matrix[0].protocols[] | select(.status == "supported") | .id] | sort)
-' "${SPEC}" >/dev/null || fail '账号测试没有覆盖完整支持协议集合'
+' "${SPEC}" "${FRONT_SPEC}" >/dev/null || fail '账号测试没有覆盖完整支持协议集合'
 
 # 精确字段、边界、重复、悬空引用和自用身份碰撞均在真实入口拒绝。
 for mutation in \
@@ -200,6 +214,16 @@ for core in xray sing-box; do
     jq -e 'all(.. | objects; (has("padm_account") or has("padm_enabled") or has("padm_name")) | not)' \
         "${TEST_ROOT}/legacy-${core}.json" >/dev/null || fail '旧配置加入账号标记'
 done
+dockerGenerateXrayConfig "${FRONT_LEGACY}" "${TEST_ROOT}/xhttp-front-legacy-xray.json"
+dockerGenerateXrayConfig "${FRONT_SPEC}" "${TEST_ROOT}/xhttp-front-xray.json"
+assertRaw xray "${FRONT_SPEC}" xhttp-front xhttp-front-legacy
+dockerTrafficRender xray "${TEST_ROOT}/xhttp-front-xray.json" '{"schema_version":1,"accounts":{}}' |
+    jq -e --arg self "${SELF}" --slurpfile spec "${FRONT_SPEC}" '
+      [.inbounds[] | select(.tag == "entry-32" and .protocol == "vless" and .streamSettings.network == "xhttp")] |
+      length == 1 and (.[0].settings.clients |
+        map({id,email}) == ([{id:$self,email:$self}] +
+          [$spec[0].accounts[] | select(.enabled) | {id:.uuid,email:.id}]))
+    ' >/dev/null || fail 'XHTTP TLS 运行配置丢失启用账号或保留禁用账号'
 # 共享协议的另一个支持核心同样验证，不只验证每个协议的默认核心。
 jq '(.core.protocols[] | select(.id == 1 or .id == 23 or .id == 26 or .id == 28) | .core) = "sing-box"' \
     "${SPEC}" >"${TEST_ROOT}/alternate.json"
@@ -269,7 +293,8 @@ for line, (entry, account) in zip(lines, expected):
         assert query["sni"] == [entry["reality"]["server_name"]] and query["security"] == ["reality"], line
         assert query["type"] == [{1: "tcp", 2: "xhttp", 26: "grpc"}[protocol]], line
     elif protocol != 5 and protocol != 30:
-        tls = next(entry[key] for key in ("websocket", "grpc_tls", "fallback_tls", "trojan", "hy2", "anytls", "tuic")
+        tls = next(entry[key] for key in ("websocket", "grpc_tls", "fallback_tls", "trojan", "hy2", "anytls", "tuic",
+                                          "xhttp_front")
                    if key in entry)
         assert query["sni"] == [tls["domain"]], line
     if protocol == 21:
@@ -277,13 +302,18 @@ for line, (entry, account) in zip(lines, expected):
     elif protocol in (24, 25, 26):
         transport = entry.get("grpc_tls", entry.get("grpc"))
         assert query["serviceName"] == [transport["service_name"]] and query["type"] == ["grpc"], line
-    elif protocol == 2:
+    elif protocol in (2, 32):
         assert query["path"] == [entry["xhttp"]["path"]] and query["host"] == [entry["xhttp"]["host"]], line
+        if protocol == 32:
+            assert parsed.scheme == "vless" and query["security"] == ["tls"] and query["alpn"] == ["h2"], line
+            assert query["type"] == ["xhttp"] and query["mode"] == [entry["xhttp"]["mode"]], line
 PY
 }
 assertLinks "${LEGACY}"
 cp "${TEST_ROOT}/links" "${TEST_ROOT}/legacy-links"
 assertLinks "${SPEC}"
+assertLinks "${FRONT_LEGACY}"
+assertLinks "${FRONT_SPEC}"
 assertLinks "${TEST_ROOT}/alternate.json"
 assertLinks "${TEST_ROOT}/disabled.json"
 cmp -s "${TEST_ROOT}/links" "${TEST_ROOT}/legacy-links" || fail '全禁用分享改变原自用链接'

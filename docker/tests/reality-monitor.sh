@@ -284,6 +284,12 @@ JSON
       .address == "::1" and .id == "also-enabled" and (.streamSettings.xhttpSettings.extra |
       .xPaddingBytes == "100-200" and .downloadSettings.port == 24443 and .downloadSettings.address == "::1")
     ' >/dev/null || fail 'XHTTP 未保留下载设置或 IPv6 发布地址'
+    jq '(.core.protocols[] | select(.id == 2) | .xhttp) |= (del(.download_port) +
+      {download:{address:"cdn.example",port:443,security:"tls",server_name:"cdn.example",alpn:["h2"],
+        host:"upload.example",path:"/upload",mode:"auto"}})' "${spec}" >"${spec}.down"
+    dockerRealityMonitorClientDescriptor "${spec}.down" "${runtime}" xhttp xray | jq -e '
+      .streamSettings.xhttpSettings.extra.downloadSettings.xhttpSettings.xPaddingBytes == "100-200"
+    ' >/dev/null || fail '独立下行未继承入口填充'
     dockerRealityMonitorClientDescriptor "${spec}" "${runtime}" grpc sing-box | jq -e '
       .id == "enabled-grpc" and .port == 30443 and .streamSettings.grpcSettings.serviceName == "service"
     ' >/dev/null || fail 'gRPC 未采用运行账号或传输参数'

@@ -245,7 +245,13 @@ nginxRuntimeReasons() {
         streamConf=$(realityStreamSplitConfFile)
     fi
     [[ -n "${streamConf}" && -f "${streamConf}" ]] && printf '%s\n' "Reality 443 共存"
-    [[ -f "${configRoot%/}/alone.conf" ]] && printf '%s\n' "传统 TLS fallback"
+    if [[ -f "${configRoot%/}/alone.conf" ]]; then
+        if grep -Fxq '# PADM VLESS XHTTP TLS' "${configRoot%/}/alone.conf"; then
+            printf '%s\n' "VLESS XHTTP TLS 前端"
+        else
+            printf '%s\n' "传统 TLS fallback"
+        fi
+    fi
     [[ -f "${configRoot%/}/sing_box_VMess_HTTPUpgrade.conf" ]] && printf '%s\n' "sing-box HTTPUpgrade"
     [[ -f "${configRoot%/}/subscribe.conf" ]] && printf '%s\n' "订阅发布"
     [[ -f "${configRoot%/}/padm-control-wg.conf" ]] && printf '%s\n' "WireGuard 控制面"

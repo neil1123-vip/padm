@@ -99,7 +99,7 @@ dockerConfigureSpecValidate() {
             elif all(.core.protocols[];
               if type == "object" then (.id | type) == "number" else false end) then
               [.core.protocols[].id] as $ids | [
-                any($ids[]; . == 1 or . == 2 or . == 26),
+                any($ids[]; . == 1 or . == 2 or . == 26 or . == 32),
                 any($ids[]; . == 28), any($ids[]; . == 27 or . == 29),
                 any($ids[]; . == 3), any($ids[]; . == 4), any($ids[]; . == 5),
                 any($ids[]; . == 30), any($ids[]; . == 31),
@@ -252,7 +252,7 @@ dockerConfigureSpecValidate() {
               [$request.core.protocols[] | select(.listener_id == $id)] as $entries |
               ($entries | length) == 1 and
               ($entries[0].id == 2 or $entries[0].id == 21 or $entries[0].id == 22 or $entries[0].id == 23 or
-               $entries[0].id == 24 or $entries[0].id == 25)) and
+               $entries[0].id == 24 or $entries[0].id == 25 or $entries[0].id == 32)) and
             (.addresses | type == "array" and length >= 1 and length <= 16 and
               length == (unique | length) and
               all(.[]; hostname or routing_ipv4 or routing_ipv6))))
@@ -308,8 +308,8 @@ dockerConfigureSpecValidate() {
         all(.host_integrations[]; .type != "tun" and .type != "tproxy" and .type != "redirect") and
         (.relay.http.port as $port |
           all(.core.protocols[]; .public_port != $port and
-            (.websocket // .httpupgrade // .grpc_tls).backend_port != $port and
-            (.websocket // .httpupgrade // .grpc_tls).tls_port != $port and
+            (.websocket // .httpupgrade // .grpc_tls // .xhttp_front).backend_port != $port and
+            (.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port != $port and
             .fallback_tls.http_port != $port and .fallback_tls.http2_port != $port) and
           $port != 10085 and $port != 10087 and
           (.tls.http01 != true or $port != 80) and
@@ -413,7 +413,7 @@ dockerConfigureSpecValidate() {
         validationFilter+='
       (if has("site") then
         .schema_version == 3 and
-        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or
+        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29 or
           (.id == 3 and $request.site.mode == "static")) and
         (.site |
           if .mode == "default" or .mode == "static" then exact(["mode"])
@@ -486,8 +486,8 @@ dockerConfigureSpecValidate() {
               all(.core.protocols[]; .public_port != 15443 or .listener_id == $reality.listener_id)
              else true end) and
             # 同一 SNI 不得同时指向宿主站点和受管 TLS，避免悄悄绕过协议/订阅入口。
-            all(.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25);
-              ((.websocket // .httpupgrade // .grpc_tls).domain | ascii_downcase) as $domain |
+            all(.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32);
+              ((.websocket // .httpupgrade // .grpc_tls // .xhttp_front).domain | ascii_downcase) as $domain |
               ($request.reality_stream.host_website.domains | index($domain)) == null)
            else
             (.reality_stream | exact(["listener_id", "website_listener_id"]) and
@@ -540,7 +540,17 @@ dockerConfigureSpecValidate() {
     # 协议分支只拼接固定原文；未知 ID 仍进入 else false，畸形输入保留全部分支。
     if [[ "${hasReality}" == true ]]; then
         validationFilter+="${protocolPrefix}"'
-        .id == 1 or .id == 2 or .id == 26 then
+        .id == 1 or .id == 2 or .id == 26 or .id == 32 then
+          (if .id == 32 then
+            $request.schema_version == 3 and
+            exact(["id","core","listener_id","server","public_port","address_families","name","uuid","xhttp_front","xhttp"]) and
+            (.xhttp_front | exact(["domain","backend_port","tls_port"]) and
+              (.domain | hostname) and (.backend_port | port) and (.tls_port | port) and .tls_port != 8080) and
+            .xhttp.host == .xhttp_front.domain and
+            (.xhttp.path | ltrimstr("/") | rtrimstr("/") | split("/") |
+              length > 0 and .[0] != "subscriptions" and .[0] != ".well-known" and
+              all(.[]; . != "" and . != "." and . != ".."))
+          else
           exact(["id", "server", "public_port", "address_families", "name", "uuid", "reality"] +
             if $request.schema_version >= 2 then ["listener_id"] else [] end +
             if $request.schema_version == 3 then ["core"] else [] end +
@@ -566,8 +576,9 @@ dockerConfigureSpecValidate() {
             (.server_name | hostname) and (.target_host | hostname) and (.target_port | port) and
             (.private_key | test("^[A-Za-z0-9_-]{43}$")) and
             (.public_key | test("^[A-Za-z0-9_-]{43}$")) and
-            (.short_id | test("^(?:[a-f0-9]{2}){1,8}$"))) and
-          (if .id == 2 then
+            (.short_id | test("^(?:[a-f0-9]{2}){1,8}$")))
+          end) and
+          (if .id == 2 or .id == 32 then
              .core == "xray" and
              (. as $entry |
              (.xhttp | exact(["path", "host", "mode"] +
@@ -607,8 +618,9 @@ dockerConfigureSpecValidate() {
                     else false end))
                 else true end) and
                (if has("xmux") then
-                 (.xmux | exact(["maxConcurrency", "hMaxRequestTimes", "hMaxReusableSecs"]) and
-                   (.maxConcurrency | xhttp_value(1; 2147483647)) and
+                 (.xmux | (if has("maxConnections") then "maxConnections" else "maxConcurrency" end) as $limit |
+                   exact([$limit, "hMaxRequestTimes", "hMaxReusableSecs"]) and
+                   (.[$limit] | xhttp_value(1; 2147483647)) and
                    (.hMaxRequestTimes | xhttp_value(0; 2147483647)) and
                    (.hMaxReusableSecs | xhttp_value(0; 2147483647)))
                 else true end) and
@@ -776,7 +788,7 @@ dockerConfigureSpecValidate() {
         (if has("http01") then .http01 == true else true end))) and
       (if .tls.http01 == true then
         .schema_version == 3 and
-        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29) and
+        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29) and
         all(.core.protocols[]; .public_port != 80 or .id == 3 or .id == 31) and
         all(.host_integrations[] | select(.type == "tproxy" or .type == "redirect"); .settings.port != 80)
        else true end) and
@@ -854,10 +866,10 @@ dockerConfigureSpecValidate() {
     '
     fi
     validationFilter+='
-      if any(.core.protocols[]; .id == 3 or .id == 4 or .id == 5 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 28 or .id == 29 or .id == 31) then
+      if any(.core.protocols[]; .id == 3 or .id == 4 or .id == 5 or .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 28 or .id == 29 or .id == 31) then
         .tls != null and
         all(.core.protocols[] | select(.id == 21 or .id == 22); (.core // $request.core.type) == "xray") and
-        all(.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25); (.websocket // .httpupgrade // .grpc_tls).domain == $request.tls.domain) and
+        all(.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32); (.websocket // .httpupgrade // .grpc_tls // .xhttp_front).domain == $request.tls.domain) and
         all(.core.protocols[] | select(.id == 3); .hy2.domain == $request.tls.domain) and
         all(.core.protocols[] | select(.id == 4); .anytls.domain == $request.tls.domain) and
         all(.core.protocols[] | select(.id == 5); .naive.domain == $request.tls.domain) and
@@ -868,9 +880,9 @@ dockerConfigureSpecValidate() {
         .tls == null and .subscription.enabled == false
       end and
       if .subscription.enabled then
-        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)
+        any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29)
       else true end and
-      if any(.core.protocols[]; .id == 3 or .id == 4 or .id == 5 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 28 or .id == 29 or .id == 30 or .id == 31) then .host_integrations == [] else true end and
+      if any(.core.protocols[]; .id == 3 or .id == 4 or .id == 5 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 28 or .id == 29 or .id == 30 or .id == 31) then .host_integrations == [] else true end and
     '
     if [[ "${hasHostIntegrations}" == true ]]; then
         validationFilter+='
@@ -895,7 +907,7 @@ dockerConfigureSpecValidate() {
       else true end and
       if any(.host_integrations[]; .type == "tun" or .type == "tproxy" or .type == "redirect") then
         .core.secondary_type == null and
-        all(.core.protocols[]; .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25)
+        all(.core.protocols[]; .id != 21 and .id != 22 and .id != 23 and .id != 24 and .id != 25 and .id != 32)
       else true end and
       all(.host_integrations[] | select(.type == "tproxy" or .type == "redirect");
         .settings.port as $port | all($request.core.protocols[]; .public_port != $port)) and
@@ -906,14 +918,14 @@ dockerConfigureSpecValidate() {
       (all([.core.type, .core.secondary_type] | map(select(. != null))[];
         . as $core |
         ([$request.core.protocols[] | select((.core // $request.core.type) == $core) |
-            if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then
-              ((.websocket // .httpupgrade // .grpc_tls).backend_port // 31297) else .public_port end] +
+            if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then
+              ((.websocket // .httpupgrade // .grpc_tls // .xhttp_front).backend_port // 31297) else .public_port end] +
           [if $request.relay.http.core == $core then $request.relay.http.port else empty end] +
           [$request.host_integrations[] | select(.type == "tproxy" or .type == "redirect") | .settings.port] +
           [if $core == "xray" then 10085 else 10087 end]) as $corePorts |
         ($corePorts | unique | length) == ($corePorts | length)) and
-      (([.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) |
-          ((.websocket // .httpupgrade // .grpc_tls).tls_port // 8443)] +
+      (([.core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) |
+          ((.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port // 8443)] +
         ([.core.protocols[] | select(.id == 27 or .id == 29) |
           [.fallback_tls.http_port, .fallback_tls.http2_port]] | unique | flatten) +
         [8080] + [if .tls.http01 == true then 8088 else empty end] +
@@ -1422,7 +1434,7 @@ dockerManagedSpecMatchesDeployment() {
        else ($d.core | has("secondary_type") | not) end) and
       (([.core.type, .core.secondary_type] | map(select(. != null) | "core-\(.)")) +
         [if (.reality_stream != null and .reality_stream.host_website.network_mode != "host") or
-          any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29) then "nginx" else empty end] +
+          any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29) then "nginx" else empty end] +
         [if .reality_stream.host_website.network_mode == "host" then "nginx-stream" else empty end] +
         [if .subscription.enabled then "subscription" else empty end] +
         [if .control != null then "control" else empty end] +
@@ -1437,8 +1449,8 @@ dockerManagedSpecMatchesDeployment() {
             (.listener_id == $request.reality_stream.listener_id or .listener_id == $request.reality_stream.website_listener_id)
            then {listener_id, service:(if $request.reality_stream.host_website.network_mode == "host" then "nginx-stream" else "nginx" end),
              public_port:443, container_port:(if $request.reality_stream.host_website.network_mode == "host" then 443 else 15443 end)}
-           else {listener_id, service: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then "nginx" else (.core // $d.core.type) end),
-            public_port, container_port: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then (.websocket // .httpupgrade // .grpc_tls).tls_port else .public_port end)} end) +
+           else {listener_id, service: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then "nginx" else (.core // $d.core.type) end),
+            public_port, container_port: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then (.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port else .public_port end)} end) +
           {
           transport: $transport, address_families}] | sort_by(.listener_id, .transport) as $expected |
         $expected == ([$d.listeners[] | select((.listener_id | startswith("host-") | not) and
@@ -1452,8 +1464,8 @@ dockerManagedSpecMatchesDeployment() {
           (if $request.reality_stream != null and
             (.listener_id == $request.reality_stream.listener_id or .listener_id == $request.reality_stream.website_listener_id)
            then {service:"nginx",container_port:15443}
-           elif .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then
-             {service:"nginx",container_port:(.websocket // .httpupgrade // .grpc_tls).tls_port}
+           elif .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then
+             {service:"nginx",container_port:(.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port}
            else {service:(.core // $request.core.type),container_port:.public_port} end) +
           {listener_id:("alias-\($alias.public_port)-\($transport)"),target_listener_id:.listener_id,
            public_port:$alias.public_port,transport:$transport,address_families}] | sort_by(.listener_id)) and
@@ -1491,7 +1503,7 @@ dockerEditNginxRepairInputsValidate() {
     jq -e --arg listener "${listener}" '
       .schema_version == 3 and
       ([.core.protocols[] | select(.listener_id == $listener and
-        (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29))] |
+        (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29))] |
         length == 1) and all(.host_integrations[]; .type != "fail2ban")
     ' "${specFile}" >/dev/null 2>&1 || {
         dockerError 'Nginx 修复需要 v3 受管 TLS 入口；站点 Fail2ban 依赖原配置的来源见证，不能在此修复'
@@ -1529,7 +1541,7 @@ dockerEditNginxRepairInputsValidate() {
 
 dockerEditBaselineValidate() {
     local specFile=$1 workspace=$2 alpnListener=${3:-} nginxRepairListener=${4:-} root baseline core directory state token invalidPath
-    local metadata http01 subscriptionEnabled integrationTypes realityStream hostStream coreTypes legacySubscriptions
+    local metadata http01 subscriptionEnabled integrationTypes realityStream hostStream coreTypes legacySubscriptions cipher
     local -a managedPaths=()
     root=$(dockerInstallRoot) || return 1
     [[ -z "${alpnListener}" ]] || jq -e --arg listener "${alpnListener}" '
@@ -1668,20 +1680,24 @@ dockerEditBaselineValidate() {
                 dockerNginxDirectoryMatches "${specFile}" "${baseline}/${directory}" "${root}/${directory}"
             elif [[ "${directory}" == data/subscription ]] &&
                 ! diff -qr -- "${baseline}/${directory}" "${root}/${directory}" >/dev/null 2>&1 &&
-                jq -e 'any(.core.protocols[]; .id == 22 or .id == 23)' "${specFile}" >/dev/null; then
+                jq -e 'any(.core.protocols[]; .id == 22 or .id == 23 or
+                  (.id == 2 and .xhttp.download != null and .xhttp.xPaddingBytes != null))' "${specFile}" >/dev/null; then
                 # 主订阅和各分享组可能独立刷新，只接受完整的新旧生成正文。
                 legacySubscriptions="${workspace}/legacy-subscriptions"
                 mkdir -p -- "${legacySubscriptions}/data/subscription" "${legacySubscriptions}/config" || return 1
-                if [[ "${subscriptionEnabled}" == true ]]; then
-                    token=$(jq -er '.subscription.token' "${specFile}") || return 1
-                    dockerGenerateSubscription "${specFile}" "${legacySubscriptions}/${directory}/${token}" published auto || return 1
-                fi
-                dockerSubscriptionPrepareCandidate "${specFile}" "${legacySubscriptions}" '' auto || return 1
-                for token in "${legacySubscriptions}/${directory}/"*; do
-                    [[ -f "${token}" ]] || continue
-                    if cmp -s -- "${token}" "${root}/${directory}/${token##*/}"; then
-                        cp -- "${token}" "${baseline}/${directory}/${token##*/}" || return 1
+                for cipher in aes-128-gcm auto; do
+                    if [[ "${subscriptionEnabled}" == true ]]; then
+                        token=$(jq -er '.subscription.token' "${specFile}") || return 1
+                        dockerGenerateSubscription "${specFile}" "${legacySubscriptions}/${directory}/${token}" published "${cipher}" false || return 1
                     fi
+                    dockerSubscriptionPrepareCandidate "${specFile}" "${legacySubscriptions}" '' "${cipher}" false || return 1
+                    for token in "${legacySubscriptions}/${directory}/"*; do
+                        [[ -f "${token}" ]] || continue
+                        if cmp -s -- "${token}" "${root}/${directory}/${token##*/}"; then
+                            cp -- "${token}" "${baseline}/${directory}/${token##*/}" || return 1
+                        fi
+                    done
+                    diff -qr -- "${baseline}/${directory}" "${root}/${directory}" >/dev/null 2>&1 && break
                 done
                 diff -qr -- "${baseline}/${directory}" "${root}/${directory}" >/dev/null 2>&1
             else
@@ -2671,6 +2687,12 @@ dockerGenerateXrayConfig() {
                 {xmux: {maxConcurrency: "16-32", hMaxRequestTimes: "600-900", hMaxReusableSecs: "1800-3000"}})
             } elif .id == 26 then {grpcSettings: {serviceName: .grpc.service_name}} else {} end)),
             sniffing: {enabled: true, destOverride: ["http", "tls", "quic"], routeOnly: true}
+          } elif .id == 32 then {
+            listen:"0.0.0.0", port:.xhttp_front.backend_port, protocol:"vless", tag:.listener_id,
+            settings:{clients:[{id:.uuid,email:.name}],decryption:"none"},
+            streamSettings:{network:"xhttp",security:"none",
+              xhttpSettings:(.xhttp | del(.xmux,.download_port,.download,.headers))},
+            sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true}
           } elif .id == 27 or .id == 28 or .id == 29 then {
             listen: "::",
             port: .public_port,
@@ -3282,7 +3304,7 @@ dockerSiteTemplateInputsValidate() {
     jq -e '
       .schema_version == 3 and
       any(.core.protocols[]; (.core == "xray" and
-        (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)) or
+        (.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29)) or
         (.core == "sing-box" and (.id == 3 or .id == 23)))
     ' "${specFile}" >/dev/null 2>&1 || {
         dockerError '内置模板需要已有 v3 Nginx TLS、Xray fallback 或 Hysteria2 入口'
@@ -3428,11 +3450,11 @@ dockerGenerateNginxConfig() {
             "${specFile}" >/dev/null || return 1
     elif [[ "${legacyFallbackPublication}" == 1 ]]; then
         jq -e '.subscription.enabled == true and
-          any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) and
+          any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) and
           any(.core.protocols[]; .id == 27 or .id == 29)' "${specFile}" >/dev/null || return 1
     fi
     metadata=$(jq -r '[
-      (.reality_stream != null or any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)),
+      (.reality_stream != null or any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29)),
       .tls.domain, .subscription.token, .subscription.enabled,
       any(.host_integrations[]; .type == "fail2ban"),
       any(.core.protocols[]; .id == 21), (.tls.http01 == true),
@@ -3510,9 +3532,9 @@ server {
     ssl_certificate /etc/padm/secrets/tls/${domain}.crt;
     ssl_certificate_key /etc/padm/secrets/tls/${domain}.key;
     ssl_protocols TLSv1.2 TLSv1.3;" >>"${target}" || return 1
-        if [[ "${hostMode}" == strict &&
-            ( "${protocolId}" == 21 || "${protocolId}" == 22 || "${protocolId}" == 23 ) ]]; then
-            # 在 HTTPUpgrade 改写 Host 前拒绝错误域名，避免转发成有效认证请求。
+        if [[ "${protocolId}" == 32 || ( "${hostMode}" == strict &&
+            ( "${protocolId}" == 21 || "${protocolId}" == 22 || "${protocolId}" == 23 ) ) ]]; then
+            # 旧版无 Host 校验的兼容模式不适用于新加入的 XHTTP TLS。
             printf '\n    if ($host != %s) { return 404; }\n' "${domain,,}" >>"${target}" || return 1
         fi
         if [[ "${protocolId}" == 21 ]]; then
@@ -3522,13 +3544,14 @@ server {
         return 204;
     }' >>"${target}" || return 1
         fi
-    if [[ "${protocolId}" == 24 || "${protocolId}" == 25 ]]; then
+    if [[ "${protocolId}" == 24 || "${protocolId}" == 25 || "${protocolId}" == 32 ]]; then
         printf '    http2 on;\n' >>"${target}" || return 1
     fi
     if [[ "${fail2banEnabled}" == "true" ]]; then
         printf '    access_log /var/log/nginx/access.log combined;\n\n' >>"${target}" || return 1
     fi
-    if [[ "${protocolId}" == 24 || "${protocolId}" == 25 ]]; then
+    if [[ "${protocolId}" == 24 || "${protocolId}" == 25 || "${protocolId}" == 32 ]]; then
+        # XHTTP 的 stream-up 需要将流式请求通过 HTTP/2 转发到 Xray。
         grpcLocation='^~ '
         # 同名 gRPC 入口须让订阅 token 正则先匹配，Tun/TunMulti 仍走前缀。
         [[ "${subscriptionEnabled}" != true || "${path}" != /subscriptions/ ||
@@ -3557,9 +3580,10 @@ server {
         printf '%s' "${tlsSite%.}" >>"${target}" || return 1
         printf '}\n' >>"${target}" || return 1
     done < <(jq -r '.core.type as $core |
-      .core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) |
-      (.websocket // .httpupgrade // .grpc_tls) as $transport |
-      [(if .id == 24 or .id == 25 then "/" + $transport.service_name + "/"
+      .core.protocols[] | select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) |
+      (.websocket // .httpupgrade // .grpc_tls // .xhttp_front) as $transport |
+      [(if .id == 32 then (.xhttp.path | rtrimstr("/")) + "/"
+        elif .id == 24 or .id == 25 then "/" + $transport.service_name + "/"
         else "/" + $transport.path + (if .id == 23 then "" else "ws" end) end),
        ($transport.backend_port // 31297), ($transport.tls_port // 8443), (.core // $core), .id] | @tsv' "${specFile}")
 }
@@ -3571,7 +3595,7 @@ dockerNginxConfigMatches() {
             jq -e 'has("cdn_entries") | not' "${specFile}" >/dev/null || continue
         if [[ "${mode}" == *-fallback-publish ]]; then
             jq -e '.subscription.enabled == true and
-              any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25) and
+              any(.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32) and
               any(.core.protocols[]; .id == 27 or .id == 29)' "${specFile}" >/dev/null || continue
         elif [[ "${mode}" == *publish ]]; then
             jq -e '.subscription.enabled == true and any(.core.protocols[]; .id == 21)' \
@@ -3671,7 +3695,7 @@ dockerGenerateSubscription() {
     local) ;;
     *) return 1 ;;
     esac
-    jq -r --arg vmessCipher "${vmessCipher}" '
+    jq -r --arg vmessCipher "${vmessCipher}" --argjson downloadPadding "${5:-true}" '
       def authority: if contains(":") then "[\(.)]" else . end;
       . as $request |
       .core.protocols[] | . as $entry |
@@ -3704,13 +3728,20 @@ dockerGenerateSubscription() {
           (if .reality.mldsa65_verify != null then "&pqv=\(.reality.mldsa65_verify | @uri)" else "" end) +
           (if (.core // $request.core.type) == "xray" then "&support-x25519mlkem768=true" else "" end) +
           "&type=tcp#\(.name | @uri)"
-      elif .id == 2 then
-        "vless://\(.uuid)@\(.server | authority):\(.public_port)?encryption=\((.vless_encryption.encryption // "none") | @uri)&security=reality&sni=\(.reality.server_name | @uri)&fp=chrome&pbk=\(.reality.public_key | @uri)&sid=\(.reality.short_id)" +
+      elif .id == 2 or .id == 32 then
+        "vless://\(.uuid)@\(.server | authority):\(.public_port)?encryption=\((.vless_encryption.encryption // "none") | @uri)" +
+          (if .id == 32 then "&security=tls&sni=\(.xhttp_front.domain | @uri)&fp=chrome&alpn=h2"
+           else "&security=reality&sni=\(.reality.server_name | @uri)&fp=chrome&pbk=\(.reality.public_key | @uri)&sid=\(.reality.short_id)" +
           (if .reality.mldsa65_verify != null then "&pqv=\(.reality.mldsa65_verify | @uri)" else "" end) +
-          (if (.core // $request.core.type) == "xray" then "&support-x25519mlkem768=true" else "" end) +
+          (if (.core // $request.core.type) == "xray" then "&support-x25519mlkem768=true" else "" end) end) +
           "&type=xhttp&host=\(.xhttp.host | @uri)&path=\(.xhttp.path | @uri)&mode=\(.xhttp.mode)" +
           ((. as $entry | .xhttp | del(.path,.host,.mode,.download_port,.download) |
-            if $entry.xhttp.download_port != null then
+            if $entry.xhttp.download_port != null and $entry.id == 32 then
+              .downloadSettings = {
+                address:$downloadServer,port:$entry.xhttp.download_port,network:"xhttp",security:"tls",
+                tlsSettings:{serverName:$entry.xhttp_front.domain,alpn:["h2"],fingerprint:"chrome"},
+                xhttpSettings:($entry.xhttp | del(.download_port,.download) | .mode = "auto")}
+            elif $entry.xhttp.download_port != null then
               .downloadSettings = {
                 address:$downloadServer,port:$entry.xhttp.download_port,network:"xhttp",security:"reality",
                 realitySettings:({serverName:$entry.reality.server_name,fingerprint:"chrome",
@@ -3722,7 +3753,8 @@ dockerGenerateSubscription() {
               $entry.xhttp.download as $down |
               .downloadSettings = ({
                 address:$down.address,port:$down.port,network:"xhttp",security:$down.security,
-                xhttpSettings:($down | {path,host,mode})} +
+                xhttpSettings:(($down | {path,host,mode}) +
+                  (if $downloadPadding and .xPaddingBytes != null then {xPaddingBytes} else {} end))} +
                 if $down.security == "tls" then
                   {tlsSettings:{serverName:$down.server_name,alpn:$down.alpn,fingerprint:"chrome"}}
                 else
@@ -3863,7 +3895,7 @@ dockerGenerateCompose() {
       ];
       [$r.core.type, $r.core.secondary_type] | map(select(. != null)) as $cores |
       ($r.core.protocols | map(select(.id == 1 or .id == 2 or .id == 3 or .id == 4 or .id == 5 or .id == 26 or .id == 27 or .id == 28 or .id == 29 or .id == 30 or .id == 31))) as $direct |
-      ($r.core.protocols | map(select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25))) as $websocket |
+      ($r.core.protocols | map(select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32))) as $websocket |
       ($r.core.protocols | map(select(.id == 27 or .id == 29))) as $fallback |
       ($r.host_integrations | map(select(.type == "wireguard"))) as $wireguard |
       ($r.host_integrations | map(select(.type == "fail2ban"))) as $fail2ban |
@@ -3978,7 +4010,7 @@ dockerGenerateCompose() {
               mounts("logs/nginx"; "/var/log/nginx"; false)),
             ports: ([$websocket[] | select($r.reality_stream == null or
                 .listener_id != $r.reality_stream.website_listener_id) | . as $protocol |
-                ports($protocol; (($protocol.websocket // $protocol.httpupgrade // $protocol.grpc_tls).tls_port // 8443))[]] +
+                ports($protocol; (($protocol.websocket // $protocol.httpupgrade // $protocol.grpc_tls // $protocol.xhttp_front).tls_port // 8443))[]] +
               [if $r.reality_stream != null and ($hostStream | not) then
                 $r.core.protocols[] | select(.listener_id == $r.reality_stream.listener_id) |
                 .public_port = 443 | ports(.; 15443)[] else empty end] +
@@ -4272,7 +4304,7 @@ dockerGenerateDeployment() {
       def profiles:
         ([[$r.core.type, $r.core.secondary_type][] | select(. != null) | "core-\(.)"] +
         [if ($r.reality_stream != null and $r.reality_stream.host_website.network_mode != "host") or
-          any($r.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29) then "nginx" else empty end] +
+          any($r.core.protocols[]; .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 or .id == 27 or .id == 29) then "nginx" else empty end] +
         [if $r.reality_stream.host_website.network_mode == "host" then "nginx-stream" else empty end] +
         [if $r.subscription.enabled then "subscription" else empty end] +
         [if $r.control != null then "control" else empty end] +
@@ -4298,10 +4330,10 @@ dockerGenerateDeployment() {
            then {service:(if $r.reality_stream.host_website.network_mode == "host" then "nginx-stream" else "nginx" end),
              public_port:443, container_port:(if $r.reality_stream.host_website.network_mode == "host" then 443 else 15443 end)}
            else {
-            service: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then "nginx" else (.core // $r.core.type) end),
+            service: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then "nginx" else (.core // $r.core.type) end),
             public_port: .public_port,
-            container_port: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then
-              ((.websocket // .httpupgrade // .grpc_tls).tls_port // 8443) else .public_port end)
+            container_port: (if .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then
+              ((.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port // 8443) else .public_port end)
            } end) + {
             transport: $transport,
             address_families: .address_families
@@ -4312,8 +4344,8 @@ dockerGenerateDeployment() {
             (if $r.reality_stream != null and
               (.listener_id == $r.reality_stream.listener_id or .listener_id == $r.reality_stream.website_listener_id)
              then {service:"nginx",container_port:15443}
-             elif .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 then
-               {service:"nginx",container_port:(.websocket // .httpupgrade // .grpc_tls).tls_port}
+             elif .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32 then
+               {service:"nginx",container_port:(.websocket // .httpupgrade // .grpc_tls // .xhttp_front).tls_port}
              else {service:(.core // $r.core.type),container_port:.public_port} end) +
             {listener_id:("alias-\($alias.public_port)-\($transport)"),target_listener_id:.listener_id,
              public_port:$alias.public_port,transport:$transport,address_families}
@@ -7755,6 +7787,14 @@ dockerRestoreConfiguration() {
     local legacyCompose=0 expectedCompose= parent bundlePath= mode=${1:-} profile profiles
     local DOCKER_WIREGUARD_INPUT=
     local -a restorePaths=() restoreParents=() backupCompose=()
+    if [[ "${DOCKER_CONFIG_SWITCHED:-0}" == client ]]; then
+        root=$(dockerInstallRoot) || return 1
+        local restore="${DOCKER_CONFIG_CANDIDATE}/restore-spec.json" failed=0
+        dockerSubscriptionPublishPrepared "${root}" "${backup}/data/subscription" || failed=1
+        cp -- "${backup}/config/spec.json" "${restore}" && chmod 0600 "${restore}" &&
+            mv -fT -- "${restore}" "${root}/config/spec.json" || failed=1
+        return "${failed}"
+    fi
     [[ "${DOCKER_CONFIG_SWITCHED:-0}" == "1" && -n "${backup}" ]] || return 0
     root=$(dockerInstallRoot) || return 1
     if grep -qxF secrets/net/wireguard "${backup}/present"; then
@@ -8134,10 +8174,87 @@ dockerRealityStreamTransitionPrepare() {
     dockerRealityStreamHostProbe "${sourceSpec}" ports
 }
 
+dockerClientEditMatches() {
+    local root=$1 candidate=$2 directory groups
+    # 只接受订阅字段的差异。流量采集可能改变可用账号，仍要比较最终渲染的运行文件。
+    jq -es '
+      def server:
+        del(.cdn_entries) | .core.protocols |= map(
+          if .id == 2 or .id == 32 then del(.xhttp.xmux, .xhttp.download, .xhttp.download_port) else . end);
+      length == 2 and (.[0] | server) == (.[1] | server)
+    ' "${root}/config/spec.json" "${candidate}/config/spec.json" >/dev/null || return 1
+    cmp -s -- "${root}/compose.json" "${candidate}/compose.json" &&
+        cmp -s -- "${root}/images.env" "${candidate}/images.runtime.env" &&
+        jq -es 'length == 2 and (map(del(.previous_manifest_sha256)) | .[0] == .[1])' \
+            "${root}/deployment.json" "${candidate}/deployment.json" >/dev/null || return 1
+    for directory in config/{xray,sing-box,nginx,net,control} secrets/tls data/{static,acme}; do
+        diff -qr -- "${root}/${directory}" "${candidate}/${directory}" >/dev/null || return 1
+    done
+    groups=$(dockerSubscriptionReadState) &&
+        jq -e --slurpfile expected "${candidate}/config/share-groups.json" \
+            '$expected == [.]' <<<"${groups}" >/dev/null || return 1
+    # 不在此路径新增或撤销 token，确保可用同一发布操作回滚。
+    local oldTokens newTokens
+    oldTokens=$(find "${root}/data/subscription" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) &&
+        newTokens=$(find "${candidate}/data/subscription" -mindepth 1 -printf '%P\n' | LC_ALL=C sort) &&
+        [[ "${oldTokens}" == "${newTokens}" ]]
+}
+
+dockerClientEditRuntime() {
+    local root=$1 ids id snapshot subscription mounted
+    local -a containers
+    ids=$(dockerComposeRun ps --all -q) && [[ -n "${ids}" ]] || return 1
+    mapfile -t containers <<<"${ids}"
+    for id in "${containers[@]}"; do [[ "${id}" =~ ^[a-f0-9]{12,64}$ ]] || return 1; done
+    # 同名容器可能来自其他 Compose 覆盖文件，必须核对实际镜像、挂载和启动代次。
+    snapshot=$(docker container inspect "${containers[@]}" | jq -ce --arg root "${root}" --arg project "${PADM_DOCKER_PROJECT}" \
+        --slurpfile compose "${root}/compose.json" --slurpfile deployment "${root}/deployment.json" \
+        --rawfile envFile "${root}/images.env" '
+      def service: .Config.Labels["com.docker.compose.service"];
+      ($envFile | split("\n") | map(select(length > 0) | split("=") | {key:.[0],value:.[1]}) | from_entries) as $env |
+      $deployment[0].compose.profiles as $profiles |
+      [$compose[0].services | to_entries[] |
+        select((.value.profiles // [] | length) == 0 or
+          any(.value.profiles[]; . as $profile | $profiles | index($profile))) | .key] as $expected |
+      sort_by(service) | select(length > 0 and map(service) == ($expected | sort) and
+        all(.[]; $compose[0].services[service] as $s |
+          .State.Status == "running" and .State.Running and (.State.StartedAt | length > 0) and
+          (if $s.healthcheck != null or .State.Health != null then .State.Health.Status == "healthy" else true end) and
+          .Config.Labels["com.docker.compose.project"] == $project and
+          .Config.Labels["com.docker.compose.project.working_dir"] == $root and
+          .Config.Labels["com.docker.compose.project.config_files"] == ($root + "/compose.json") and
+          .Config.Image == $env[($s.image | split(":")[0] | ltrimstr("${"))] and
+          ([.Mounts[] | {type:.Type,source:.Source,target:.Destination,read_only:(.RW | not)}] | sort_by(.target)) ==
+          ([$s.volumes[] | .source |= (sub("^\\$\\{PADM_(DOCKER|NET)_ROOT\\}"; $root))] | sort_by(.target)))) |
+      map({Id, RestartCount, started_at:.State.StartedAt, service:service})
+    ') || return 1
+    subscription=$(jq -r '.[] | select(.service == "subscription") | .Id' <<<"${snapshot}") || return 1
+    if [[ -n "${subscription}" ]]; then
+        # 同名目录被替换后，inspect 仍显示旧挂载的原始路径。
+        mounted=$(docker exec "${subscription}" python3 -c \
+            'import os; s = os.stat("/var/lib/padm/subscription"); print(f"{s.st_dev}:{s.st_ino}")') &&
+            [[ -n "${mounted}" && "${mounted}" == "$(stat -c '%d:%i' "${root}/data/subscription")" ]] || return 1
+    fi
+    printf '%s\n' "${snapshot}"
+}
+
+dockerClientEditCommit() {
+    local root=$1 candidate=$2 backup=$3 runtime=$4 current
+    # 让持锁进程的中断处理只恢复订阅和规格，避免整机回滚导致停机。
+    local DOCKER_CONFIG_SWITCHED=client
+    if dockerSubscriptionPublishPrepared "${root}" "${candidate}/data/subscription" &&
+        mv -fT -- "${candidate}/config/spec.json" "${root}/config/spec.json" &&
+        current=$(dockerClientEditRuntime "${root}") && [[ "${current}" == "${runtime}" ]]; then
+        return 0
+    fi
+    dockerRestoreConfiguration || dockerError "客户端配置恢复未完成，请检查备份: ${backup}"
+    return 1
+}
+
 dockerConfigureApply() {
     local sourceSpec=$1 tlsSource=${2:-} acmeSource=${3:-} mode=${4:-configure} businessSource=${5:-} siteSource=${6:-} siteTemplate=${7:-} sharesSource=${8:-} siteTitle=${9:-}
     local specFile candidate backup answer root managedFile wireguardRole backupPrefix=configure geoEnabled=false renewalEnabled=false
-    local wireguardContainer= recreateServices realityMonitorApply=0
+    local wireguardContainer='' recreateServices realityMonitorApply=0 clientRuntime
     local -a recreateTargets=()
     local DOCKER_WIREGUARD_INPUT=${10:-}
     local DOCKER_CONTROL_TRANSACTION=${DOCKER_CONTROL_TRANSACTION:-0}
@@ -8402,6 +8519,19 @@ dockerConfigureApply() {
         return "${PADM_DOCKER_RC_STATE}"
     }
     backup=${DOCKER_CONFIG_BACKUP}
+    if [[ "${FUNCNAME[1]:-}" == dockerEditCommand && -n "${xhttpAction:-}${cdnAction:-}" &&
+        -z "${tlsSource}${acmeSource}${businessSource}${siteSource}${siteTemplate}${sharesSource}${DOCKER_WIREGUARD_INPUT}" ]] &&
+        dockerClientEditMatches "${root}" "${candidate}" &&
+        clientRuntime=$(dockerClientEditRuntime "${root}"); then
+        if ! dockerClientEditCommit "${root}" "${candidate}" "${backup}" "${clientRuntime}"; then
+            dockerError "订阅更新失败，已尝试原位恢复，回滚快照: ${backup}"
+            dockerCleanupConfigurationCandidate || true
+            return "${PADM_DOCKER_RC_COMPOSE}"
+        fi
+        dockerCleanupConfigurationCandidate || return "${PADM_DOCKER_RC_STATE}"
+        printf '客户端配置和订阅已更新，容器未重建，回滚快照: %s\n' "${backup}"
+        return 0
+    fi
     if [[ "${realityMonitorApply}" == 1 ]]; then
         dockerRealityMonitorRecordBackup "${backup}" || {
             dockerCleanupConfigurationCandidate || true
@@ -8783,7 +8913,7 @@ dockerTlsConsumers() {
             dockerTrafficSafePath "${root}" "${specFile}" &&
                 dockerConfigureSpecValidate "${specFile}" || return 1
             nginxTlsExpected=$(jq -r 'any(.core.protocols[];
-              .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25)' "${specFile}") || return 1
+              .id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 32)' "${specFile}") || return 1
         fi
         if [[ -f "${specFile}" ]] && jq -e '.reality_stream != null' "${specFile}" >/dev/null; then
             unsafe=$(find "${root}/config/nginx" -name '*.conf' ! -name default.conf \

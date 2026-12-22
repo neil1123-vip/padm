@@ -76,8 +76,8 @@ padm-docker status
 If you scan Reality targets, the wizard verifies and prepares the probe image before showing the candidates. After final confirmation, it generates the UUID, Reality parameters, and subscription token, then prepares the candidate configuration and certificates. The wizard requires a trusted `cosign` installation for verification.
 
 WS, HTTPUpgrade, and gRPC over TLS, traditional TLS fallback, Hysteria2, AnyTLS, NaiveProxy, TUIC, and direct Trojan can use managed certificates, an imported full certificate chain and private key, or ACME with DNS-01, HTTP-01 standalone, or TLS-ALPN-01. Private keys and DNS credentials must be regular files readable only by their owner.
-Subscription publishing requires at least one Nginx TLS listener using protocol `21–25` or Xray TLS fallback `27/29`
-and managed TLS for the same domain; a sing-box-only HTTPUpgrade `23` deployment can qualify.
+Subscription publishing requires at least one Nginx TLS listener using protocol `21–25/32` or Xray TLS fallback `27/29`
+and managed TLS for the same domain. A standalone sing-box HTTPUpgrade `23` or Xray XHTTP TLS `32` listener can qualify.
 It reuses the existing Nginx and subscription services, without a separate publishing domain,
 certificate, or service. Enabling publication without `21` requires the bundle capability
 `x-padm-subscription-nginx-tls`; publication containing `27/29` also requires
@@ -124,7 +124,7 @@ Gecko specs require `x-padm-hy2-gecko`; older unobfuscated/Salamander specs rema
 Gecko packet-size options are not exposed, and `local` serving still requires obfuscation to be disabled.
 Isolated Linux amd64 checks cover actual IPv4/IPv6 transfers for BBR, Brutal, Salamander, and Gecko.
 
-Menu `4 → 1. Traditional TLS fallback maintenance` manages sites on existing Nginx TLS listeners `21`-`25`, fallback
+Menu `4 → 1. Traditional TLS fallback maintenance` manages sites on existing Nginx TLS listeners `21–25/32`, fallback
 listeners `27`/`29`, or Hysteria2. Nginx supports a built-in default page, a static
 directory, and HTTP/HTTPS 302; Hysteria2 supports managed static content:
 
@@ -156,7 +156,7 @@ v3 `.site` requires the bundle capability `x-padm-site-content`.
 Managed webroot and standalone HTTP-01 are available through certificate management.
 
 Menu `4 → 1 → 8. Built-in static sites` selects `notes`, `photos`, or `docs`. Built-in
-themes require an existing v3 Nginx TLS listener (`21`-`25`, including standalone or mixed
+themes require an existing v3 Nginx TLS listener (`21–25/32`, including standalone or mixed
 sing-box `23`), Xray fallback (`27`/`29`), or sing-box Hysteria2.
 Other Reality listeners without a website may coexist. After selecting a theme, enter a
 site title or leave it empty for the theme default; `0` returns. CLI `--site-title` requires
@@ -215,12 +215,59 @@ listeners, other parameters, quotas, and totals remain fixed. Preview,
 confirmation, publication, and recovery reuse the existing transaction.
 Full protocol management and host integration combinations remain deferred; TUIC range forwarding is described below.
 
+### XHTTP link diagnostics
+
+Select item `27` under `Protocols & entry → XHTTP management` to inspect all listeners.
+The CLI can also select one listener.
+
+```bash
+padm-docker protocol xhttp-diagnose
+padm-docker protocol xhttp-diagnose entry-xhttp
+padm-docker protocol xhttp-diagnose entry-xhttp --client-log-stdin
+```
+
+Only the last command reads a log. Specify a listener and supply one Xray client
+`XHTTP is dialing to` line within 10 seconds, up to 4096 bytes. The report omits the raw line.
+An `observation` of `unavailable` means no log was supplied. `invalid` indicates a malformed line.
+`unmatched` indicates a different address, default share port or Host. For a matching listener,
+`matched` and `mismatch` compare the selected mode and HTTP version with the
+[expected dial](protocols.md#checking-the-client-dial). All listeners share the
+`checks.config_match` check against local deployment records and configuration.
+Container state is `null` when unknown or inapplicable. Diagnostics do not restart services or probe an external CDN.
+
+For development, run `.\shell\regression\run-docker.ps1 -Selector docker-xhttp-front-real -Jobs 2`
+to test certificate verification and bidirectional transfers with raw URIs and native Clash Meta YAML
+on Mihomo `v1.19.28`. Use `docker-xhttp-benchmark` to compare all five presets with Xray `26.11.9`.
+Both require the local images listed in `run-docker.ps1`. Look for `docker-xhttp-benchmark=` JSON
+lines in `regression.log`. These results cover isolated Linux amd64 and local Nginx only.
+For comparisons, run the benchmark on its own with the same hardware and load.
+
+### XHTTP listeners and settings
+
+In the Docker setup wizard, select Xray and choose `13. VLESS XHTTP TLS + Nginx`
+(protocol ID `32`). Enter the origin TLS domain and public port and configure a
+managed certificate for that domain. Nginx terminates TLS with HTTP/2 on the public
+port and forwards the designated path to the internal Xray backend with `grpc_pass`.
+The website and HTTPS subscription can share this listener. Protocol `32` requires
+a v3 spec, bridge networking, and a bundle with `x-padm-xhttp-front`. The spec stores
+the domain and internal ports in `xhttp_front` and transport settings in `xhttp`.
+
+The XHTTP Host must match the managed TLS domain. Use TLS domain migration to change
+it. Paths start with `/` and may have multiple segments. The root path, empty segments,
+dot segments, and paths under `/subscriptions` and `/.well-known` are reserved or invalid.
+Client links use `security=tls` and `alpn=h2`. A download port alias on the same listener
+also uses TLS and HTTP/2. For CDN setup requirements, see [XHTTP and CDN](protocols.md#xhttp-and-cdn).
+
 Docker `Protocols & entry → XHTTP management` manages mode, path/Host, presets,
 XMUX, Padding, headers, four native packet/stream limits, and split upload/download for
-existing v3 Xray protocol `2` listeners:
+existing v3 Xray protocol `2` and `32` listeners:
 
 ```bash
 padm-docker protocol xhttp-status entry-xhttp
+padm-docker edit --xhttp-preset entry-xhttp kernel --preview
+padm-docker edit --xhttp-xmux entry-xhttp 16-32 600-900 1800-3000 --preview
+padm-docker edit --xhttp-connections entry-xhttp 3 600-900 1800-3000 --preview
+padm-docker edit --xhttp-xmux-clear entry-xhttp --preview
 padm-docker edit --xhttp-headers entry-xhttp true false --preview
 padm-docker edit --xhttp-headers entry-xhttp true false --confirm PADM-DOCKER-EDIT
 padm-docker edit --xhttp-headers-clear entry-xhttp --confirm PADM-DOCKER-EDIT
@@ -237,10 +284,29 @@ padm-docker edit --xhttp-advanced entry-xhttp 128-256 2000000 20 50 30-40 true f
 padm-docker edit --xhttp-defaults entry-xhttp --confirm PADM-DOCKER-EDIT
 ```
 
-Menu item `14` sets `auto/packet-up/stream-up`; `15` sets a safe path and nonempty
-hostname together. Item `16` sets seven advanced values in this order: Padding,
+Both editions use [the same presets](protocols.md#xhttp-and-cdn). Item `25` selects core defaults.
+Item `26` customizes the connection count. Use `--xhttp-xmux` for per-connection concurrency or
+`--xhttp-connections` for connection count. The latter requires `x-padm-xhttp-max-connections` in the bundle.
+Both take a request count and a reuse lifetime in seconds as their last two arguments.
+`--xhttp-concurrency` switches to a concurrency limit and keeps these two values.
+Clearing XMUX reports `xmux: null` and `explicit: false`, leaving the choice to the client core.
+
+For changes limited to XMUX, download endpoints or CDN addresses, PADM checks the rendered configuration,
+images, mounts and service status. When they match, it updates the main subscription and share files
+individually while keeping containers running. Publication failures trigger a restore from backup.
+Changes to server mode, path or Host and unverified runtime state use the regular deployment process,
+which can interrupt connections.
+
+Each file is replaced atomically. Different tokens may briefly serve different versions.
+If a power loss or `SIGKILL` leaves mixed versions, check that no edit process is running
+and identify the pre-edit snapshot in `backups/configure.*/`. Restore `config/spec.json`
+and the matching files under `data/subscription/` from that snapshot. Keep the mounted
+directory and the original permissions, then download and verify the main and group subscriptions.
+
+Menu item `6` sets `auto/packet-up/stream-up`. Item `11` sets a safe path and nonempty
+hostname together. Item `18` sets seven advanced values in this order: Padding,
 POST bytes, interval in milliseconds, buffered POST count, stream seconds,
-noGRPCHeader, noSSEHeader. It preserves mode and XMUX. Item `17` restores `auto`,
+noGRPCHeader, noSSEHeader. It preserves mode and XMUX. Item `19` restores `auto`,
 XMUX `16-32/600-900/1800-3000`, Padding `100-1000`, both headers `false`, and limits
 `1000000/30/30/20-80`, preserving path/Host. Each focused edit changes only its
 selected fields and reuses preview, confirmation, publication, and recovery.
@@ -249,13 +315,13 @@ The values are `noGRPCHeader` followed by `noSSEHeader`. `true` removes the
 client stream POST gRPC Content-Type or server download SSE Content-Type,
 respectively. Packet-up requests already lack that gRPC header. Explicit `false`
 is retained; clear deletes both fields and restores defaults. Either explicit
-field requires `x-padm-xhttp-headers`. Menu items `10` and `11` set and clear them.
+field requires `x-padm-xhttp-headers`. Menu items `14` and `15` set and clear them.
 The four limits are `scMaxEachPostBytes`, `scMinPostsIntervalMs`,
 `scMaxBufferedPosts`, and `scStreamUpServerSecs`. The first three accept integer
 values from `0` through `2147483647`; the last accepts an integer or an ordered
 range whose endpoints are in the same bounds. `0` and `0-0` remain in the spec,
 server config, and URI, while status reports the core defaults
-`1000000/30/30/20-80`. Empty input uses those defaults. Menu items `12` and `13`
+`1000000/30/30/20-80`. Empty input uses those defaults. Menu items `16` and `17`
 set and clear the limits, and explicit fields require `x-padm-xhttp-limits`.
 Clear deletes the fields and restores defaults. Other edits retain the limits,
 and copies/derivations inherit them. Defaults add no spec or URI fields, and
@@ -264,7 +330,7 @@ Other listeners, XMUX, Padding, credentials, subscription/share groups, quotas,
 and totals are preserved. Header changes do not establish
 camouflage or performance benefits.
 
-Menu item `18` sets the `xhttp.headers` JSON object and `19` deletes it. This
+Menu item `20` sets the `xhttp.headers` JSON object and `21` deletes it. This
 supports client request headers for one existing v3 Xray XHTTP listener, with
 1-8 entries. Names use 1-64 letters, digits, or hyphens, start with a letter or
 digit, and must be unique without regard to case. Values allow 0-256 printable
@@ -278,7 +344,7 @@ derivations retain them, as do presets, advanced edits, and recommended defaults
 Headers appear in share links and subscriptions. They do not configure server
 response headers or provide access authentication.
 
-Menu item `20` binds a download port and `21` clears it. First register an extra
+Menu item `22` binds a download port and `23` clears it. First register an extra
 port on the same listener through entry port management; it must not be the
 default share port. Base ports, default share ports, other listeners' ports,
 and unregistered ports are rejected. The edit creates no backend or port
@@ -292,9 +358,9 @@ use the same output. Presets, advanced edits, and recommended defaults retain
 the binding. Copies and derivations keep the source binding but clear it on the
 new listener, which needs its own registered extra port.
 
-Menu item `22` or `--xhttp-download-settings <listener ID> <JSON>` sets an explicit
+Menu item `24` or `--xhttp-download-settings <listener ID> <JSON>` sets an explicit
 download address and identity in `xhttp.download`. It is mutually exclusive with
-`download_port`: setting either form clears the other, and item `21` or
+`download_port`: setting either form clears the other, and item `23` or
 `--xhttp-download-clear` clears both. The complete object requires `address`,
 `port`, `security`, `server_name`, `host`, `path`, and `mode`. Address accepts a
 hostname or strict IPv4/IPv6; SNI and Host require hostnames, and path follows the
@@ -304,7 +370,7 @@ TLS requires `alpn:["h2"]` or `["h3"]`; Reality requires a 43-character base64ur
 the other security type and additional advanced fields are rejected. The object
 requires `x-padm-xhttp-download-settings`; status adds `download_settings`
 (`null` by default). URI output uses this object's address, security identity,
-and three XHTTP fields without inheriting upload advanced parameters. Other
+and three XHTTP fields, plus the listener's explicit `xPaddingBytes` when present. Other
 edits retain the object; copies and derivations clear it only on the new
 listener, and server configuration omits these client fields.
 This manages client metadata only. An external frontend must already exist and
@@ -702,7 +768,7 @@ Other client imports, native hosts, arm64, public networks,
 automatic TUIC client hopping, old-session drainage and complete Hy2/TUIC hopping remain `deferred`.
 
 CDN entry management at `3 → 7` overrides client connection addresses for
-existing `2` Reality XHTTP and `21/22/23/24/25` WS/HTTPUpgrade/gRPC TLS listeners in local links, the main subscription
+existing `2` Reality XHTTP, `32` XHTTP TLS, and `21/22/23/24/25` WS/HTTPUpgrade/gRPC TLS listeners in local links, the main subscription
 and share groups. Optional v3 `cdn_entries` contains up to 16 `{listener_id, addresses}`
 records, each with 1–16 unique IP addresses or domain names. URLs, ports, whitespace
 and empty items are rejected. Without an override, links use the original server.
@@ -720,11 +786,11 @@ padm-docker edit --cdn-entry-clear entry-ws --confirm PADM-DOCKER-EDIT
 
 Clearing restores the original address. Listener deletion removes its override;
 copying does not inherit it. Changes use the existing candidate, confirmation and
-failure recovery transaction, which recreates services on commit. Ordinary spec
+failure recovery transaction. XHTTP client-only edits publish subscriptions in place when eligible. Ordinary spec
 editing cannot replace CDN overrides. Bundles without `x-padm-cdn-entry-addresses`
 reject configuration, updates and restoration containing the field.
-Overrides for `24/25` also require `x-padm-cdn-grpc-tls`; protocol `2` requires
-`x-padm-cdn-xhttp` and changes only the upstream connection address, preserving Reality
+Overrides for `24/25` also require `x-padm-cdn-grpc-tls`. Protocols `2` and `32` require
+`x-padm-cdn-xhttp` and change only the upload connection address, preserving the TLS or Reality
 identity and any independent download address. Older bundles can still handle the original
 three override types and gRPC TLS listeners without overrides.
 Protocol `2` still needs an upload address that accepts Reality handshakes. To use a CDN's
@@ -767,7 +833,7 @@ values without renumbering existing internal ports. Listener identities, public 
 and internal listeners in the same container network namespace must not conflict.
 For an existing managed deployment, `edit --spec` supports these listener changes
 through the same preview, validation, and confirmation flow.
-Deleting the last eligible publishing listener (`21–25/27/29`) disables subscription publishing. The spec retains TLS
+Deleting the last eligible publishing listener (`21–25/27/29/32`) disables subscription publishing. The spec retains TLS
 while traditional TLS fallback, Hysteria2, AnyTLS, NaiveProxy, TUIC, or direct Trojan remains; otherwise it sets `tls` to `null`,
 while retaining TLS/ACME files and the token. Shadowsocks does not require TLS.
 All 16 public protocols support installation, adding and editing listeners, copying,
@@ -1631,7 +1697,7 @@ Success, failure and signals restore the original containers. Originally stopped
 remain stopped. acme.sh decides whether renewal is due, including ARI, before ports are published
 or services paused. Failed restoration retains container IDs in the private candidate's
 `challenge.json` and prevents starting another domain.
-Webroot requires an existing managed Nginx listener `21`-`25`/`27`/`29` and explicit v3
+Webroot requires an existing managed Nginx listener `21–25/27/29/32` and explicit v3
 `.tls.http01=true`; old specs do not automatically expose port `80`.
 A dedicated dual-stack `80:8088` HTTP vhost serves only standard challenge token paths
 for the current TLS domain, independently of site, redirect, proxy and subscription rules.
@@ -1772,7 +1838,7 @@ tasks. Non-DNS registrations must not contain credentials.
 ACME recovery accepts only acme.sh `3.1.6`, one domain and EC-P256 account and domain keys.
 Standalone HTTP-01 on `8080` requires a matching schema `2` registration and `.tls.http01` disabled.
 Managed webroot requires a matching schema `3` registration, `.tls.http01` enabled and an existing
-Nginx TLS listener `21`-`25`/`27`/`29`. Its path is fixed at `/var/lib/padm/acme-webroot`;
+Nginx TLS listener `21–25/27/29/32`. Its path is fixed at `/var/lib/padm/acme-webroot`;
 self-listening port fields and custom paths are rejected.
 TLS-ALPN-01 requires matching schema `4`/`alpn` registration, `Le_Webroot='alpn'`
 and `Le_TLSPort='8443'`, with no `Le_HTTPPort`. A valid HTTP-01 listener may coexist;

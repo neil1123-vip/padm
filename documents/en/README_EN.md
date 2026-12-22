@@ -21,7 +21,8 @@ For a first native deployment, open `1. 安装与重装` (Install & reinstall) a
 | Scenario | Menu entry | Notes |
 | --- | --- | --- |
 | 🧭 Direct connection with your own domain | `1. 推荐直连 Reality Vision` | Recommended for a first deployment. Point the domain to this server. |
-| 🌐 CDN or reverse proxy | `2. 推荐 CDN Reality XHTTP` | The client needs XHTTP support. |
+| 🌐 HTTPS CDN or reverse proxy | `5. 自定义安装` → Xray → VLESS XHTTP TLS | Protocol ID `32` requires a domain and a managed certificate. |
+| 🌐 Direct XHTTP | `2. 直连 Reality XHTTP` | The client needs XHTTP support. |
 | 📍 No domain | `3. 无域名 Reality` | Use the server IP or a custom entry host without a local TLS certificate. |
 | 🛡️ TLS fingerprint resistance | `4. TLS 指纹抗性 NaiveProxy` | Requires your own domain and a trusted certificate. |
 | 🧰 Legacy clients or migration | `6. 传统 TLS 兼容安装` | For clients that require WS/TLS, VMess, Trojan, or similar protocols. |

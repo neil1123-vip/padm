@@ -735,6 +735,13 @@ runRegressionDockerContractsAggregateContract() (
     printf '%s\n' "${PROJECT_ROOT}/docker/tests/control-two-deployment-real.py --log-schedule-cron-only" >"${expectedLog}"
     cmp -s "${expectedLog}" "${callLog}"
 
+    : >"${callLog}"
+    PADM_REGRESSION_SUPPRESS_DONE=1 runRegisteredRegressionMain docker-xhttp-front-real
+    PADM_REGRESSION_SUPPRESS_DONE=1 runRegisteredRegressionMain docker-xhttp-benchmark
+    printf '%s\n' "${PROJECT_ROOT}/docker/tests/xhttp-front-real.py" \
+        "${PROJECT_ROOT}/docker/tests/xhttp-front-real.py --benchmark" >"${expectedLog}"
+    cmp -s "${expectedLog}" "${callLog}"
+
     # 两种共存入口共用矩阵，必须精确选择协议，不能误跑默认 Vision。
     : >"${callLog}"
     PADM_REGRESSION_SUPPRESS_DONE=1 runRegisteredRegressionMain docker-reality-stream-cli-real
@@ -905,7 +912,7 @@ runDockerXhttpParallelContract() (
     }
     runDockerXhttpEditRegression || status=$?
     [[ "${status}" == 7 ]]
-    [[ "$(<"${callLog}")" == $'xhttp-preset\nrunDockerXhttpPresetRegression\nxhttp-padding\nrunDockerXhttpPaddingRegression\nxhttp-headers\nrunDockerXhttpHeadersRegression\nxhttp-limits\nrunDockerXhttpLimitsRegression\nxhttp-download\nrunDockerXhttpDownloadRegression' ]]
+    [[ "$(<"${callLog}")" == $'xhttp-preset\nrunDockerXhttpPresetRegression\nxhttp-padding\nrunDockerXhttpPaddingRegression\nxhttp-headers\nrunDockerXhttpHeadersRegression\nxhttp-limits\nrunDockerXhttpLimitsRegression\nxhttp-download\nrunDockerXhttpDownloadRegression\nxhttp-front\nrunDockerXhttpFrontRegression' ]]
 )
 
 runDockerRecoveryParallelContract() (

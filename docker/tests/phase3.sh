@@ -2592,7 +2592,7 @@ validateFeatureMatrix() {
         .network_mode == "bridge" and .host_capabilities == [] and
         if .status == "supported" then
           (.profiles | sort) == ([.cores[] | "core-\(.)"] +
-            (if (.id >= 21 and .id <= 25) or .id == 27 or .id == 29 then ["nginx"] else [] end) | sort)
+            (if (.id >= 21 and .id <= 25) or .id == 27 or .id == 29 or .id == 32 then ["nginx"] else [] end) | sort)
         else .profiles == [] end) and
       (.features | type == "object" and keys == ($legacy | sort)) and
       (.feature_matrix | type == "object" and length > 0) and
@@ -2648,8 +2648,8 @@ validateFeatureMatrix() {
       $matrix.feature_matrix["geo-data"].status == "supported" and
       $matrix.feature_matrix["reality-target-management"].status == "supported" and
       $matrix.feature_matrix["reality-parameter-management"].status == "supported" and
-      ([.protocols[] | select(.status == "supported") | .id] | sort) == [1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31] and
-      .feature_matrix.subscription.requires == {protocol_ids: [21, 22, 23, 24, 25, 27, 29], tls: true} and
+      ([.protocols[] | select(.status == "supported") | .id] | sort) == [1, 2, 3, 4, 5, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] and
+      .feature_matrix.subscription.requires == {protocol_ids: [21, 22, 23, 24, 25, 27, 29, 32], tls: true} and
       (.feature_matrix.subscription.profiles | sort) == ["nginx", "subscription"]
     ' "$1" >/dev/null 2>&1
 }

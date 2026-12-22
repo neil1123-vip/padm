@@ -32,7 +32,7 @@ wget -O /root/install-docker.sh "https://raw.githubusercontent.com/neil1123-vip/
 
 交互终端安装成功后自动进入菜单。选择 `1. 安装与重装 → 1. 首次配置` 设置核心、协议、地址和证书。以后运行 `padm-docker` 或 `padm-docker menu` 打开菜单。尚未部署服务时，也可在交互终端运行 `padm-docker setup` 直接进入首次配置。
 当前向导支持 Xray Reality Vision/XHTTP/gRPC、sing-box Reality Vision/gRPC/Hysteria2/AnyTLS/NaiveProxy/Shadowsocks/TUIC，以及两核心 direct Trojan、VMess HTTPUpgrade TLS，
-以及 Xray VLESS WS TLS、VMess WS TLS、VLESS/Trojan gRPC TLS、VLESS TCP TLS Vision、Trojan TLS fallback 或 Reality Vision + WS TLS；
+以及 Xray VLESS XHTTP TLS、VLESS WS TLS、VMess WS TLS、VLESS/Trojan gRPC TLS、VLESS TCP TLS Vision、Trojan TLS fallback 或 Reality Vision + WS TLS；
 已有部署可从同一菜单选择重装，或改用下述保身份编辑入口。
 16 个公开协议的管理状态已按声明的核心和组合更新为 `supported`；
 新增、编辑、复制、保身份重建、删除、分享和失败恢复均有命令入口。
@@ -69,8 +69,8 @@ padm-docker status
 
 选择检测 Reality 候选时，向导先验签并准备探测镜像。最终确认后，向导生成 UUID、Reality 参数和订阅 token，并准备候选配置与证书。
 没有 `cosign` 时停止，不自动从未验证来源安装验证器，也不能跳过验签。
-WS/HTTPUpgrade/gRPC TLS、传统 TLS fallback、Hysteria2、AnyTLS、NaiveProxy、TUIC 和 direct Trojan 可选择已有受管证书、导入完整证书链与私钥，或使用 DNS-01/HTTP-01 standalone/TLS-ALPN-01；
-私钥和 DNS 凭据必须是仅持有者可读的普通文件。订阅发布要求至少一个 Nginx TLS `21–25` 或 Xray TLS fallback `27/29` 入口和同域受管证书，可仅使用 sing-box HTTPUpgrade `23`。
+WS/HTTPUpgrade/gRPC/XHTTP TLS、传统 TLS fallback、Hysteria2、AnyTLS、NaiveProxy、TUIC 和 direct Trojan 可选择已有受管证书、导入完整证书链与私钥，或使用 DNS-01/HTTP-01 standalone/TLS-ALPN-01；
+私钥和 DNS 凭据必须是仅持有者可读的普通文件。订阅发布要求至少一个 Nginx TLS `21–25/32` 或 Xray TLS fallback `27/29` 入口和同域受管证书，可仅使用 sing-box HTTPUpgrade `23` 或 Xray XHTTP TLS `32`。
 发布复用已有 Nginx 和 subscription 服务，不新增独立发布域名、证书或服务；
 没有协议 `21` 时启用发布需要 bundle 能力 `x-padm-subscription-nginx-tls`；含 `27/29` 的发布还需要 `x-padm-subscription-fallback-tls`，关闭发布的旧子集保持兼容。
 fallback 的 HTTP/1.1 和 HTTP/2 后端均提供相同订阅路由，不新增公开端口或 Nginx TLS 私钥挂载。
@@ -120,7 +120,7 @@ TLS 域名与凭据冻结；支持通用字段编辑、跨核心复制和删除�
 VMess WS TLS 在 Xray 首配中选 `12`，复用 Nginx、受管 TLS 和 UUID 流量账号；
 固定 `alterId=0`，可输出标准 Base64 `vmess://` 链接。协议 22 可与 VLESS WS TLS 共用 Nginx，
 也可复用自身同域 Nginx TLS 入口发布 HTTPS 订阅；不接受 sing-box、宿主集成或跨核心复制。
-VMess HTTPUpgrade TLS 在 Xray 或 sing-box 首配中选 `13`，复用 Nginx 和受管 TLS；
+VMess HTTPUpgrade TLS 在 Xray 首配中选 `8`，在 sing-box 首配中选 `9`，复用 Nginx 和受管 TLS；
 使用独立 `httpupgrade` 字段、固定 `alterId=0`，链接的 `net=httpupgrade`，路径为 `/` 加受管路径段，不附加 `ws`。
 支持路径编辑和跨核心复制，同一 UUID 共享流量及额度；两核心均可复用自身同域 Nginx TLS 入口发布 HTTPS 订阅，不接受宿主集成。
 VLESS/Trojan gRPC TLS 在 Xray 首配中分别选 `14`/`15`，复用 Nginx HTTP/2、受管 TLS 和 UUID 流量账号；
@@ -157,11 +157,52 @@ TUIC 时长接受 1–6 位正整数加 `ms/s/m/h`，恢复推荐值为 `cubic/3
 仅改选中字段，保留认证、TLS、其它入口、其它参数和累计额度；
 沿用预览、确认、发布和失败恢复；宿主集成组合仍拒绝，TUIC 范围转发见下文。
 
-Docker `协议与入口 → XHTTP 管理` 可管理已有 v3 Xray 协议 `2` 的模式、
+### XHTTP 链路诊断
+
+在 `协议与入口 → XHTTP 管理` 中选择 `27` 可查看所有入口。命令行也可以指定入口。
+
+```bash
+padm-docker protocol xhttp-diagnose
+padm-docker protocol xhttp-diagnose entry-xhttp
+padm-docker protocol xhttp-diagnose entry-xhttp --client-log-stdin
+```
+
+最后一条命令等待 10 秒，读取一行最多 4096 字节的 Xray 客户端 `XHTTP is dialing to` 日志。
+诊断不回显原文。只在指定入口并提供此选项时读取日志。`observation` 为 `unavailable` 表示未提供，
+`invalid` 表示格式无效，`unmatched` 表示地址、默认分享端口或 Host 不符。
+匹配入口后，`matched` 和 `mismatch` 表示观测到的模式及 HTTP 版本与[预期](protocols.md#如何核对实际拨号)是否一致。
+`checks.config_match` 反映部署记录和本地配置是否一致，多个入口共用这项检查。
+容器状态无法读取或服务不适用时显示 `null`。诊断不重启服务，也不主动连接外部 CDN。
+
+开发回归使用 `.\shell\regression\run-docker.ps1 -Selector docker-xhttp-front-real -Jobs 2`，
+验证原始 URI 和原生 Clash Meta YAML 在 Mihomo `v1.19.28` 上的 TLS 校验及上下行传输。
+将 selector 换成 `docker-xhttp-benchmark` 可用 Xray `26.11.9` 对比五个预设。两项均需本地备好
+`run-docker.ps1` 中指定的镜像。性能结果在 `regression.log` 的 `docker-xhttp-benchmark=` JSON 行中。
+它们只反映隔离的 Linux amd64 和本地 Nginx。比较时请单独运行，保持相同的机器和负载。
+
+### XHTTP 入口与参数
+
+Docker 首配选择 Xray，再选 `13. VLESS XHTTP TLS + Nginx`（协议 ID `32`）。
+填写源站 TLS 域名和公开端口，配置同域受管证书。Nginx 在公网端口终止 TLS 并启用
+HTTP/2，通过 `grpc_pass` 转发指定路径到内部 Xray 后端，站点和 HTTPS 订阅可共用该入口。
+协议 `32` 要求 v3 规格、bridge 网络和带 `x-padm-xhttp-front` 能力的 bundle。
+规格以 `xhttp_front` 保存域名和内部端口，以 `xhttp` 保存传输设置。
+
+XHTTP Host 必须与受管 TLS 域名一致，域名变更请使用 TLS 域名迁移。
+路径以 `/` 开头，可使用多段路径。禁止根路径、空段、`.`、`..`，以及
+`/subscriptions`、`/.well-known` 下的路径，避免占用订阅和证书验证路由。
+客户端链接使用 `security=tls` 和 `alpn=h2`，同入口下行端口别名也使用 TLS/HTTP/2。
+部署 CDN 的要求见 [XHTTP 与 CDN](protocols.md#xhttp-与-cdn)。
+
+Docker `协议与入口 → XHTTP 管理` 可管理已有 v3 Xray 协议 `2` 和 `32` 的模式、
 路径/Host、预设、XMUX、Padding、首部、四项原生 packet/stream limits 及下行分离：
 
 ```bash
 padm-docker protocol xhttp-status entry-xhttp
+padm-docker edit --xhttp-preset entry-xhttp kernel --preview
+padm-docker edit --xhttp-xmux entry-xhttp 16-32 600-900 1800-3000 --preview
+padm-docker edit --xhttp-connections entry-xhttp 3 600-900 1800-3000 --preview
+padm-docker edit --xhttp-xmux-clear entry-xhttp --preview
 padm-docker edit --xhttp-headers entry-xhttp true false --preview
 padm-docker edit --xhttp-headers entry-xhttp true false --confirm PADM-DOCKER-EDIT
 padm-docker edit --xhttp-headers-clear entry-xhttp --confirm PADM-DOCKER-EDIT
@@ -177,6 +218,21 @@ padm-docker edit --xhttp-path-host entry-xhttp /padm/new-path www.example.com --
 padm-docker edit --xhttp-advanced entry-xhttp 128-256 2000000 20 50 30-40 true false --preview
 padm-docker edit --xhttp-defaults entry-xhttp --confirm PADM-DOCKER-EDIT
 ```
+
+两版使用[相同的预设](protocols.md#xhttp-与-cdn)。菜单 `25` 选择内核默认，`26` 自定义连接数。
+`--xhttp-xmux` 设置每连接并发数，`--xhttp-connections` 设置连接数并要求发布包支持
+`x-padm-xhttp-max-connections`。两种命令的后两项均为请求数和复用秒数。
+`--xhttp-concurrency` 只切换并发限制，保留请求数与复用时间。
+清除 XMUX 后状态为 `xmux: null`、`explicit: false`，订阅跟随客户端内核。
+
+只调整 XMUX、下行绑定或 CDN 连接地址时，PADM 会比较运行配置、镜像、挂载和服务状态。
+条件满足时，保留容器并逐个更新主订阅与分享组文件。发布失败时从备份恢复。
+服务端模式、路径或 Host 改变，或无法确认运行环境一致时，仍会走常规部署流程，连接可能中断。
+
+单个订阅文件原子替换，发布期间不同 token 可能短暂返回不同版本。断电或强制结束进程
+（`SIGKILL`）后若出现版本不一致，先确认没有编辑进程在运行，再核对本次编辑前的
+`backups/configure.*/` 快照。用同一快照恢复 `config/spec.json` 和 `data/subscription/`
+内对应的文件，保留在线目录和原有权限，最后重新下载主订阅与分享组核对。
 
 菜单 `6` 单独设置 `auto/packet-up/stream-up`；`11` 同时设置安全路径和非空域名 Host。
 `18` 一次设置七项高级参数，顺序为 Padding、POST 字节数、间隔毫秒、
@@ -231,7 +287,7 @@ Reality 公钥、short ID、SNI、路径、Host 和其它 XHTTP 参数，下行�
 `security=reality` 必须指定 43 位 base64url `public_key` 和 1–8 字节小写十六进制 `short_id`，
 不能混入另一安全类型的字段或其它高级参数。显式对象要求
 `x-padm-xhttp-download-settings`，状态新增 `download_settings`（缺省 `null`）。
-URI 使用对象自己的地址、安全身份和三项 XHTTP 字段，不继承上行高级参数；
+URI 使用对象自己的地址、安全身份和三项 XHTTP 字段。入口显式设置的 `xPaddingBytes` 会同步到下行。
 预设及其它编辑保留对象，复制/派生只清除新入口对象，服务端配置不写入客户端字段。
 本功能只管理客户端元数据，外部前置必须已部署并转回同一 XHTTP handler 及认证。
 不会自动建设 TLS/H3/CDN 拓扑，也不能将上下行指向无会话关联的独立后端；
@@ -257,7 +313,7 @@ Xray 直接终止 TLS，未命中协议的 HTTP/1.1 和 HTTP/2 请求通过 PROX
 默认首页不写入站点目录，已有 `/etc/padm-docker/data/static/index.html` 优先；
 支持通用字段编辑、同核复制/删除与链接；默认页、静态目录、302 和 ALPN 已支持事务管理，4A.9 可复用自身 fallback 发布 HTTPS 订阅，宿主集成与独立发布域名仍未开放。
 
-Docker 菜单 `4 → 1. 传统 TLS fallback 维护` 管理已有 Nginx TLS 入口 `21–25`、fallback `27`/`29`
+Docker 菜单 `4 → 1. 传统 TLS fallback 维护` 管理已有 Nginx TLS 入口 `21–25/32`、fallback `27`/`29`
 或 Hysteria2 的静态网页：
 
 ```bash
@@ -283,7 +339,7 @@ padm-docker edit --site-default --confirm PADM-DOCKER-EDIT
 规格要求控制 bundle 声明 `x-padm-site-content`；受管 webroot 与 standalone HTTP-01 见证书管理。
 
 菜单 `4 → 1 → 8. 发布内置站点` 可选择 `notes`、`photos` 或 `docs`。内置主题仅适用于
-已有 v3 Nginx TLS `21–25`（含纯/混合 sing-box `23`）、Xray fallback `27/29`
+已有 v3 Nginx TLS `21–25/32`（含纯/混合 sing-box `23`）、Xray fallback `27/29`
 或 sing-box Hysteria2；其它不提供网站的 Reality 入口可共存。选主题后可输入站名，
 回车使用主题默认值，`0` 返回；CLI `--site-title` 仅配合 `--site-template`，
 接受 2–60 个字符，拒绝纯空白和控制字符，HTML 特殊字符转义后写入网页。主题从验签后的
@@ -982,7 +1038,7 @@ Hy2 使用客户端原生默认 30 秒随机换端口，最多观察 300 秒，�
 其它客户端导入、原生宿主、arm64、公网、TUIC 客户端自动跳跃、
 旧会话排空及完整 Hy2/TUIC 跳跃仍为 `deferred`。
 
-菜单“协议与入口 → CDN 入口管理”（`3 → 7`）可为已有 `2` Reality XHTTP 及 `21/22/23/24/25` WS/HTTPUpgrade/gRPC TLS
+菜单“协议与入口 → CDN 入口管理”（`3 → 7`）可为已有 `2` Reality XHTTP、`32` XHTTP TLS 及 `21/22/23/24/25` WS/HTTPUpgrade/gRPC TLS
 入口设置多个 IP 或域名，覆盖自用链接、主订阅和分享组中的连接地址。
 v3 可选 `cdn_entries` 保存最多 16 项 `{listener_id, addresses}`，每项 1–16 个唯一地址；
 不含该字段时使用原服务器地址。地址不接受 URL、端口、空白或空项。
@@ -998,11 +1054,11 @@ padm-docker edit --cdn-entry-clear entry-ws --confirm PADM-DOCKER-EDIT
 ```
 
 清除后恢复原地址；删除入口同步清理覆盖，复制入口不继承。
-专项编辑沿用候选、确认和失败恢复事务，提交会按现有流程重建服务。
+专项编辑沿用候选、确认和失败恢复事务。符合 XHTTP 客户端专项门禁时原位发布订阅。
 普通规格编辑不能改写 CDN 覆盖；旧 bundle 缺少 `x-padm-cdn-entry-addresses`
 时拒绝带该字段的配置、更新和恢复。仅覆盖 `24/25` 时另要求
-`x-padm-cdn-grpc-tls`；协议 `2` 另需 `x-padm-cdn-xhttp`，只替换上行连接地址，
-保留 Reality 身份及独立下行地址。旧包可继续处理原三种覆盖及没有覆盖的 gRPC TLS。
+`x-padm-cdn-grpc-tls`。协议 `2` 和 `32` 另需 `x-padm-cdn-xhttp`，只替换上行连接地址，
+保留 TLS 或 Reality 身份及独立下行地址。旧包可继续处理原三种覆盖及没有覆盖的 gRPC TLS。
 协议 `2` 的上行仍需能够接收 Reality 握手的地址。使用 CDN 的 HTTPS/H3 边缘做下行时，
 用 `--xhttp-download-settings` 显式指定下行地址、TLS 身份和 `alpn:["h3"]`，
 并将下行前置接到处理上行请求的同一 XHTTP handler。
@@ -1048,7 +1104,7 @@ padm-docker edit --protocol-rebuild entry-1 --confirm PADM-DOCKER-EDIT
 CLI 使用 `--tls-domain` 以及互斥的 `--tls-existing`、`--tls-import <证书链> <私钥>`、
 `--tls-dns <邮箱> <dns_provider> <私密凭据文件>`、`--tls-standalone <邮箱>` 或 `--tls-alpn <邮箱>`。
 Nginx TLS 协议还可选 `--tls-webroot <邮箱>`：先以临时 Nginx 提供 HTTP-01，
-取得证书后由正式 Nginx 持久监听双栈公网 `80`。仅支持 `21–25/27/29`，
+取得证书后由正式 Nginx 持久监听双栈公网 `80`。仅支持 `21–25/27/29/32`，
 不接管无关端口服务；引导期间可能暂停本部署的 80 所在容器及其 HTTPS。
 已有受管/导入证书可做完整候选预览；ACME 预览只校验计划，不申请证书或暂停服务，
 交互确认或显式 `--confirm` 后才申请，再验证完整候选并提交。
@@ -1131,7 +1187,7 @@ gRPC TLS 对应 `grpc_tls.backend_port` 与 `grpc_tls.tls_port`，
 传统 TLS fallback 对应 `fallback_tls.http_port` 与 `fallback_tls.http2_port`。
 不重排已有内部端口；后端监听按实际核心避让，Nginx TLS 与 fallback 端口全局避让，公开端口不得冲突。
 已有部署的 `edit --spec` 也支持这些入口变更，仍经过相同的预览、校验与确认。
-删除最后一个适用发布入口（`21–25/27/29`）会关闭订阅；仍有 Hysteria2、AnyTLS、NaiveProxy、TUIC 或 direct Trojan 时保留规格中的 TLS，
+删除最后一个适用发布入口（`21–25/27/29/32`）会关闭订阅；仍有 Hysteria2、AnyTLS、NaiveProxy、TUIC 或 direct Trojan 时保留规格中的 TLS，
 否则将 `tls` 设为 `null`，受管 TLS/ACME 文件与 token 均保留。
 Nginx 端轮换、核心端受管 TLS 底座及 Reality XHTTP/gRPC、Hysteria2/AnyTLS/NaiveProxy/Shadowsocks/TUIC/direct Trojan/VMess WS/HTTPUpgrade/gRPC TLS/传统 TLS fallback 基础入口已交付；
 逐入口 Reality 参数重生成、目标库/扫描、有限 443 共存与 XHTTP 管理已交付，具体边界见各专项说明。
@@ -1863,7 +1919,7 @@ TLS-ALPN-01 复用同一申请、恢复及续期事务，使用非 root ops 的 
 仅暂停本部署原运行的 `443` 拥有者，同容器其它端口也会短暂停机，
 无关 `80` 服务保持运行；Fail2ban 保护的 Nginx 拒绝自监听停启。
 尚未验收公网 CA、原生宿主生命周期和原生双架构，完整 ACME 能力仍为 `deferred`。
-webroot 必须已有受管 Nginx 入口 `21–25`/`27`/`29`，先显式设置 v3 `.tls.http01=true`；
+webroot 必须已有受管 Nginx 入口 `21–25/27/29/32`，先显式设置 v3 `.tls.http01=true`；
 旧规格不自动开放 `80`。专用 HTTP vhost 固定双栈 `80:8088`，只服务当前 TLS 域名的标准
 `/.well-known/acme-challenge/<token>`，不沿用站点重定向、代理或订阅规则。
 Nginx 只读挂载稳定的 `data/acme-webroot`；ops 仅写本次独占 `active/`，完成或中断清理该子目录，
@@ -1970,7 +2026,7 @@ Geo 接受包含 Xray 且 `state.enabled` 为布尔值的固定版本受管库�
 `0700/0600 root:root` 权限，非 DNS 登记不得夹带凭据，不安装续期调度；启用登记仅接受下述受限组合。
 ACME 数据仅接受 acme.sh `3.1.6` 的单域名、账户及域名 EC-P256：
 standalone HTTP-01 `8080` 须匹配 schema `2` 登记且关闭 `.tls.http01`；
-受管 webroot 须匹配 schema `3` 登记、开启 `.tls.http01` 并已有 Nginx TLS 入口 `21–25/27/29`。
+受管 webroot 须匹配 schema `3` 登记、开启 `.tls.http01` 并已有 Nginx TLS 入口 `21–25/27/29/32`。
 webroot 固定为 `/var/lib/padm/acme-webroot`，不得残留自监听端口或自定义路径。
 TLS-ALPN-01 须匹配 schema `4`／`alpn` 登记、`Le_Webroot='alpn'` 和固定 `Le_TLSPort='8443'`，
 不得残留 `Le_HTTPPort`；可保留合法 HTTP-01 入口，后续续期仍重新预检 `443` 归属。

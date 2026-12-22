@@ -87,6 +87,7 @@ dockerMenuProtocolName() {
     29) printf 'Trojan TCP TLS fallback' ;;
     30) printf 'Shadowsocks' ;;
     31) printf 'TUIC' ;;
+    32) printf 'VLESS XHTTP TLS + Nginx' ;;
     *) printf '未知协议（%s）' "$1" ;;
     esac
 }
@@ -343,7 +344,8 @@ dockerMenuInstall() {
     while :; do
         DOCKER_MENU_SIGNAL=0
         dockerMenuHeader 'Docker 安装与重装'
-        menuLine '直连可选 Reality Vision，经 CDN 可选 Reality XHTTP。NaiveProxy 需要真实域名和证书。'
+        menuLine '直连可选 Reality Vision，经 CDN 可选 Reality XHTTP。'
+        menuLine 'XHTTP TLS + Nginx 和 NaiveProxy 需要真实域名和证书。'
         menuMutedLine '如需保留现有身份与配置，请到「核心与服务」编辑配置。'
         dockerMenuOptions '1. 首次配置' '2. 重新选择核心与协议' '3. 从完整规格重装' '0. 返回'
         if ! dockerSetupReadChoice choice '请选择编号（0 或回车返回）: '; then
@@ -431,7 +433,7 @@ dockerMenuProtocols() {
             printf '%s\n' '1 Reality Vision / 2 Reality XHTTP / 26 Reality gRPC' \
                 '3 Hy2 / 4 AnyTLS / 5 NaiveProxy / 30 Shadowsocks2022 / 31 TUIC / 28 Trojan direct' \
                 '21 VLESS WS / 22 VMess WS / 23 VMess HTTPUpgrade / 24 VLESS gRPC TLS / 25 Trojan gRPC TLS' \
-                '27 VLESS TLS Vision / 29 Trojan TLS fallback'
+                '27 VLESS TLS Vision / 29 Trojan TLS fallback / 32 VLESS XHTTP TLS + Nginx'
             dockerSetupRead protocol '目标协议 ID（0 返回）: ' &&
                 [[ -n "${protocol}" ]] || continue
             dockerSetupRead port '新公开端口（0 返回）: ' &&
@@ -557,17 +559,20 @@ dockerMenuPortHopping() {
 }
 
 dockerMenuXhttp() {
-    local choice listener preset concurrency requests seconds padding noGrpc noSse post interval buffered mode path host headers downloadPort
+    local choice listener protocol preset concurrency requests seconds padding noGrpc noSse post interval buffered mode path host headers downloadPort
     local downloadAddress downloadSecurity downloadServerName downloadAlpn downloadPublicKey downloadShortId downloadSettings
-    local status snapshot currentValues currentConcurrency currentRequests currentSeconds currentPadding
+    local status snapshot currentValues currentConcurrency currentConnections currentRequests currentSeconds currentPadding
+    local xmuxLimit xmuxLimitLabel xmuxLimitOption
     local currentNoGrpc currentNoSse currentPost currentInterval currentBuffered currentKeepalive currentMode currentPath currentHost
     local -a menuActionNumbers=()
     while :; do
         DOCKER_MENU_SIGNAL=0
-        dockerMenuHeader 'Docker XHTTP 管理（已有 Xray Reality 入口）'
+        dockerMenuHeader 'Docker XHTTP 管理'
+        menuMutedLine '支持 Xray Reality XHTTP 和 VLESS XHTTP TLS + Nginx 入口。'
+        menuMutedLine 'XMUX 缺省时跟随客户端内核。切换模式后请刷新客户端订阅并重新连接。'
         dockerMenuOptions --map '普通设置' '1. 查看状态' '2. 日常预设' '3. 兼容预设' '4. 流式预设' \
-            '5. 单并发预设' '14. 设置模式' \
-            '高级设置' '23. XMUX 日常并发' '24. XMUX 单并发' '6. 自定义 XMUX' '7. 恢复缺省 XMUX' \
+            '5. 每连接单请求测速预设' '14. 设置模式' \
+            '高级设置' '23. XMUX 日常并发' '24. XMUX 每连接单请求' '6. 自定义 XMUX 并发' '7. 恢复缺省 XMUX' \
             '15. 设置路径和 Host' \
             '8. 设置 Padding' '9. 恢复缺省 Padding' \
             '10. 设置首部开关' '11. 恢复缺省首部' \
@@ -575,7 +580,9 @@ dockerMenuXhttp() {
             '16. 统一高级参数' '17. 恢复推荐默认' \
             '18. 设置请求首部（JSON）' '19. 清除请求首部' \
             '实验功能' \
-            '20. 设置下行端口' '21. 关闭上下行分离' '22. 设置独立下行' '0. 返回'
+            '20. 设置下行端口' '21. 关闭上下行分离' '22. 设置独立下行' \
+            '客户端预设与复用' '25. 内核默认预设' '26. 自定义 XMUX 连接数' \
+            '27. 链路诊断与客户端兼容性' '0. 返回'
         if ! dockerSetupReadChoice choice '请选择编号（0 或回车返回）: '; then
             [[ "${DOCKER_MENU_SIGNAL}" -ne 130 ]] || continue
             return 0
@@ -583,7 +590,8 @@ dockerMenuXhttp() {
         [[ ! "${choice}" =~ ^[1-9][0-9]?$ ]] || choice=${menuActionNumbers[choice]:-}
         case "${choice}" in
         1) dockerMenuRun protocol xhttp-status || true ;;
-        2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24)
+        27) dockerMenuRun protocol xhttp-diagnose || true ;;
+        2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26)
             status=0
             dockerMenuReadProtocolStatus snapshot xhttp-status || status=$?
             printf '%s\n' "${snapshot}"
@@ -593,28 +601,37 @@ dockerMenuXhttp() {
             currentValues=$(jq -er --arg listener "${listener}" '
                 [.entries[] | select(.listener_id == $listener)] |
                 if length != 1 then error("入口不支持 XHTTP 管理") else .[0] end |
-                [.xmux.maxConcurrency, .xmux.hMaxRequestTimes, .xmux.hMaxReusableSecs,
+                if has("xmux") then . else error("XHTTP 状态不完整") end |
+                (.xmux // {maxConcurrency:"16-32",hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}) as $xmux |
+                if ($xmux.maxConcurrency == null) == ($xmux.maxConnections == null)
+                then error("XHTTP 状态不完整") else . end |
+                [$xmux.maxConcurrency // "16-32", $xmux.maxConnections // 3,
+                 $xmux.hMaxRequestTimes, $xmux.hMaxReusableSecs,
                  .xPaddingBytes, .noGRPCHeader, .noSSEHeader, .limits.scMaxEachPostBytes,
                  .limits.scMinPostsIntervalMs, .limits.scMaxBufferedPosts, .limits.scStreamUpServerSecs,
-                 .mode, .path, .host] |
+                 .mode, .path, .host, (.protocol // 2)] |
                 if any(.[]; . == null) then error("XHTTP 状态不完整") else . end |
                 map(tostring) | @tsv
             ' <<<"${snapshot}" 2>/dev/null) || {
                 dockerError '无法读取该入口的 XHTTP 当前值，请重新查看状态'
                 continue
             }
-            IFS=$'\t' read -r currentConcurrency currentRequests currentSeconds currentPadding \
+            IFS=$'\t' read -r currentConcurrency currentConnections currentRequests currentSeconds currentPadding \
                 currentNoGrpc currentNoSse currentPost currentInterval currentBuffered currentKeepalive \
-                currentMode currentPath currentHost <<<"${currentValues}"
+                currentMode currentPath currentHost protocol <<<"${currentValues}"
             [[ "${currentRequests}" != 0 ]] || currentRequests=0-0
             [[ "${currentSeconds}" != 0 ]] || currentSeconds=0-0
             [[ "${currentKeepalive}" != 0 ]] || currentKeepalive=0-0
-            if [[ "${choice}" == 6 ]]; then
+            if [[ "${choice}" == 6 || "${choice}" == 26 ]]; then
+                xmuxLimitLabel=最大并发 xmuxLimitOption=--xhttp-xmux xmuxLimit=${currentConcurrency}
+                if [[ "${choice}" == 26 ]]; then
+                    xmuxLimitLabel=最大连接数 xmuxLimitOption=--xhttp-connections xmuxLimit=${currentConnections}
+                fi
                 # 0 保留为返回键；需要零值时使用范围 0-0，数值边界交给 CLI。
-                dockerSetupRead concurrency "XMUX 最大并发（整数或 from-to）[${currentConcurrency}，0 返回]: " "${currentConcurrency}" &&
+                dockerSetupRead xmuxLimit "XMUX ${xmuxLimitLabel}（整数或 from-to）[${xmuxLimit}，0 返回]: " "${xmuxLimit}" &&
                     dockerSetupRead requests "XMUX 每连接请求数（0-0 表示零）[${currentRequests}，0 返回]: " "${currentRequests}" &&
                     dockerSetupRead seconds "XMUX 连接复用秒数（0-0 表示零）[${currentSeconds}，0 返回]: " "${currentSeconds}" || continue
-                dockerMenuRun edit --xhttp-xmux "${listener}" "${concurrency}" "${requests}" "${seconds}" || true
+                dockerMenuRun edit "${xmuxLimitOption}" "${listener}" "${xmuxLimit}" "${requests}" "${seconds}" || true
             elif [[ "${choice}" == 23 || "${choice}" == 24 ]]; then
                 concurrency=16-32
                 [[ "${choice}" != 24 ]] || concurrency=1
@@ -649,9 +666,12 @@ dockerMenuXhttp() {
                 dockerMenuRun edit --xhttp-mode "${listener}" "${mode}" || true
             elif [[ "${choice}" == 15 ]]; then
                 dockerSetupRead path "XHTTP 路径（以 / 开头，0 返回）[${currentPath}]: " "${currentPath}" &&
-                    [[ -n "${path}" ]] &&
+                    [[ -n "${path}" ]] || continue
+                host=${currentHost}
+                if [[ "${protocol}" != 32 ]]; then
                     dockerSetupRead host "XHTTP Host（非空域名，0 返回）[${currentHost}]: " "${currentHost}" &&
-                    [[ -n "${host}" ]] || continue
+                        [[ -n "${host}" ]] || continue
+                fi
                 dockerMenuRun edit --xhttp-path-host "${listener}" "${path}" "${host}" || true
             elif [[ "${choice}" == 16 ]]; then
                 dockerSetupRead padding "Padding 字节数（1..4096 整数或 from-to）[${currentPadding}，0 返回]: " "${currentPadding}" &&
@@ -676,7 +696,11 @@ dockerMenuXhttp() {
             elif [[ "${choice}" == 19 ]]; then
                 dockerMenuRun edit --xhttp-request-headers-clear "${listener}" || true
             elif [[ "${choice}" == 20 ]]; then
-                printf '下行沿用本入口同服务器的 Reality 后端、身份、路径和 Host。\n'
+                if [[ "${protocol}" == 32 ]]; then
+                    printf '下行通过额外端口连接同一 Nginx TLS 入口，沿用证书域名、身份和路径。\n'
+                else
+                    printf '下行沿用本入口同服务器的 Reality 后端、身份、路径和 Host。\n'
+                fi
                 dockerSetupRead downloadPort '下行端口（已登记的额外非默认分享端口，0 返回，空值取消）: ' &&
                     [[ -n "${downloadPort}" ]] || continue
                 dockerMenuRun edit --xhttp-download "${listener}" "${downloadPort}" || true
@@ -721,6 +745,7 @@ dockerMenuXhttp() {
                 3) preset=compatible ;;
                 4) preset=stream ;;
                 5) preset=single ;;
+                25) preset=kernel ;;
                 esac
                 dockerMenuRun edit --xhttp-preset "${listener}" "${preset}" || true
             fi
@@ -841,7 +866,7 @@ dockerMenuCdnEntries() {
     while :; do
         DOCKER_MENU_SIGNAL=0
         dockerMenuHeader 'Docker CDN 连接地址'
-        menuMutedLine '支持 Reality XHTTP 和使用 TLS 的 WS、HTTPUpgrade、gRPC 入口。'
+        menuMutedLine '支持 Reality XHTTP 和使用 TLS 的 XHTTP、WS、HTTPUpgrade、gRPC 入口。'
         dockerMenuOptions '1. 查看状态' '2. 设置连接地址' '3. 清除地址覆盖' '0. 返回'
         if ! dockerSetupReadChoice choice '请选择编号（0 或回车返回）: '; then
             [[ "${DOCKER_MENU_SIGNAL}" -ne 130 ]] || continue

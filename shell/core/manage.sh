@@ -228,7 +228,7 @@ setVlessRealityEncryption() {
         return 1
     fi
     if [[ ! -x "${xrayBinary}" || ! -f "${configFile}" ]]; then
-        errorCard "未检测到 Xray Reality Vision 或 Reality XHTTP 配置，请先安装 Xray Reality Vision；CDN 场景优先安装 Reality XHTTP"
+        errorCard "请先安装 Xray Reality Vision 或 Reality XHTTP"
         return 1
     fi
 
@@ -1246,10 +1246,15 @@ corePortDefaultFile() {
 corePortForwardTarget() {
     local protocolId file port defaultFile defaultTarget= ports=,
     # 传统 TLS 取前端监听，不能取 WS/gRPC/Trojan fallback 的内部端口。
-    for protocolId in 27 28 1 26 2; do
+    for protocolId in 27 28 1 26 2 32; do
         file=$(corePortManagedFilePath "$(protocolCapabilityMeta "${protocolId}" config_file)") || return 1
         [[ -f "${file}" ]] || continue
-        port=$(jq -r '.inbounds[0].port // empty' "${file}") || return 1
+        if [[ "${protocolId}" == 32 ]]; then
+            # 额外入口必须转发到 Nginx 的 TLS 监听，不能直达明文 Xray 后端。
+            port=$(readXhttpTlsEntry "${file}" && printf '%s' "${currentPort}") || return 1
+        else
+            port=$(jq -r '.inbounds[0].port // empty' "${file}") || return 1
+        fi
         validPortNumber "${port}" || return 1
         port=$((10#${port}))
         [[ "${ports}" == *",${port},"* ]] || ports+="${port},"
@@ -2162,7 +2167,7 @@ cdnRefreshSubscriptionsOrRollback() {
 
 showCDNUsageNotes() {
     echoContent title "\n┌─ CDN 使用说明 ─────────────────────────────────────"
-    menuLine "1. 新建 XHTTP 场景优先使用协议 2：$(xrayProtocolName 2)"
+    menuLine "1. HTTPS CDN 回源选协议 32（VLESS XHTTP TLS），Reality 直连选协议 2"
     menuLine "2. 这里设置的是客户端订阅里的入口地址，可填 CDN CNAME、优选 IP 或自有域名"
     menuLine "3. Reality SNI/target 不会随入口地址改变；它仍由 Reality 目标站管理维护"
     menuLine "4. Cloudflare WebSocket 可用；gRPC/H2/H3 依赖面板开关、客户端与线路支持"
@@ -2230,12 +2235,17 @@ manageCDN() {
         echoContent title "\n┌─ CDN 入口管理 ─────────────────────────────────────"
         menuLine "入口地址仅用于订阅中的客户端连接"
         menuLine "当前入口地址：${currentAddress}"
-        if currentProtocolHas 2; then
+        if currentProtocolHas 32; then
+            menuLine "当前协议：VLESS XHTTP TLS，Host 与 SNI 沿用证书域名"
+            if currentProtocolHas 2; then
+                menuLine "同一组入口地址也会用于 Reality XHTTP"
+            fi
+        elif currentProtocolHas 2; then
             menuLine "当前协议：Reality XHTTP"
         elif currentProtocolHasAny 21 22 23 24 25; then
             menuLine "当前协议：传统 TLS/CDN，适合旧客户端兼容"
         else
-            menuLine "未安装 XHTTP。新建 XHTTP 节点可选协议 2（$(xrayProtocolName 2)）。"
+            menuLine "未安装 XHTTP。HTTPS CDN 回源可选协议 32（VLESS XHTTP TLS）。"
         fi
         menuItem 1 "设置入口地址" "写入 CDN CNAME、优选 IP 或自有域名"
         menuItem 2 "清空入口地址" "恢复订阅使用安装入口地址"
@@ -2246,17 +2256,17 @@ manageCDN() {
 
         case "${selectCDNType}" in
         1)
-            if currentProtocolHasAny 2 21 22 23 24 25; then
+            if currentProtocolHasAny 2 21 22 23 24 25 32; then
                 setCDNEntryAddress || true
             else
-                statusCard "不可用" "请先安装 Reality XHTTP 或传统 TLS/CDN 协议"
+                statusCard "不可用" "请先安装 XHTTP 或传统 TLS/CDN 协议"
             fi
             ;;
         2)
-            if currentProtocolHasAny 2 21 22 23 24 25; then
+            if currentProtocolHasAny 2 21 22 23 24 25 32; then
                 clearCDNEntryAddress || true
             else
-                statusCard "不可用" "请先安装 Reality XHTTP 或传统 TLS/CDN 协议"
+                statusCard "不可用" "请先安装 XHTTP 或传统 TLS/CDN 协议"
             fi
             ;;
         3)
@@ -3438,6 +3448,10 @@ manageReality() {
 
 
 manageXHTTPConfigFile() {
+    if [[ "${xhttpProtocol:-}" == 32 || -n "${xhttpTlsPort:-}" ]]; then
+        protocolConfigFile 32
+        return
+    fi
     if [[ -n "${PADM_XHTTP_CONFIG_FILE:-}" ]]; then
         printf '%s\n' "${PADM_XHTTP_CONFIG_FILE}"
         return
@@ -3451,29 +3465,164 @@ manageXHTTPConfigFile() {
     printf '%s\n' "${configDir%/}/12_VLESS_XHTTP_inbounds.json"
 }
 
+xhttpFlatSettingsFilter() {
+    # 兼容独立下行曾和外层高级参数混写的配置，内层同名高级参数优先。
+    printf '%s' '
+        if . == null then {}
+        elif type != "object" or (.extra != null and (.extra | type) != "object") then
+            error("XHTTP 配置需为对象")
+        else del(.extra) + (.extra // {} | del(.host, .path, .mode, .extra)) end
+    '
+}
+
+xhttpNativeDiagnosticInput() (
+    local protocol=${xhttpProtocol:-2} configFile profile port streamPort= candidate
+    local configMatch=${xhttpConfigMatch:-null} xrayState=false nginxState=null
+    local cdnAddress cdnOverride=false connectionAddresses addresses='[]'
+    local -a candidates=() validAddresses=()
+    configFile=$(manageXHTTPConfigFile) || return 1
+    profile=$(jq -ces --arg fallbackSNI "${xrayVLESSRealityXHTTPSNI:-}" '
+        def text: if type == "string" and (test("[[:cntrl:]]") | not) then . else "" end;
+        def range: if type == "object" then "\(.from)-\(.to)" else . end |
+            select(type == "number" or (type == "string" and test("^(-?[0-9]+|[0-9]+-[0-9]+)$")));
+        select(length == 1) | (.[0].inbounds[0] | objects) as $in |
+        (try ($in.streamSettings.xhttpSettings | '"$(xhttpFlatSettingsFilter)"') catch null) as $settings |
+        {host:(($settings.host | text) | if length > 0 then . else
+            ($in.streamSettings.realitySettings.serverNames[0] // $fallbackSNI | text) end),
+         mode:(if $settings != null then ($settings.mode // "auto" | text) else null end),
+         port:($in.port | if type == "number" and . == floor and . > 0 and . <= 65535 then . else null end),
+         config_match:($in.protocol == "vless" and $in.streamSettings.network == "xhttp" and
+            $in.streamSettings.security == "reality" and ($in.streamSettings.xhttpSettings | type == "object")),
+         xmux:($settings.xmux | if type == "object" then
+            {maxConcurrency,maxConnections,cMaxReuseTimes,hMaxRequestTimes,hMaxReusableSecs,hKeepAlivePeriod}
+            | map_values(range) else null end),
+         download_enabled:($settings.downloadSettings != null),
+         download_security:(($settings.downloadSettings | objects | .security | strings) // null),
+         download_alpn:(($settings.downloadSettings | objects | .tlsSettings | objects | .alpn | arrays | .[0] | strings) // null),
+         extra_keys:($settings // {} | del(.host,.path,.mode) | keys)}
+    ' "${configFile}" 2>/dev/null) || return 1
+    cdnAddress=$(cdnStoredAddress) || return 1
+    [[ -z "${cdnAddress}" ]] || cdnOverride=true
+    connectionAddresses=${cdnAddress}
+    xrayRunning >/dev/null 2>&1 && xrayState=true
+
+    if [[ "${protocol}" == 32 ]]; then
+        port=${currentDefaultPort:-${xhttpTlsPort:-}}
+        if [[ "${configMatch}" != true ]]; then
+            port=$(readXhttpTlsNginxPort 2>/dev/null) || port=
+            if [[ -n "${port}" ]]; then
+                port=$(corePortSubscriptionPort "${port}") || port=
+            fi
+        fi
+        connectionAddresses=${cdnAddress:-$(jq -r '.host' <<<"${profile}")}
+        nginxState=false
+        nginxRunning >/dev/null 2>&1 && nginxState=true
+    else
+        port=$(jq -r '.port // empty' <<<"${profile}") || return 1
+        if [[ "${configMatch}" != false ]]; then
+            configMatch=$(jq -r '.config_match and .mode != null' <<<"${profile}") || return 1
+        fi
+        # 复用订阅读取的 CDN 覆盖、Reality 分流和默认端口别名。
+        if readConfigHostPathUUID >/dev/null 2>&1; then
+            connectionAddresses=${currentCDNAddress:-}
+        fi
+        if ! streamPort=$(realityStreamPublicPortForProtocol xhttp 2>/dev/null); then
+            configMatch=false
+            port=
+        elif [[ -n "${port}" ]]; then
+            port=$(corePortSubscriptionPort "${port}" "${streamPort:-${port}}") || port=
+        fi
+        if [[ -n "${streamPort}" ]]; then
+            nginxState=false
+            nginxRunning >/dev/null 2>&1 && nginxState=true
+        fi
+        connectionAddresses=${connectionAddresses:-$(realityEntryHost)}
+    fi
+
+    IFS=, read -r -a candidates <<<"${connectionAddresses}"
+    for candidate in "${candidates[@]}"; do
+        subscribeOutputSafeHostValue "${candidate}" || continue
+        validAddresses+=("${candidate}")
+    done
+    addresses=$(printf '%s\n' "${validAddresses[@]}" | jq -Rsc 'split("\n") | map(select(length > 0))') || return 1
+    if validPortNumber "${port}"; then port=$((10#${port})); else port=null; fi
+    jq -c --argjson protocol "${protocol}" --argjson port "${port}" --argjson addresses "${addresses}" \
+        --argjson cdnOverride "${cdnOverride}" --argjson xrayState "${xrayState}" \
+        --argjson nginxState "${nginxState}" --argjson configMatch "${configMatch}" '
+        . + {listener_id:"native-\($protocol)",protocol:$protocol,port:$port,addresses:$addresses,
+             cdn_override:$cdnOverride,xray_running:$xrayState,nginx_running:$nginxState,config_match:$configMatch}
+    ' <<<"${profile}"
+)
+
+showXHTTPDiagnostic() {
+    local LC_ALL=C input clientLog= discarded= report lines line
+    input=$(xhttpNativeDiagnosticInput) || { errorCard "读取 XHTTP 诊断配置失败"; return 1; }
+    menuLine "可粘贴一行客户端 Xray 日志（XHTTP is dialing to ...），回车跳过"
+    IFS= read -rs -n 4097 clientLog || true
+    if ((${#clientLog} == 4097)); then
+        # 保留超长标记，让诊断器拒绝，并吞掉同一行余下的内容。
+        while IFS= read -rs -n 4097 discarded && ((${#discarded} == 4097)); do :; done
+    fi
+    [[ ! -t 0 ]] || printf '\n'
+    # 通过标准输入传递日志，避免出现在进程参数中。
+    report=$(printf '%s' "${clientLog}" | jq -Rsc --argjson input "${input}" '$input + {client_log:.}' |
+        xhttpDiagnosticReport 2>/dev/null) || { errorCard "生成 XHTTP 诊断失败"; return 1; }
+    lines=$(jq -er --argjson input "${input}" '
+        def state($yes; $no): if . == true then $yes elif . == false then $no else "不适用或未知" end;
+        def value: . // "未知";
+        def observation:
+            {unavailable:"未提供客户端日志",invalid:"客户端日志格式无效",unmatched:"客户端日志未匹配该入口",
+             matched:"客户端拨号选择与预期一致",mismatch:"客户端拨号选择与预期不一致"}[.] // "未知";
+        "订阅地址：\($input.addresses | if length > 0 then join("、") else "未知" end)；端口：\($input.port | value)",
+        "配置模式：\(.configured_mode | value)",
+        "预计客户端拨号：\(.expected_mode | value)，HTTP：\(.expected_http | value)",
+        (if $input.download_enabled then "独立下行预计 HTTP：\(.expected_download_http | value)" else empty end),
+        "客户端日志观测：\(.observation | observation)",
+        (if .observed_mode == null and .observed_http == null then empty else
+            "观测拨号：\(.observed_mode | value)，HTTP：\(.observed_http | value)" end),
+        "Xray：\(.checks.xray_running | state("运行中"; "未运行"))；Nginx：\(.checks.nginx_running | state("运行中"; "未运行"))",
+        "入口配置：\(.checks.config_match | state("一致"; "不一致"))",
+        (.compatibility[] | "客户端兼容性：\(.)"),
+        (.advice[] | "排查提示：\(.)")
+    ' <<<"${report}") || { errorCard "读取 XHTTP 诊断报告失败"; return 1; }
+    menuSection '\n┌─ XHTTP 链路诊断与客户端兼容性 ────────────────────'
+    while IFS= read -r line; do
+        uiPrintLine "│ ${line//\\/\\\\}"
+    done <<<"${lines}"
+    menuClose
+}
+
 xhttpSettingsSummary() {
     local configFile values
     configFile=$(manageXHTTPConfigFile) || return 1
     if [[ ! -f "${configFile}" ]]; then
-        menuLine "当前状态：未检测到 VLESS Reality XHTTP 配置"
+        menuLine "当前状态：未检测到 VLESS XHTTP 配置"
         return 0
     fi
-    local mode maxConcurrency hMaxRequestTimes hMaxReusableSecs host path port sni xPaddingBytes noGRPCHeader noSSEHeader downloadAddress
+    local mode xmuxConfigured maxConcurrency maxConnections hMaxRequestTimes hMaxReusableSecs host path port sni xPaddingBytes noGRPCHeader noSSEHeader downloadAddress
     values=$(jq -er '
         def rangeValue: . // 0 | if type == "object" then "\(.from)-\(.to)" else tostring end;
-        .inbounds[0] as $in | $in.streamSettings.xhttpSettings as $settings |
+        .inbounds[0] as $in | ($in.streamSettings.xhttpSettings | '"$(xhttpFlatSettingsFilter)"') as $settings |
         [($settings.mode // "auto"), ($settings.host // ""), ($settings.path // ""), ($in.port // ""),
-         ($in.streamSettings.realitySettings.serverNames[0] // ""),
-         ($settings.xmux.maxConcurrency | rangeValue), ($settings.xmux.hMaxRequestTimes | rangeValue),
+         ($in.streamSettings.realitySettings.serverNames[0] // ""), (($settings.xmux // {}) != {}),
+         ($settings.xmux.maxConcurrency | rangeValue), ($settings.xmux.maxConnections | rangeValue), ($settings.xmux.hMaxRequestTimes | rangeValue),
          ($settings.xmux.hMaxReusableSecs | rangeValue), ($settings.xPaddingBytes | rangeValue),
          ($settings.noGRPCHeader // false), ($settings.noSSEHeader // false),
-         ($settings.extra.downloadSettings.address // "")] | map(tostring) | join("\u001f")
+         ($settings.downloadSettings.address // "")] | map(tostring) | join("\u001f")
     ' "${configFile}" 2>/dev/null) || { errorCard "读取 XHTTP 配置失败"; return 1; }
     # 非空白分隔符保留空 host/path，避免后续字段错位。
-    IFS=$'\037' read -r mode host path port sni maxConcurrency hMaxRequestTimes hMaxReusableSecs xPaddingBytes noGRPCHeader noSSEHeader downloadAddress <<<"${values}"
-    menuLine "当前配置：端口=${port}；mode=${mode}；Reality SNI=${sni}"
+    IFS=$'\037' read -r mode host path port sni xmuxConfigured maxConcurrency maxConnections hMaxRequestTimes hMaxReusableSecs xPaddingBytes noGRPCHeader noSSEHeader downloadAddress <<<"${values}"
+    if [[ -n "${xhttpTlsPort:-}" ]]; then
+        menuLine "当前配置：端口=${xhttpTlsPort}；mode=${mode}；TLS SNI=${host}"
+    else
+        menuLine "当前配置：端口=${port}；mode=${mode}；Reality SNI=${sni}"
+    fi
     menuLine "XHTTP：host=${host}；path=${path}"
-    menuLine "XMUX：maxConcurrency=${maxConcurrency}；hMaxRequestTimes=${hMaxRequestTimes}；hMaxReusableSecs=${hMaxReusableSecs}"
+    if [[ "${xmuxConfigured}" == true ]]; then
+        menuLine "XMUX：maxConcurrency=${maxConcurrency}；maxConnections=${maxConnections}；hMaxRequestTimes=${hMaxRequestTimes}；hMaxReusableSecs=${hMaxReusableSecs}"
+    else
+        menuLine "XMUX：跟随客户端内核默认值"
+    fi
     menuLine "高级：xPaddingBytes=${xPaddingBytes}；noGRPCHeader=${noGRPCHeader}；noSSEHeader=${noSSEHeader}"
     if [[ -n "${downloadAddress}" ]]; then
         menuLine "上下行分离：已配置下行 address=${downloadAddress}"
@@ -3627,7 +3776,7 @@ commitXHTTPConfigUpdate() {
     configFile=$(manageXHTTPConfigFile)
     configFile=$(padmResolveManagedAbsolutePath "${configFile}") || { padmRemoveCleanupPath "${stagedFile}"; return 1; }
     if [[ "${coreInstallType}" != "1" || ! -f "${configFile}" ]]; then
-        errorCard "未检测到 Xray Reality XHTTP 配置，请先安装 2.VLESS Reality XHTTP"
+        errorCard "未检测到 Xray 的 VLESS XHTTP 配置"
         padmRemoveCleanupPath "${stagedFile}"
         return 1
     fi
@@ -3650,9 +3799,21 @@ applyManagedJsonConfigUpdate() {
 }
 
 applyXHTTPConfigUpdate() {
-    local configFile
+    local jqFilter=$1 successMessage=$2 configFile
+    shift 2
     configFile=$(manageXHTTPConfigFile) || return 1
-    applyManagedJsonConfigUpdate "${configFile}" xhttp "写入 XHTTP 配置失败，已取消" commitXHTTPConfigUpdate "$@"
+    applyManagedJsonConfigUpdate "${configFile}" xhttp "写入 XHTTP 配置失败，已取消" commitXHTTPConfigUpdate '
+        .inbounds[0].streamSettings.xhttpSettings |= ('"$(xhttpFlatSettingsFilter)"') |
+        ('"${jqFilter}"') |
+        .inbounds[0].streamSettings.xhttpSettings |= (
+            if .downloadSettings == null then .
+            elif .mode == "stream-one" then error("stream-one 不支持独立下行，请切换上行模式或先关闭独立下行")
+            else
+                del(.host, .path, .mode) as $extra |
+                with_entries(select(.key == "host" or .key == "path" or .key == "mode")) + {extra:$extra}
+            end
+        )
+    ' "${successMessage}" "$@"
 }
 
 setXHTTPMode() {
@@ -3663,19 +3824,30 @@ setXHTTPMode() {
 setXHTTPPreset() {
     local preset=$1 mode=auto maxConcurrency='"16-32"' successMessage
     case "${preset}" in
-    daily) successMessage="已应用 XHTTP 日常/CDN 推荐预设" ;;
-    compatible) mode=packet-up; successMessage="已应用 XHTTP 兼容优先预设" ;;
-    stream) mode=stream-up; successMessage="已应用 XHTTP stream-up 性能预设" ;;
-    single) maxConcurrency=1; successMessage="已应用 XHTTP 测速/单并发预设" ;;
+    daily) successMessage="已应用 XHTTP 日常均衡预设" ;;
+    compatible) mode=packet-up; maxConcurrency=null; successMessage="已应用 XHTTP CDN 兼容预设" ;;
+    stream) mode=stream-up; maxConcurrency=null; successMessage="已应用 XHTTP 流式上传预设" ;;
+    single) maxConcurrency=1; successMessage="已应用 XHTTP 每连接单请求测速预设" ;;
+    kernel) maxConcurrency=null; successMessage="已应用 XHTTP 内核默认预设" ;;
     *) return 1 ;;
     esac
-    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.mode = $mode | .inbounds[0].streamSettings.xhttpSettings.xmux = {"maxConcurrency":$maxConcurrency,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}' \
+    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings |= (
+        .mode = $mode |
+        if $maxConcurrency == null then del(.xmux)
+        else .xmux = {maxConcurrency:$maxConcurrency,hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"} end
+    )' \
         "${successMessage}" --arg mode "${mode}" --argjson maxConcurrency "${maxConcurrency}"
 }
 
 setXHTTPXmux() {
-    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.xmux |= ((. // {"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}) + {"maxConcurrency":$maxConcurrency})' \
+    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.xmux |= (
+        (. // {hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}) | del(.maxConnections) | .maxConcurrency = $maxConcurrency
+    )' \
         "XHTTP XMUX 已更新" --argjson maxConcurrency "$1"
+}
+
+clearXHTTPXmux() {
+    applyXHTTPConfigUpdate 'del(.inbounds[0].streamSettings.xhttpSettings.xmux)' "XHTTP XMUX 已恢复为客户端内核默认值"
 }
 
 setXHTTPRecommendedDefaults() {
@@ -3703,15 +3875,25 @@ readXHTTPRange() {
         errorCard "范围不合法"
         return 1
     fi
+    # Xray 会将字符串范围转换为 int32，超出上限可能被截断。
+    if ((10#${to} > 2147483647)); then
+        errorCard "范围上限不能超过 2147483647"
+        return 1
+    fi
     printf -v "$4" '%s' "${from}"
     printf -v "$5" '%s' "${to}"
 }
 
 setXHTTPCustomXmux() {
-    local concurrencyFrom concurrencyTo requestFrom requestTo reusableFrom reusableTo
-    readXHTTPRange "请输入 maxConcurrency 范围" 16 32 concurrencyFrom concurrencyTo || return 1
-    if ((10#${concurrencyFrom} < 1)); then
-        errorCard "maxConcurrency 必须大于 0"
+    local limit=${1:-maxConcurrency} defaultFrom defaultTo limitFrom limitTo requestFrom requestTo reusableFrom reusableTo
+    case "${limit}" in
+    maxConcurrency) defaultFrom=16 defaultTo=32 ;;
+    maxConnections) defaultFrom=3 defaultTo=3 ;;
+    *) return 1 ;;
+    esac
+    readXHTTPRange "请输入 ${limit} 范围" "${defaultFrom}" "${defaultTo}" limitFrom limitTo || return 1
+    if ((10#${limitFrom} < 1)); then
+        errorCard "${limit} 必须大于 0"
         return 1
     fi
     readXHTTPRange "请输入 hMaxRequestTimes 范围" 600 900 requestFrom requestTo || return 1
@@ -3726,11 +3908,18 @@ setXHTTPCustomXmux() {
         menuLine "hMaxReusableSecs 超过 3600 可能触发部分中间盒旧连接清理"
         menuClose
     fi
-    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.xmux |= ((. // {}) + {"maxConcurrency":$concurrency,"hMaxRequestTimes":$requestTimes,"hMaxReusableSecs":$reusableSecs})' \
-        "XHTTP XMUX 自定义范围已应用" --arg concurrency "${concurrencyFrom}-${concurrencyTo}" --arg requestTimes "${requestFrom}-${requestTo}" --arg reusableSecs "${reusableFrom}-${reusableTo}"
+    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.xmux |= (
+        (. // {}) | del(.maxConcurrency,.maxConnections) |
+        . + {($limit):$limitRange,hMaxRequestTimes:$requestTimes,hMaxReusableSecs:$reusableSecs}
+    )' "XHTTP XMUX 自定义范围已应用" --arg limit "${limit}" --arg limitRange "${limitFrom}-${limitTo}" \
+        --arg requestTimes "${requestFrom}-${requestTo}" --arg reusableSecs "${reusableFrom}-${reusableTo}"
 }
 
 setXHTTPPathHost() {
+    if [[ -n "${xhttpTlsPort:-}" ]]; then
+        statusCard "XHTTP TLS" "路径和 Host 由 Nginx 与 Xray 共同使用，请在重装入口时修改"
+        return 0
+    fi
     local configFile currentPath currentHost newPath newHost values
     configFile=$(manageXHTTPConfigFile) || return 1
     values=$(jq -er '.inbounds[0].streamSettings.xhttpSettings |
@@ -3778,10 +3967,12 @@ setXHTTPAdvancedParams() {
 }
 
 setXHTTPDownloadSettings() {
+    local defaultAlpn=h3
+    [[ -z "${xhttpTlsPort:-}" ]] || defaultAlpn=h2
     local configFile address port security serverName host path alpn= mode publicKey shortId currentServerName currentPath values
     configFile=$(manageXHTTPConfigFile) || return 1
     values=$(jq -er '.inbounds[0].streamSettings |
-        [.realitySettings.serverNames[0], .xhttpSettings.path, .realitySettings.publicKey,
+        [(.realitySettings.serverNames[0] // .xhttpSettings.host), .xhttpSettings.path, .realitySettings.publicKey,
          (.realitySettings.shortIds | if .[1] == null then .[0] else .[1] end)] |
         map(if . == null then "" elif type == "string" and
             (any(explode[]; . < 32 or . == 127) | not) then . else error("invalid download defaults") end) | join("\u001f")
@@ -3793,8 +3984,8 @@ setXHTTPDownloadSettings() {
     menuClose
     autoRead xhttp_download_address "请输入下行入口 address/IP/域名:" address || return 1
     padmIsValidConnectAddress "${address}" || { errorCard "address 不合法"; return 1; }
-    autoRead xhttp_download_port "请输入下行入口端口[回车默认 443]:" port || return 1
-    port=${port:-443}
+    autoRead xhttp_download_port "请输入下行入口端口[回车默认 ${xhttpTlsPort:-443}]:" port || return 1
+    port=${port:-${xhttpTlsPort:-443}}
     validPortNumber "${port}" || { errorCard "端口不合法"; return 1; }
     autoRead xhttp_download_security "请输入下行 security[tls/reality，回车默认 tls]:" security || return 1
     security=${security:-tls}
@@ -3803,7 +3994,7 @@ setXHTTPDownloadSettings() {
         errorCard "下行 Reality 需要 publicKey；当前配置未找到，请先确认 Reality 密钥"
         return 1
     fi
-    autoRead xhttp_download_server_name "请输入下行 serverName/SNI[回车默认当前 Reality SNI]:" serverName || return 1
+    autoRead xhttp_download_server_name "请输入下行 serverName/SNI[回车默认 ${currentServerName}]:" serverName || return 1
     serverName=${serverName:-${currentServerName}}
     padmIsValidHostName "${serverName}" || { errorCard "serverName 不合法"; return 1; }
     autoRead xhttp_download_host "请输入下行 XHTTP host[回车默认 ${serverName}]:" host || return 1
@@ -3813,29 +4004,36 @@ setXHTTPDownloadSettings() {
     path=${path:-${currentPath}}
     padmIsSafeRoutePath "${path}" || { errorCard "path 不合法"; return 1; }
     if [[ "${security}" == "tls" ]]; then
-        autoRead xhttp_download_alpn "请输入下行 ALPN[h2/h3，回车默认 h3]:" alpn || return 1
-        alpn=${alpn:-h3}
+        autoRead xhttp_download_alpn "请输入下行 ALPN[h2/h3，回车默认 ${defaultAlpn}]:" alpn || return 1
+        alpn=${alpn:-${defaultAlpn}}
         [[ "${alpn}" == "h2" || "${alpn}" == "h3" ]] || { errorCard "ALPN 仅支持 h2 或 h3"; return 1; }
     fi
     autoRead xhttp_download_mode "请输入下行 mode[auto/stream-one/packet-up/stream-up，回车默认 auto]:" mode || return 1
     mode=${mode:-auto}
     [[ "${mode}" == "auto" || "${mode}" == "stream-one" || "${mode}" == "packet-up" || "${mode}" == "stream-up" ]] || { errorCard "mode 不合法"; return 1; }
-    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings = {"address":$address,"port":$port,"network":"xhttp","security":$security,"xhttpSettings":{"host":$host,"path":$path,"mode":$mode}} | if $security == "reality" then .inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings.realitySettings = {"serverName":$serverName,"fingerprint":"chrome","show":false,"publicKey":$publicKey,"shortId":$shortId,"spiderX":"/"} else .inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings.tlsSettings = {"serverName":$serverName,"alpn":[$alpn],"fingerprint":"chrome"} end' \
+    applyXHTTPConfigUpdate '.inbounds[0].streamSettings.xhttpSettings.downloadSettings = (
+        {"address":$address,"port":$port,"network":"xhttp","security":$security,"xhttpSettings":{"host":$host,"path":$path,"mode":$mode}} +
+        if $security == "reality" then
+            {realitySettings:{"serverName":$serverName,"fingerprint":"chrome","show":false,"publicKey":$publicKey,"shortId":$shortId,"spiderX":"/"}}
+        else {tlsSettings:{"serverName":$serverName,"alpn":[$alpn],"fingerprint":"chrome"}} end
+    )' \
         "XHTTP 上下行分离配置已启用" --arg address "${address}" --argjson port "${port}" --arg security "${security}" --arg serverName "${serverName}" --arg host "${host}" --arg path "${path}" --arg alpn "${alpn}" --arg mode "${mode}" --arg publicKey "${publicKey}" --arg shortId "${shortId}"
 }
 
 disableXHTTPDownloadSettings() {
-    applyXHTTPConfigUpdate 'del(.inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings) | if .inbounds[0].streamSettings.xhttpSettings.extra == {} then del(.inbounds[0].streamSettings.xhttpSettings.extra) else . end' "XHTTP 上下行分离配置已关闭"
+    applyXHTTPConfigUpdate 'del(.inbounds[0].streamSettings.xhttpSettings.downloadSettings)' "XHTTP 上下行分离配置已关闭"
 }
 
 manageXHTTPPresets() {
     local selectXHTTPPreset=
     while true; do
         echoContent title "\n┌─ XHTTP 场景预设 ───────────────────────────────────"
-        menuRecommendedItem 1 "日常/CDN 推荐" "auto + XMUX 16-32"
-        menuItem 2 "兼容优先" "packet-up，适合未知 CDN/反代"
-        menuItem 3 "性能优先" "stream-up，适合 H2/gRPC 兼容链路"
-        menuItem 4 "测速/单并发" "auto + maxConcurrency=1"
+        menuLine "切换 mode 后请让客户端刷新订阅，尤其是启用独立下行时"
+        menuRecommendedItem 1 "日常均衡" "auto + maxConcurrency=16-32"
+        menuItem 2 "CDN 兼容" "packet-up + XMUX 跟随内核"
+        menuItem 3 "流式上传" "stream-up + XMUX 跟随内核"
+        menuItem 4 "每连接单请求测速" "auto + maxConcurrency=1"
+        menuItem 5 "内核默认" "auto + XMUX 跟随内核"
         menuReturnItem 0 "返回 XHTTP 普通设置"
         menuClose
         menuReadChoice xhttp_preset_menu "请选择:" selectXHTTPPreset interactive || return 0
@@ -3844,6 +4042,7 @@ manageXHTTPPresets() {
         2) setXHTTPPreset compatible || true ;;
         3) setXHTTPPreset stream || true ;;
         4) setXHTTPPreset single || true ;;
+        5) setXHTTPPreset kernel || true ;;
         0) return 0 ;;
         *) coreSelectionErrorCard "选择错误" ;;
         esac
@@ -3854,6 +4053,7 @@ manageXHTTPMode() {
     local selectXHTTPMode=
     while true; do
         echoContent title "\n┌─ XHTTP mode 设置 ──────────────────────────────────"
+        menuLine "切换 mode 后请让客户端刷新订阅，尤其是启用独立下行时"
         menuRecommendedItem 1 "auto" "推荐默认，由 Xray 自动选择"
         menuItem 2 "packet-up" "兼容性最强"
         menuItem 3 "stream-up" "流式上行，效率更高"
@@ -3875,8 +4075,10 @@ manageXHTTPXmux() {
     while true; do
         echoContent title "\n┌─ XHTTP XMUX 设置 ──────────────────────────────────"
         menuItem 1 "日常随机复用" "maxConcurrency 16-32"
-        menuItem 2 "单并发" "maxConcurrency 1，测速/排障"
-        menuItem 3 "自定义范围" "自定义 maxConcurrency/request/time"
+        menuItem 2 "每连接单请求测速" "maxConcurrency 1"
+        menuItem 3 "自定义每连接并发" "maxConcurrency、请求数及复用时长"
+        menuItem 4 "跟随内核" "清除客户端 XMUX 配置"
+        menuItem 5 "自定义连接数" "maxConnections、请求数及复用时长"
         menuReturnItem 0 "返回 XHTTP 高级设置"
         menuClose
         menuReadChoice xhttp_xmux_menu "请选择:" selectXHTTPXmux interactive || return 0
@@ -3884,6 +4086,8 @@ manageXHTTPXmux() {
         1) setXHTTPXmux '"16-32"' || true ;;
         2) setXHTTPXmux 1 || true ;;
         3) setXHTTPCustomXmux || true ;;
+        4) clearXHTTPXmux || true ;;
+        5) setXHTTPCustomXmux maxConnections || true ;;
         0) return 0 ;;
         *) coreSelectionErrorCard "选择错误" ;;
         esac
@@ -3896,7 +4100,7 @@ manageXHTTPNormal() {
         echoContent title "\n┌─ XHTTP 普通设置 ───────────────────────────────────"
         menuLine "日常或 CDN 场景可先选择预设"
         menuItem 1 "查看当前配置" "显示 mode、path、host、XMUX 与高级状态"
-        menuItem 2 "场景预设" "日常、兼容、性能、测速"
+        menuItem 2 "场景预设" "日常、兼容、流式、测速、内核默认"
         menuItem 3 "mode 设置" "auto / packet-up / stream-up"
         menuItem 4 "CDN / H3 使用说明" "查看 Cloudflare、H3 和兼容性提示"
         menuReturnItem 0 "返回 XHTTP 管理"
@@ -3918,7 +4122,11 @@ manageXHTTPAdvanced() {
     while true; do
         echoContent title "\n┌─ XHTTP 高级设置 ───────────────────────────────────"
         menuItem 1 "XMUX 设置" "日常、单并发或自定义范围"
-        menuItem 2 "path / host 设置" "CDN 域前置或特殊反代场景"
+        if [[ -n "${xhttpTlsPort:-}" ]]; then
+            menuItem 2 "path / host 说明" "与 Nginx 前端共用，重装时修改"
+        else
+            menuItem 2 "path / host 设置" "CDN 域前置或特殊反代场景"
+        fi
         menuItem 3 "header / packet / stream 参数" "xPadding、sc*、gRPC/SSE header"
         menuRecommendedItem 4 "恢复推荐默认值" "恢复 mode、XMUX 与高级推荐值"
         menuReturnItem 0 "返回 XHTTP 管理"
@@ -3965,30 +4173,70 @@ showXHTTPUsageNotes() {
 }
 
 manageXHTTP() {
-    local selectXHTTPManageType=
+    local selectXHTTPManageType= xhttpProtocol=2 xhttpTlsPort= xhttpConfigMatch=null
     readInstallType || return 1
     readInstallProtocolType || return 1
-    if [[ "${coreInstallType}" != "1" ]] || ! currentProtocolHas 2; then
-        errorCard "请先安装 Xray 的 2.VLESS Reality XHTTP"
+    if [[ "${coreInstallType}" != "1" ]] || ! currentProtocolHasAny 2 32; then
+        errorCard "请先安装 Xray 的 VLESS Reality XHTTP（2）或 VLESS XHTTP TLS（32）"
         return 1
+    fi
+    if currentProtocolHas 32; then
+        xhttpProtocol=32
+        if currentProtocolHas 2; then
+            echoContent title "\n┌─ 选择 XHTTP 入口 ──────────────────────────────────"
+            menuItem 2 "VLESS Reality XHTTP" "Reality 直连"
+            menuItem 32 "VLESS XHTTP TLS" "Nginx HTTPS 前端"
+            menuReturnItem 0 "返回协议与入口"
+            menuClose
+            menuReadChoice xhttp_protocol "请选择:" xhttpProtocol interactive || return 0
+            case "${xhttpProtocol}" in
+            0) return 0 ;;
+            2 | 32) ;;
+            *) coreSelectionErrorCard "选择错误"; return 1 ;;
+            esac
+        fi
+        if [[ "${xhttpProtocol}" == 32 ]]; then
+            if readConfigHostPathUUID && validPortNumber "${currentPort:-}"; then
+                xhttpTlsPort=${currentPort}
+                xhttpConfigMatch=true
+            else
+                xhttpConfigMatch=false
+            fi
+        fi
     fi
     while true; do
         echoContent title "\n┌─ XHTTP 管理 ───────────────────────────────────────"
         menuLine "CDN 连接地址在「协议与入口 → CDN 入口管理」设置"
-        xhttpSettingsSummary || return 1
-        menuItem 1 "普通设置" "状态、场景预设、mode 与使用说明"
-        menuItem 2 "高级设置" "XMUX、path/host、header/packet/stream 参数"
-        menuDangerItem 3 "实验功能" "为下行流量配置独立入口"
-        menuRecommendedItem 4 "恢复推荐默认值" "恢复 mode、XMUX 与高级推荐值"
+        if [[ "${xhttpConfigMatch}" != false ]] && ! xhttpSettingsSummary; then
+            # 连入口都无法解析时，保留上级菜单的输入。
+            xhttpNativeDiagnosticInput >/dev/null 2>&1 || return 1
+            xhttpConfigMatch=false
+        fi
+        if [[ "${xhttpConfigMatch}" != false ]]; then
+            menuItem 1 "普通设置" "状态、场景预设、mode 与使用说明"
+            menuItem 2 "高级设置" "XMUX、path/host、header/packet/stream 参数"
+            menuDangerItem 3 "实验功能" "为下行流量配置独立入口"
+            menuRecommendedItem 4 "恢复推荐默认值" "恢复 mode、XMUX 与高级推荐值"
+        elif [[ "${xhttpProtocol}" == 32 ]]; then
+            menuLine "读取 XHTTP TLS 前端失败，请检查 Nginx 与 Xray 配置"
+        else
+            menuLine "读取 Reality XHTTP 参数失败，请检查 Xray 配置"
+        fi
+        menuItem 5 "链路诊断与客户端兼容性" "查看入口状态，可用客户端日志核对拨号模式"
         menuReturnItem 0 "返回协议与入口"
         menuClose
         menuReadChoice xhttp_manage_menu "请选择:" selectXHTTPManageType interactive || return 0
 
+        if [[ "${xhttpConfigMatch}" == false && "${selectXHTTPManageType}" =~ ^[1-4]$ ]]; then
+            coreSelectionErrorCard "XHTTP 入口配置不可用"
+            continue
+        fi
         case "${selectXHTTPManageType}" in
         1) manageXHTTPNormal || true ;;
         2) manageXHTTPAdvanced || true ;;
         3) manageXHTTPExperiment || true ;;
         4) setXHTTPRecommendedDefaults || true ;;
+        5) showXHTTPDiagnostic || true ;;
         0) return 0 ;;
         *) coreSelectionErrorCard "选择错误" ;;
         esac

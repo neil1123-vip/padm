@@ -14,6 +14,7 @@ import ssl
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 
 
@@ -190,6 +191,10 @@ def main():
                                          stdout=caddy_log, stderr=caddy_log)
         processes.append((caddy_process, caddy_log))
         ready(caddy_process, tls_down)
+        # REALITY 前置监听后仍会并发探测本地 TLS 目标，等启动探测结束再建立首个分离会话。
+        ready(process, backend)
+        ready(process, reality_down)
+        time.sleep(2)
         certificate_hash = hashlib.sha256(
             ssl.PEM_cert_to_DER_cert(certificate.read_text())).hexdigest()
         for transport in ("reality", "h2", "h3"):

@@ -30,7 +30,7 @@ assertNotPublicNode() {
 runProtocolCapabilityRegistryRegression() {
     local id publicNodeIds internalIds
 
-    publicNodeIds="1 2 3 4 5 21 22 23 24 25 26 27 28 29 30 31"
+    publicNodeIds="1 2 3 4 5 21 22 23 24 25 26 27 28 29 30 31 32"
     for id in ${publicNodeIds}; do
         assertPublicNode "${id}"
     done
@@ -47,6 +47,7 @@ runProtocolCapabilityRegistryRegression() {
     assertEquals uri "$(protocolCapabilityMeta 5 subscription_emitters)" "naive-subscription-emitters"
     assertEquals 1 "$(protocolCapabilityIdByConfigFile 07_VLESS_vision_reality_inbounds.json)" "reality-config-file-id"
     assertEquals 2 "$(protocolCapabilityIdByConfigFile 12_VLESS_XHTTP_inbounds.json)" "xhttp-config-file-id"
+    assertEquals 32 "$(protocolCapabilityIdByConfigFile 32_VLESS_XHTTP_TLS_inbounds.json)" "xhttp-tls-config-file-id"
     assertEquals 29 "$(protocolCapabilityIdByConfigFile 04_trojan_TCP_inbounds.json)" "trojan-fallback-config-file-id"
     if [[ ",$(protocolCapabilityIdsByCategory node)," == *",201,"* ]]; then
         printf 'assert-fail:internal capability leaked into public node ids\n' >&2
@@ -91,7 +92,7 @@ runProtocolCapabilityMenuAndCoreRegression() {
     assertEquals "1,2,3,4,5" "${recommendedIds}" "recommended-menu-ids"
 
     advancedIds=$(protocolCapabilityIdsByLifecycle advanced)
-    for id in 21 22 23 24 25 26 27 28 29 30 31; do
+    for id in 21 22 23 24 25 26 27 28 29 30 31 32; do
         if [[ ",${advancedIds}," != *",${id},"* ]]; then
             printf 'assert-fail:advanced menu should include %s\n' "${id}" >&2
             return 1
@@ -106,7 +107,7 @@ runProtocolCapabilityMenuAndCoreRegression() {
 
     xrayIds=$(protocolCapabilityIdsByProjectCore xray)
     singBoxIds=$(protocolCapabilityIdsByProjectCore sing-box)
-    for id in 1 2 21 22 23 24 25 26 27 28 29; do
+    for id in 1 2 21 22 23 24 25 26 27 28 29 32; do
         if [[ ",${xrayIds}," != *",${id},"* ]]; then
             printf 'assert-fail:xray core ids should include %s\n' "${id}" >&2
             return 1
@@ -139,6 +140,9 @@ runProtocolCapabilityMenuAndCoreRegression() {
 
 runProtocolCapabilityNginxTopologyRegression() {
     local id
+    assertEquals xhttp_front "$(protocolCapabilityMeta 32 nginx_mode)" "nginx-xhttp-tls-front"
+    protocolSelectionNeedsLocalCertificate 32 || return 1
+    regressionExpectStatus 1 protocolSelectionSkipsNginx 32 || return 1
     for id in 1 2 3 4 5 26 28 30 31; do
         assertEquals none "$(protocolCapabilityMeta "${id}" nginx_mode)" "nginx-none:${id}"
         if ! protocolSelectionSkipsNginx "${id}"; then
@@ -192,13 +196,13 @@ runProtocolCapabilityTemplateRegression() {
     local stateFile="${PROJECT_ROOT}/shell/core/state.sh"
     local xrayIds singBoxIds reason ssUsers id configFile
 
-    assertEquals "1,2,21,22,23,24,25,26,27,28,29" "$(protocolCapabilityIdsByProjectCore xray)" "xray-template-core-ids"
+    assertEquals "1,2,21,22,23,24,25,26,27,28,29,32" "$(protocolCapabilityIdsByProjectCore xray)" "xray-template-core-ids"
     assertEquals "1,3,4,5,23,26,28,30,31" "$(protocolCapabilityIdsByProjectCore sing-box)" "sing-box-template-core-ids"
     assertEquals 28 "$(protocolCapabilityIdByConfigFile 28_trojan_TCP_direct_inbounds.json)" "trojan-direct-config-file-id"
     assertEquals 30 "$(protocolCapabilityIdByConfigFile 30_shadowsocks_inbounds.json)" "shadowsocks-config-file-id"
 
     xrayIds=$(protocolCapabilityIdsByProjectCore xray)
-    for id in 1 2 21 22 23 24 25 26 27 28 29; do
+    for id in 1 2 21 22 23 24 25 26 27 28 29 32; do
         if [[ ",${xrayIds}," != *",${id},"* ]]; then
             printf 'assert-fail:xray template chain should include %s\n' "${id}" >&2
             return 1
@@ -217,7 +221,7 @@ runProtocolCapabilityTemplateRegression() {
         return 1
     fi
 
-    for id in 1 2 21 22 23 24 25 26 27 28 29; do
+    for id in 1 2 21 22 23 24 25 26 27 28 29 32; do
         configFile=$(protocolCapabilityMeta "${id}" config_file)
         if ! grep -Fq "writeGeneratedJsonFile \"\${configPath}${configFile}\"" "${coreTemplate}"; then
             printf 'assert-fail:xray template missing config path for %s:%s\n' "${id}" "${configFile}" >&2
@@ -1218,15 +1222,20 @@ runProtocolEntryConfigUpdateRegression() (
         # 范围读取不捕获错误卡；格式和顺序失败都保留配置与输出变量。
         local errorLog="${root}/xhttp-input-error.log" fromValue=unchanged toValue=unchanged
         errorCard() { printf '%s\n' "$*"; }
-        for value in bad 9-2; do
+        for value in bad 9-2 2147483648 1-2147483648; do
             regressionExpectStatus 1 setXHTTPCustomXmux <<<"${value}" >"${errorLog}"
             grep -q '范围' "${errorLog}"
             [[ "${commits}" == 6 && "$(<"${fixtureConfig}")" == "${before}" ]]
             regressionExpectStatus 1 readXHTTPRange fixture 16 32 fromValue toValue <<<"${value}" >"${errorLog}"
             [[ "${fromValue}" == unchanged && "${toValue}" == unchanged ]]
         done
-        readXHTTPRange fixture 16 32 fromValue toValue <<<7
-        [[ "${fromValue}:${toValue}" == 7:7 ]]
+        for value in $'2\n2147483648\n120' $'2\n50\n1-2147483648'; do
+            regressionExpectStatus 1 setXHTTPCustomXmux maxConnections <<<"${value}" >"${errorLog}"
+            grep -q '范围上限不能超过 2147483647' "${errorLog}"
+            [[ "${commits}" == 6 && "$(<"${fixtureConfig}")" == "${before}" ]]
+        done
+        readXHTTPRange fixture 16 32 fromValue toValue <<<2147483647
+        [[ "${fromValue}:${toValue}" == 2147483647:2147483647 ]]
     )
     (
         # 无效字段尽早返回，后续输入、配置和提交计数均保持。
@@ -1544,6 +1553,12 @@ runProtocolEntryConfigUpdateRegression() (
             manageCDN 1 <<< $'1\ncdn.example.com\n0'
             [[ "$(<"${root}/cdn")" == cdn.example.com ]]
             grep -q '当前协议：传统 TLS/CDN' "${menuLog}"
+            currentInstallProtocolType=,32,
+            manageCDN 1 <<< $'1\ntls.example.com\n0'
+            [[ "$(<"${root}/cdn")" == tls.example.com ]]
+            grep -q '当前协议：VLESS XHTTP TLS' "${menuLog}"
+            manageCDN 1 <<< $'2\n0'
+            [[ ! -s "${root}/cdn" ]]
             currentInstallProtocolType=,2,
             manageCDN 1 <<< $'1\nxhttp.example.com\n0'
             [[ "$(<"${root}/cdn")" == xhttp.example.com ]]
@@ -1573,13 +1588,17 @@ runProtocolEntryConfigUpdateRegression() (
     )
     (
         # 场景预设仍一次更新 mode 与 XMUX；XMUX 子菜单不能顺带重置 mode。
-        for value in daily compatible stream single; do
+        before=$(<"${fixtureConfig}")
+        for value in daily compatible stream single kernel; do
+            printf '%s\n' "${before}" >"${fixtureConfig}"
             setXHTTPPreset "${value}"
             command jq -e --arg preset "${value}" '
                 .inbounds[0].streamSettings.xhttpSettings |
                 .mode == (if $preset == "compatible" then "packet-up" elif $preset == "stream" then "stream-up" else "auto" end) and
-                .xmux.maxConcurrency == (if $preset == "single" then 1 else "16-32" end) and
-                .xmux.hMaxRequestTimes == "600-900" and .xmux.hMaxReusableSecs == "1800-3000"
+                if $preset == "daily" or $preset == "single" then
+                    .xmux == {maxConcurrency:(if $preset == "single" then 1 else "16-32" end),
+                        hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}
+                else (has("xmux") | not) end
             ' "${fixtureConfig}" >/dev/null
         done
         before=$(<"${fixtureConfig}")
@@ -1597,7 +1616,17 @@ runProtocolEntryConfigUpdateRegression() (
         setXHTTPCustomXmux <<< $'8-16\n50-100\n120-180'
         command jq -e '.inbounds[0].streamSettings.xhttpSettings | .mode == "packet-up" and
             .xmux == {"maxConcurrency":"8-16","hMaxRequestTimes":"50-100","hMaxReusableSecs":"120-180","cMaxReuseTimes":7}' "${fixtureConfig}" >/dev/null
-        applyXHTTPConfigUpdate 'del(.inbounds[0].streamSettings.xhttpSettings.xmux)' fixture
+        manageXHTTPXmux <<< $'5\n2-4\n50-100\n120-180\n0'
+        command jq -e '.inbounds[0].streamSettings.xhttpSettings | .mode == "packet-up" and
+            .xmux == {maxConnections:"2-4",hMaxRequestTimes:"50-100",hMaxReusableSecs:"120-180",cMaxReuseTimes:7}' "${fixtureConfig}" >/dev/null
+        before=$(<"${fixtureConfig}")
+        regressionExpectStatus 1 setXHTTPCustomXmux maxConnections <<<0
+        [[ "$(<"${fixtureConfig}")" == "${before}" ]]
+        setXHTTPXmux 1
+        command jq -e '.inbounds[0].streamSettings.xhttpSettings.xmux ==
+            {maxConcurrency:1,hMaxRequestTimes:"50-100",hMaxReusableSecs:"120-180",cMaxReuseTimes:7}' "${fixtureConfig}" >/dev/null
+        manageXHTTPXmux <<< $'4\n0'
+        command jq -e '.inbounds[0].streamSettings.xhttpSettings | .mode == "packet-up" and (has("xmux") | not)' "${fixtureConfig}" >/dev/null
         setXHTTPXmux 1
         command jq -e '.inbounds[0].streamSettings.xhttpSettings.xmux ==
             {"maxConcurrency":1,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}' "${fixtureConfig}" >/dev/null
@@ -1613,7 +1642,7 @@ runProtocolEntryConfigUpdateRegression() (
         [[ "$(wc -l <"${jqCalls}")" == 3 ]]
         grep -qx '当前配置：端口=8443；mode=packet-up；Reality SNI=sni.example.com' "${summaryLog}"
         grep -qx 'XHTTP：host=；path=' "${summaryLog}"
-        grep -qx 'XMUX：maxConcurrency=16-32；hMaxRequestTimes=800；hMaxReusableSecs=1800-3000' "${summaryLog}"
+        grep -qx 'XMUX：maxConcurrency=16-32；maxConnections=0；hMaxRequestTimes=800；hMaxReusableSecs=1800-3000' "${summaryLog}"
         grep -qx '高级：xPaddingBytes=0；noGRPCHeader=true；noSSEHeader=false' "${summaryLog}"
         grep -qx '上下行分离：未启用' "${summaryLog}"
         grep -qx '拥塞控制：BBR（自适应）' "${summaryLog}"

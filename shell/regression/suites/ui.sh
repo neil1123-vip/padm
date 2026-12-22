@@ -167,7 +167,7 @@ runRegressionUiSmokeSuiteRoot() {
         echoContent() { printf '%s\n' "$*" >>"${menuRenderLog}"; }
         readInstallType() { :; }
         readInstallProtocolType() { :; }
-        currentProtocolHas() { return 0; }
+        local currentInstallProtocolType=,2,
         xhttpSettingsSummary() { :; }
         setXHTTPPreset() { recordMenuAction "setXHTTPPreset:$*"; }
         setXHTTPMode() { recordMenuAction "setXHTTPMode:$*"; }
@@ -177,6 +177,7 @@ runRegressionUiSmokeSuiteRoot() {
         setXHTTPRecommendedDefaults() { recordMenuAction setXHTTPRecommendedDefaults; }
         setXHTTPDownloadSettings() { recordMenuAction setXHTTPDownloadSettings; }
         disableXHTTPDownloadSettings() { recordMenuAction disableXHTTPDownloadSettings; }
+        showXHTTPDiagnostic() { recordMenuAction showXHTTPDiagnostic; }
         protocolEntryMenu() { recordMenuAction protocolEntryMenu; }
         coreInstallType=1
 
@@ -189,14 +190,20 @@ runRegressionUiSmokeSuiteRoot() {
             assertMenuAction 'errorCard:选择错误'
             [[ "$(wc -l <"${menuRenderLog}")" == "2" ]]
         }
-        runMenuLoopSmoke originalManageXHTTP $'5\n0'
+        runMenuLoopSmoke originalManageXHTTP $'6\n0'
         ! assertMenuAction protocolEntryMenu
+        resetMenuActions
+        originalManageXHTTP <<< $'5\n0'
+        assertMenuAction showXHTTPDiagnostic
         runMenuLoopSmoke originalManageXHTTPNormal $'5\n0'
         runMenuLoopSmoke originalManageXHTTPAdvanced $'5\n0'
         runMenuLoopSmoke originalManageXHTTPExperiment $'3\n0'
-        runMenuLoopSmoke originalManageXHTTPPresets $'5\n0'
+        runMenuLoopSmoke originalManageXHTTPPresets $'6\n0'
+        resetMenuActions
+        originalManageXHTTPPresets <<< $'5\n0'
+        assertMenuAction 'setXHTTPPreset:kernel'
         runMenuLoopSmoke originalManageXHTTPMode $'4\n0'
-        runMenuLoopSmoke originalManageXHTTPXmux $'4\n0'
+        runMenuLoopSmoke originalManageXHTTPXmux $'6\n0'
         coreInstallType="${oldCoreInstallType}"
     )
 

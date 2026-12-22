@@ -55,14 +55,22 @@ runRealityMonitorDescriptorsRegression() (
 
     jq -n --arg id "${account}" --arg public "${publicKey}" '{inbounds:[{listen:"0.0.0.0",port:2445,settings:{clients:[{id:$id}]},
       streamSettings:{realitySettings:{publicKey:$public,shortIds:["1725"]},xhttpSettings:{host:"upload.example",path:"/upload",mode:"auto",
-        extra:{downloadSettings:{address:"download.example",port:9443,security:"reality",realitySettings:{
+        extra:{xPaddingBytes:"1500-1500",downloadSettings:{address:"download.example",port:9443,security:"reality",realitySettings:{
           serverName:"download.example",publicKey:$public,shortId:"4444",privateKey:"fixture-private",mldsa65Seed:"fixture-seed"}}}}}
     }]}' >"${root}/xhttp.json" || return 1
     realityMonitorVerificationDescriptor 2 "${root}/xhttp.json" preview.example active.example >"${root}/descriptor.json" &&
         jq -e --arg public "${publicKey}" '
           .port == 2445 and .proofPort == 443 and .streamSettings.network == "xhttp" and
           .streamSettings.xhttpSettings == {host:"upload.example",path:"/upload",mode:"auto",
-            extra:{downloadSettings:{address:"download.example",port:9443,security:"reality",realitySettings:{
+            extra:{xPaddingBytes:"1500-1500",downloadSettings:{address:"download.example",port:9443,security:"reality",
+              xhttpSettings:{xPaddingBytes:"1500-1500"},realitySettings:{
               serverName:"download.example",publicKey:$public,shortId:"4444"}}}}
-        ' "${root}/descriptor.json" >/dev/null
+        ' "${root}/descriptor.json" >/dev/null || return 1
+
+    jq '.inbounds[0].streamSettings.xhttpSettings |= (del(.extra) + .extra)' \
+        "${root}/xhttp.json" >"${root}/flat.json" || return 1
+    realityMonitorVerificationDescriptor 2 "${root}/flat.json" preview.example active.example >"${root}/descriptor.json" &&
+        jq -e '.streamSettings.xhttpSettings.downloadSettings |
+          .xhttpSettings.xPaddingBytes == "1500-1500" and
+          (.realitySettings | has("privateKey") or has("mldsa65Seed") | not)' "${root}/descriptor.json" >/dev/null
 )

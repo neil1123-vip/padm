@@ -504,13 +504,13 @@ subscriptionNginxConfigListensOnPort() {
 
 subscriptionNginxPortConfiguredElsewhere() {
     local port=$1
-    local targetPath=$2
+    local targetPath=$2 replacedPath=${3:-}
     local configFile
     local configDir
     configDir=$(dirname -- "${targetPath}")
     [[ -d "${configDir}" ]] || return 1
     for configFile in "${configDir}"/*.conf; do
-        [[ -f "${configFile}" && "${configFile}" != "${targetPath}" ]] || continue
+        [[ -f "${configFile}" && "${configFile}" != "${targetPath}" && "${configFile}" != "${replacedPath}" ]] || continue
         subscriptionNginxConfigListensOnPort "${configFile}" "${port}" && return 0
     done
     return 1

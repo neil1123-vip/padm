@@ -13,7 +13,8 @@ Choose a protocol for your connection. The numbers in the table are command-line
 | Goal | Recommended protocol | Notes |
 | --- | --- | --- |
 | New direct setup, own domain, or personal use | `1` VLESS Reality Vision | Current default recommendation; does not depend on a local fallback website. |
-| CDN / reverse proxy | `2` VLESS Reality XHTTP | Preferred for new CDN nodes; uses XHTTP and XMUX. In this project XHTTP is Xray-only, and sing-box currently has no XHTTP transport. |
+| CDN / HTTPS reverse proxy | `32` VLESS XHTTP TLS | Nginx handles managed TLS and HTTP/2 and routes the XHTTP path to Xray. |
+| Direct XHTTP | `2` VLESS Reality XHTTP | Xray handles the Reality handshake and XHTTP directly. |
 | No domain | No-domain Reality | Choose option `3` in the installation menu to use the server IP or a custom entry address. |
 | TLS fingerprint resistance | `5` NaiveProxy | Requires a real domain and certificate; depends on sing-box. |
 | UDP, mobile, or lossy network | `3` Hysteria2 | Hysteria2 node traffic does not go through CDN/Nginx; reachable UDP is required, and port hopping can be enabled when needed. |
@@ -27,14 +28,15 @@ The capability registry is the single source of truth for protocol selection, co
 | ID | Capability | Project core | Nginx mode | UDP | CDN | Recommended use |
 | --- | --- | --- | --- | --- | --- | --- |
 | `1` | VLESS Reality Vision | Xray / sing-box | `none` | no | no | Default direct-connection choice, with or without a domain. |
-| `2` | VLESS Reality XHTTP | Xray | `none` | no | conditional | Preferred for new CDN / reverse-proxy nodes; XHTTP is Xray-only in this project. |
+| `2` | VLESS Reality XHTTP | Xray | `none` | no | conditional | Direct Reality and XHTTP. |
+| `32` | VLESS XHTTP TLS | Xray | `xhttp_front` | no | supported | Nginx terminates TLS and forwards XHTTP to the internal Xray port. |
 | `3` | Hysteria2 | sing-box | `none` | yes | no | Mobile, UDP, lossy-network, and port-hopping scenarios; node traffic does not pass through CDN/Nginx. |
 | `4` | AnyTLS | sing-box | `none` | no | no | Use when sing-box AnyTLS is explicitly needed and clients support it. |
 | `5` | NaiveProxy | sing-box | `none` | no | no | Use when TLS fingerprint resistance is explicitly needed and a real domain plus trusted certificate are available. |
 
 ### Advanced Public Node Capabilities
 
-Select gRPC, WebSocket, or HTTPUpgrade in the custom installer for compatibility or migration. For new deployments, prefer Reality Vision for direct connections and Reality XHTTP for CDN or reverse proxy connections.
+Select gRPC, WebSocket, or HTTPUpgrade in the custom installer for compatibility or migration. Use VLESS XHTTP TLS when a CDN or HTTPS reverse proxy terminates TLS.
 
 | ID | Capability | Project core | Nginx mode | Boundary |
 | --- | --- | --- | --- | --- |
@@ -65,7 +67,7 @@ Internal capabilities only appear in routing, relay, transparent-proxy, access-c
 | `none` | The core listens on the public port directly; node traffic does not install or start Nginx. | Reality Vision, Reality XHTTP, Hysteria2, AnyTLS, NaiveProxy, Reality gRPC, Trojan direct, Shadowsocks, TUIC. |
 | `http_front` | Nginx HTTP/1.1 reverse proxy with explicit `Upgrade` / `Connection` handling. | WS / HTTPUpgrade capabilities `21..23`. |
 | `grpc_front` | Nginx HTTP/2 + `grpc_pass` reverse proxy. | gRPC TLS capabilities `24..25`. |
-| `xhttp_front` | Reserved for explicit XHTTP TLS/CDN/reverse-proxy capabilities; not applied to Reality XHTTP by default. | No default public node currently uses it. |
+| `xhttp_front` | Nginx terminates TLS and forwards the designated path to Xray over cleartext HTTP/2. | VLESS XHTTP TLS. |
 | `fallback_backend` | Xray fallback backend; only valid for TCP+TLS capabilities. | `27`, `29`. |
 | `acme_only` | Nginx may serve certificate issuance or subscription publishing; it does not mean node traffic passes through Nginx. | Certificate and subscription services. |
 
@@ -130,15 +132,46 @@ Start with these defaults. Native concurrency of 32 or Docker concurrency of 16 
 
 ## XHTTP and CDN
 
-After installing `2. VLESS Reality XHTTP`, tune protocol behavior under `Protocols & entry` -> `XHTTP management`:
+In the native installer, select `Installation and reinstallation → 5. Custom install → Xray-core → 12. VLESS XHTTP TLS`. On the command line, use protocol ID `32` (`--protocols 32`). Enter the domain and public port and use a managed certificate for that domain. Nginx serves the same-domain static site and forwards the designated XHTTP path to loopback port `31308` with `grpc_pass`.
+
+Native HTTPS subscriptions use a separate port. The native installer rejects combinations of protocol `32` with traditional WS, gRPC, HTTPUpgrade, or TCP TLS listeners. Reinstall to change the path or Host so that Nginx and Xray stay in sync. If the front-end configuration is missing or inconsistent, enter `n` when prompted to reenter the settings, then confirm whether to keep existing users.
+
+Verify the origin certificate, HTTP/2, and the XHTTP link from the subscription directly before adding a CDN. Configure DNS, the edge certificate, and origin forwarding in your CDN, preserving the request path and the managed domain for Host and SNI. The CDN must support the requests used by your selected XHTTP mode and the public port published in the subscription. Verify forwarding on the actual CDN route.
+
+After installing an XHTTP listener, tune it under `Protocols & entry → XHTTP management`. Protocol `32` links use `security=tls` and `alpn=h2` with the managed certificate domain for the primary Host and SNI. When protocols `2` and `32` coexist on a native installation, each uses its own connection address by default. A manual CDN address override applies to both listeners.
 
 | Level | Contents |
 | --- | --- |
 | ✅ Normal settings | View current config, apply scenario presets, switch `auto` / `packet-up` / `stream-up`. |
 | 🧪 Advanced settings | Tune XMUX, path/host, header switches, and four native packet/stream limits. |
 | ⚠️ Experimental features | Enable or disable split upload/download `downloadSettings`. |
+| Link diagnostics and client compatibility | Native item `5` or Docker item `27` checks configuration, runtime status, expected mode and the mode selected by the client. |
 
-Daily/CDN defaults are `mode=auto`, `xmux.maxConcurrency=16-32`, `hMaxRequestTimes=600-900`, and `hMaxReusableSecs=1800-3000`. Each change is written to a temporary config and validated with Xray first; failed validation rolls back and prints the log path.
+#### Checking the client dial
+
+`auto` is the configured mode. For protocol `2`, an Xray client normally selects `stream-one` over REALITY, or `stream-up` with a separate download path. For protocol `32` it normally selects `packet-up` over TLS. Both managed listeners expect HTTP/2 for uploads. The expected download version is shown separately.
+
+On native installations, select `5` and press Enter for local checks only. To compare the dial, enable Xray client logging at `info`, reconnect and paste one complete line containing `XHTTP is dialing to`. On Docker, use the [diagnostic command](docker-guide.md#xhttp-link-diagnostics). The log shows the client’s choice. A successful handshake and data transfer require separate checks.
+
+Matching uses the subscription address, default share port and Host. Other port aliases may yield no match. For split downloads, also check the destination port and HTTP version on the `XHTTP is downloading from` line in the client log. If a link converter drops `extra`, verify XMUX, download and advanced settings, then test traffic in both directions.
+
+Native and Docker installations use the same presets. Applying a preset replaces XMUX settings. To keep the current transport mode, edit XMUX separately under advanced settings.
+
+| Preset | Docker argument | Upload mode | Client XMUX |
+| --- | --- | --- | --- |
+| Core defaults | `kernel` | `auto` | Core defaults |
+| Balanced | `daily` | `auto` | Concurrency of `16-32` per connection |
+| CDN compatibility | `compatible` | `packet-up` | Core defaults |
+| Streaming upload | `stream` | `stream-up` | Core defaults |
+| One request per connection | `single` | `auto` | Concurrency of `1` per connection |
+
+The balanced and speed test presets use `hMaxRequestTimes=600-900` and `hMaxReusableSecs=1800-3000`. Choose either `maxConcurrency` to limit concurrency per connection or `maxConnections` to limit the number of underlying connections. With core defaults the subscription omits `xmux`.
+
+Refresh the subscription and reconnect after changing modes. The CDN compatibility preset only changes upload mode and connection reuse. An HTTPS CDN that terminates TLS cannot forward the original Reality handshake.
+
+For split transport, route both endpoints to the same XHTTP handler and use an upload mode other than `stream-one`. The next time you save XHTTP settings with a separate download enabled, PADM merges advanced settings into `extra`. Values already in `extra` take precedence. Disabling the separate download moves these settings back to the outer level.
+
+The share link carries XMUX, padding, packet settings, and the download endpoint in `extra`. For Mihomo, import the Clash Meta YAML subscription directly to preserve download settings, especially when combining a Reality upload with a TLS download.
 
 XHTTP is generated by Xray in this project. sing-box currently has no XHTTP transport, so the project does not emit sing-box XHTTP client configuration.
 

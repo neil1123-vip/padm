@@ -1053,10 +1053,10 @@ showInstallArgsHelp() {
 │ 用法: bash install.sh [RenewTLS|UpdateGeo|SyncSubscriptionGroups|RealityMonitor|SubscriptionControl|InstallSubscription] [options]
 ├─ 新人三步走
 │ 1. 推荐直连: bash install.sh --install-type custom --core xray --protocols 1 --entry-host node.example.com --reality-target target.example.com:443
-│ 2. 推荐 XHTTP: bash install.sh --install-type custom --core xray --protocols 2 --entry-host cdn.example.com --reality-target target.example.com:443
+│ 2. HTTPS CDN 回源: bash install.sh --install-type custom --core xray --protocols 32 --domain node.example.com --port 443
 │ 3. 安装后: 运行 padm -> 订阅与用户；可选本机单独使用、主控或被控
 ├─ 交互菜单路径
-│ 安装与重装: 含新手选择指引，推荐直连/CDN/无域名 Reality、NaiveProxy、自定义安装、传统 TLS 兼容安装
+│ 安装与重装: 直连 Reality、NaiveProxy、自定义安装（含 XHTTP TLS）、传统 TLS 兼容安装
 │ 订阅与用户: 未启用拓扑时可直接管理本机，也可初始化主控或被控
 │ 协议与入口: REALITY、XHTTP、Hysteria2、Tuic、入口端口和 CDN 入口
 │ 站点与证书: 传统 TLS fallback 站点、302、ALPN 和证书
@@ -1075,7 +1075,7 @@ showInstallArgsHelp() {
 │ Reality 不申请本机 TLS 证书，也不因安装操作 Nginx；严格域名仅支持单选 Vision 1
 ├─ 常用示例
 │ bash install.sh --install-type custom --core xray --protocols 1 --entry-host node.example.com --reality-target target.example.com:443 --reality-server-name target.example.com
-│ bash install.sh --install-type custom --core xray --protocols 2 --entry-host cdn.example.com --reality-target target.example.com:443 --reality-server-name target.example.com
+│ bash install.sh --install-type custom --core xray --protocols 2 --entry-host node.example.com --reality-target target.example.com:443 --reality-server-name target.example.com
 │ bash install.sh --install-type reality --core xray --reality-target target.example.com:443 --reuse-last no
 ├─ 参数
 │ --install-type <install|custom|reality>  安装类型；无自动参数时进入交互菜单；有其它自动参数时默认 custom
@@ -1311,6 +1311,61 @@ generateRandomUuidValue() {
     uuid=${uuid,,}
     validUuidValue "${uuid}" || return 1
     printf '%s\n' "${uuid}"
+}
+
+# Xray 的拨号日志仅表明客户端选择，不能证明握手成功。只输出白名单字段。
+xhttpDiagnosticReport() {
+    jq -c '
+        def hostname:
+            ascii_downcase | ltrimstr("[") | rtrimstr("]") |
+            if contains(":") then
+                split("::") | map(if . == "" then [] else split(":") end) |
+                (if length == 2 then .[0] + [range(8 - (add | length)) | "0"] + .[1] else .[0] end) |
+                map(sub("^0+"; "")) | join(":")
+            else . end;
+        def dial:
+            if utf8bytelength > 4096 or test("[\r\n]") then null else
+                [capture("(?:^| )XHTTP is dialing to (?:tcp|udp):(?<address>\\[[0-9a-fA-F:./]+\\]|[a-zA-Z0-9._-]+):(?<port>[0-9]{1,5}), mode (?<mode>packet-up|stream-up|stream-one), HTTP version (?<http>1\\.1|2|3), host (?<host>[^ ,\\s]+)$") |
+                 .port |= tonumber | select(.port >= 1 and .port <= 65535) |
+                 .http = (if .http == "1.1" then "http/1.1" else "h" + .http end)][0]
+            end;
+        (if .mode == "auto" then
+            if .protocol == 32 then "packet-up" elif .download_enabled then "stream-up" else "stream-one" end
+         elif .mode == "packet-up" or .mode == "stream-up" or .mode == "stream-one" then .mode
+         else null end) as $expected |
+        (if .download_enabled then
+            if .download_security == "reality" then "h2"
+            elif .download_security == "tls" then .download_alpn else null end else null end) as $down |
+        (.client_log | rtrimstr("\r") | dial) as $dial |
+        (if .client_log == "" then "unavailable"
+         elif $dial == null then "invalid"
+         elif .port != $dial.port or (.host | hostname) != ($dial.host | hostname) or
+              (.addresses | map(hostname) | index($dial.address | hostname)) == null then "unmatched"
+         elif $expected == $dial.mode and $dial.http == "h2" then "matched" else "mismatch" end) as $state |
+        (if $state == "matched" or $state == "mismatch" then $dial else null end) as $observed |
+        {listener_id,protocol,port,cdn_override,xmux,download_enabled,
+         configured_mode:.mode,expected_mode:$expected,expected_http:"h2",expected_download_http:$down,
+         observation:$state,observed_mode:$observed.mode,observed_http:$observed.http,
+         checks:{config_match,xray_running,nginx_running},
+         compatibility:[
+            "客户端需支持 VLESS、XHTTP 和 " + (if .protocol == 32 then "TLS/h2" else "REALITY" end) + "。",
+            (if .xmux != null then "请核对导入后的 XMUX，部分客户端会忽略复用参数。" else empty end),
+            (if .download_enabled then "请核对 downloadSettings 和上下行端口，两路须转回同一 XHTTP 处理器。" else empty end),
+            (if $down == "h3" then "独立下行需要客户端支持 HTTP/3 且 UDP 可达。" else empty end),
+            (if (.extra_keys - ["xmux","downloadSettings"] | length) > 0 then
+                "请对照原始 URI 的 extra 核对高级参数，转换后的订阅可能省略部分字段。" else empty end)
+         ],
+         advice:[
+            (if .config_match == false then "部署配置与预期不一致，请检查受管配置及前置转发。" else empty end),
+            (if .xray_running == false then "请检查 Xray 进程或容器健康状态。" else empty end),
+            (if .nginx_running == false then "请检查 Nginx 进程或容器健康状态。" else empty end),
+            (if .cdn_override and .protocol == 2 then "REALITY 入口只支持透传，不能由 CDN 终止 TLS。" else empty end),
+            (if $expected == "stream-up" then "请确认前置支持流式上传。频繁中断时可对比 packet-up。" else empty end),
+            (if $state == "invalid" then "请提供一行完整的 Xray 客户端 XHTTP is dialing to 日志。"
+             elif $state == "unmatched" then "请核对日志中的连接地址、端口和 Host。"
+             elif $state == "mismatch" then "请刷新订阅并核对客户端模式和 ALPN。" else empty end),
+            "拨号选择不代表连接成功，请另行核验实际传输。"
+         ]}'
 }
 
 defaultRandomUserNameFromUuid() {

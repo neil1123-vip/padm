@@ -184,8 +184,26 @@ info)
     esac ;;
 context) printf 'unix:///var/run/docker.sock\n' ;;
 ps|pull) ;;
+container)
+    if [[ "${2:-}" == inspect && -n "${FAKE_XHTTP_RUNTIME:-}" ]]; then
+        if [[ -n "${FAKE_XHTTP_RESTART:-}" ]] && jq -e 'any(.core.protocols[]; .xhttp.xmux.maxConcurrency == 6)' \
+            "${PADM_DOCKER_INSTALL_DIR}/config/spec.json" >/dev/null; then
+            : >"${FAKE_XHTTP_RESTART}"
+            jq '.[0].RestartCount += 1' "${FAKE_XHTTP_RUNTIME}"
+        else
+            cat "${FAKE_XHTTP_RUNTIME}"
+        fi
+    fi ;;
+exec)
+    if [[ -n "${FAKE_XHTTP_RUNTIME:-}" && "$*" == *'/var/lib/padm/subscription'* ]]; then
+        stat -c '%d:%i' "${PADM_DOCKER_INSTALL_DIR}/data/subscription"
+    fi ;;
 compose)
     if [[ "${2:-}" == version ]]; then printf 'v2.29.1\n'; exit 0; fi
+    if [[ " $* " == *' ps --all -q '* && -n "${FAKE_XHTTP_RUNTIME:-}" ]]; then
+        jq -r '.[].Id' "${FAKE_XHTTP_RUNTIME}"
+        exit $?
+    fi
     if [[ " $* " == *' sing-box version '* ]]; then
         printf 'sing-box version 1.14.0\nTags: with_v2ray_api\n'
     fi

@@ -1147,7 +1147,7 @@ def acme_inputs(directory, destination=None):
                     and isinstance(spec.get("core"), dict)
                     and isinstance(spec["core"].get("protocols"), list)
                     and any(isinstance(entry, dict) and type(entry.get("id")) is int
-                            and entry["id"] in {21, 22, 23, 24, 25, 27, 29}
+                            and entry["id"] in {21, 22, 23, 24, 25, 27, 29, 32}
                             for entry in spec["core"]["protocols"]))
             require(request["schema_version"] == 3 and request["provider"] == "webroot")
             validation = "webroot-http01"

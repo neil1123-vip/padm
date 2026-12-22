@@ -95,9 +95,37 @@ dockerSubscriptionPrepareCandidate() {
             dockerError '分享 token 与主订阅冲突'
             return 1
         }
-        dockerSubscriptionRender "${specFile}" "${group}" "${candidate}/data/subscription/${token}" "${vmessCipher}" || return 1
+        dockerSubscriptionRender "${specFile}" "${group}" "${candidate}/data/subscription/${token}" "${vmessCipher}" "${5:-true}" || return 1
     done < <(jq -c '.groups[] | select(.enabled)' <<<"${state}")
 }
+
+dockerSubscriptionPublishPrepared() (
+    local root=$1 directory=$2 token target item stage=
+    trap '[[ -z "${stage}" ]] || rm -f -- "${stage}"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    dockerTrafficSafePath "${root}" "${root}/data/subscription" &&
+        [[ -d "${root}/data/subscription" && -d "${directory}" && ! -L "${directory}" ]] || return 1
+    shopt -s nullglob
+    for item in "${directory}/"*; do
+        token=${item##*/}
+        target="${root}/data/subscription/${token}"
+        [[ -f "${item}" && ! -L "${item}" ]] && dockerSubscriptionTokenIsValid "${token}" &&
+            dockerTrafficSafePath "${root}" "${target}" &&
+            { [[ ! -e "${target}" ]] || [[ -f "${target}" && -O "${target}" ]]; } || return 1
+    done
+    for item in "${directory}/"*; do
+        target="${root}/data/subscription/${item##*/}"
+        cmp -s -- "${item}" "${target}" && continue
+        # 保留订阅容器绑定的目录，同目录暂存后替换单个订阅文件。
+        stage=$(mktemp "${target%/*}/.publish-share.XXXXXX") || return 1
+        cp -- "${item}" "${stage}" && chmod 0640 "${stage}" &&
+            { [[ "${PADM_DOCKER_SKIP_CHOWN:-0}" == 1 ]] || chown "0:${PADM_DOCKER_CONTAINER_GID}" "${stage}"; } &&
+            mv -fT -- "${stage}" "${target}" || return 1
+        stage=
+    done
+)
 
 dockerSubscriptionSpecFile() {
     local root
@@ -257,7 +285,7 @@ dockerSubscriptionRender() {
             return 1
         }
     fi
-    dockerGenerateSubscription "${tempSpec}" "${target}" published "${vmessCipher}"
+    dockerGenerateSubscription "${tempSpec}" "${target}" published "${vmessCipher}" "${5:-true}"
     status=$?
     rm -f -- "${tempSpec}" || [[ "${status}" -ne 0 ]] || status=1
     if ((isStdout)); then
@@ -367,7 +395,7 @@ dockerSubscriptionPublishAuthority() {
     jq -er '
       select(.tls != null) as $request |
       first($request.core.protocols[] |
-        select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29)) |
+        select(.id == 21 or .id == 22 or .id == 23 or .id == 24 or .id == 25 or .id == 27 or .id == 29 or .id == 32)) |
       (if $request.reality_stream != null and
         $request.reality_stream.website_listener_id == .listener_id
         then 443 else .public_port end) as $port |

@@ -3686,8 +3686,107 @@ JSON
     ! grep -q '^green REALITY 目标站 已更新为' "${statusLog}"
 )
 
+runXHTTPNativeDiagnosticRegression() (
+    local root="${TMP_DIR}/xhttp-native-diagnostic" testXrayRunning=true
+    local configPath="${root}/conf/" nginxConfigPath="${root}/nginx/" singBoxConfigPath=
+    local PADM_XRAY_CONF_DIR="${configPath}" PADM_XHTTP_CONFIG_FILE= PADM_VLESS_XHTTP_CONFIG_FILE=
+    local coreInstallType=1 currentInstallProtocolType=,2,32, frontingType= frontingTypeReality=
+    local realityEntryHost= output input snapshot oversizedLog
+    local realityFile="${configPath}12_VLESS_XHTTP_inbounds.json" tlsFile="${configPath}32_VLESS_XHTTP_TLS_inbounds.json"
+    local nginxFile="${nginxConfigPath}alone.conf" aliasFile="${configPath}02_dokodemodoor_inbounds_5443_default.json"
+    local clientLog='2026/12/22 17:16:19.106284 [Info] [328036855] transport/internet/splithttp: XHTTP is dialing to tcp:reality.example.com:5443, mode stream-one, HTTP version 2, host sni.example.com'
+    mkdir -p "${configPath}" "${nginxConfigPath}" || return 1
+    readInstallType() { :; }
+    readInstallProtocolType() { :; }
+    cdnAddressFile() { printf '%s\n' "${root}/cdn"; }
+    realityEntryHostFile() { printf '%s\n' "${root}/entry-host"; }
+    realityStreamPublicPortForProtocol() { printf '%s\n' 2443; }
+    getPublicIP() { return 1; }
+    xrayRunning() { [[ "${testXrayRunning}" == true ]]; }
+    nginxRunning() { return 0; }
+    setXHTTPRecommendedDefaults() { touch "${root}/unexpected-mutation"; }
+    eval "$(declare -f xhttpDiagnosticReport | sed '1s/^xhttpDiagnosticReport /originalXHTTPDiagnosticReport /')" || return 1
+    xhttpDiagnosticReport() {
+        local payload
+        IFS= read -r payload || return 1
+        printf '%s\n' "${payload}" >"${root}/diagnostic-input.json"
+        originalXHTTPDiagnosticReport <<<"${payload}"
+    }
+    printf '%s\n' 'reality.example.com' >"${root}/entry-host"
+    cat >"${realityFile}" <<'JSON'
+{"inbounds":[{"port":9443,"protocol":"vless","settings":{"clients":[]},"streamSettings":{
+  "network":"xhttp","security":"reality","realitySettings":{"serverNames":["sni.example.com"],"privateKey":"fixture-secret"},
+  "xhttpSettings":{"mode":"auto","path":"/reality","xmux":{"maxConcurrency":"8-16"}}}}]}
+JSON
+    cat >"${tlsFile}" <<'JSON'
+{"inbounds":[{"listen":"127.0.0.1","port":31308,"protocol":"vless","settings":{"clients":[]},"streamSettings":{
+  "network":"xhttp","security":"none","xhttpSettings":{"mode":"auto","host":"tls.example.com","path":"/frontxhttp/",
+  "extra":{"downloadSettings":{"address":"down.example.com","security":"tls","tlsSettings":{"alpn":["h3"]}}}}}}]}
+JSON
+    cat >"${aliasFile}" <<'JSON'
+{"inbounds":[{"port":5443,"protocol":"dokodemo-door","tag":"dokodemo-door-newPort-5443","settings":{"network":"tcp","address":"127.0.0.1","port":9443}}]}
+JSON
+    printf '%s\n' '# PADM VLESS XHTTP TLS' 'server {' 'listen 8443 ssl;' 'http2 on;' 'server_name tls.example.com;' \
+        'location ^~ /frontxhttp/ {' 'grpc_pass grpc://127.0.0.1:31308;' '}' '}' >"${nginxFile}"
+
+    snapshot=$(sha256sum "${realityFile}" "${tlsFile}" "${nginxFile}" "${aliasFile}") || return 1
+    output=$(manageXHTTP <<< $'2\n5\n'"${clientLog}"$'\n0') || return 1
+    input="${root}/diagnostic-input.json"
+    jq -e --arg clientLog "${clientLog}" '.listener_id == "native-2" and .protocol == 2 and .mode == "auto" and
+        .host == "sni.example.com" and .port == 5443 and .addresses == ["reality.example.com"] and
+        .xmux == {maxConcurrency:"8-16"} and .extra_keys == ["xmux"] and .download_enabled == false and
+        .download_security == null and .download_alpn == null and .cdn_override == false and
+        .xray_running == true and .nginx_running == true and .config_match == true and .client_log == $clientLog' "${input}" >/dev/null || return 1
+    [[ "${output}" == *'预计客户端拨号：stream-one，HTTP：h2'* && "${output}" == *'观测拨号：stream-one，HTTP：h2'* &&
+        "${output}" != *'328036855'* ]] || return 1
+    ! grep -Fq 'fixture-secret' "${input}" || return 1
+    output=$(manageXHTTP <<< $'2\n5\n'"${clientLog/stream-one/packet-up}"$'\n0') || return 1
+    [[ "${output}" == *'客户端拨号选择与预期不一致'* && "${output}" == *'观测拨号：packet-up'* ]] || return 1
+    output=$(manageXHTTP <<< $'2\n5\n'"${clientLog/:5443/:5444}"$'\n0') || return 1
+    [[ "${output}" == *'客户端日志未匹配该入口'* && "${output}" != *'观测拨号：'* ]] || return 1
+
+    printf -v oversizedLog '%-4097s' "${clientLog}"
+    output=$(manageXHTTP <<< $'2\n5\n'"${oversizedLog}"$'4\n0') || return 1
+    jq -e '(.client_log | length) == 4097' "${input}" >/dev/null || return 1
+    [[ "${output}" == *'客户端日志格式无效'* && ! -e "${root}/unexpected-mutation" ]] || return 1
+
+    printf '%s\n' 'edge.example.com,2001:db8::1' >"${root}/cdn"
+    testXrayRunning=false
+    output=$(manageXHTTP <<< $'32\n5\n\n0') || return 1
+    jq -e '.listener_id == "native-32" and .protocol == 32 and .host == "tls.example.com" and .port == 8443 and
+        .addresses == ["edge.example.com","2001:db8::1"] and .xmux == null and .download_enabled == true and
+        .download_security == "tls" and .download_alpn == "h3" and .cdn_override == true and
+        .xray_running == false and .nginx_running == true and .config_match == true and .client_log == ""' "${input}" >/dev/null || return 1
+    [[ "${output}" == *'独立下行预计 HTTP：h3'* && "${output}" == *'客户端兼容性：'* ]] || return 1
+    [[ "${snapshot}" == "$(sha256sum "${realityFile}" "${tlsFile}" "${nginxFile}" "${aliasFile}")" ]] || return 1
+
+    sed -i 's/listen 8443 ssl;/listen 8443 default_server;/' "${nginxFile}" || return 1
+    output=$(manageXHTTP <<< $'32\n5\n\n0') || return 1
+    jq -e '.port == 8443 and .config_match == false' "${input}" >/dev/null || return 1
+    [[ "${output}" == *'入口配置：不一致'* ]] || return 1
+    printf '%s\n' 'server_name mismatched.example.com;' 'listen 8443 ssl;' >"${nginxFile}"
+    jq --slurpfile tls "${tlsFile}" '.inbounds[0].streamSettings.xhttpSettings.extra =
+        $tls[0].inbounds[0].streamSettings.xhttpSettings.extra' "${realityFile}" >"${root}/split"
+    cp "${root}/split" "${realityFile}"
+    output=$(manageXHTTP <<< $'2\n5\n\n0') || return 1
+    [[ "${output}" == *'预计客户端拨号：stream-up，HTTP：h2'* &&
+        "${output}" == *'独立下行预计 HTTP：h3'* ]] || return 1
+    jq '.inbounds[0].streamSettings.xhttpSettings.extra = 42' "${realityFile}" >"${root}/invalid"
+    cp "${root}/invalid" "${realityFile}"
+    output=$(manageXHTTP <<< $'2\n4\n5\n\n0') || return 1
+    [[ "${output}" == *'入口配置：不一致'* && "${output}" == *'配置模式：未知'* &&
+        ! -e "${root}/unexpected-mutation" ]] || return 1
+    snapshot=$(sha256sum "${realityFile}" "${tlsFile}" "${nginxFile}" "${aliasFile}") || return 1
+    output=$(manageXHTTP <<< $'32\n4\n5\n\n0') || return 1
+    jq -e '.listener_id == "native-32" and .port == 8443 and .config_match == false' "${input}" >/dev/null || return 1
+    [[ "${output}" == *'入口配置：不一致'* && "${output}" == *'读取 XHTTP TLS 前端失败'* &&
+        ! -e "${root}/unexpected-mutation" ]] || return 1
+    [[ "${snapshot}" == "$(sha256sum "${realityFile}" "${tlsFile}" "${nginxFile}" "${aliasFile}")" ]]
+)
+
 runXHTTPDownloadSettingsRegression() (
     local xhttpConfigFile="${TMP_DIR}/xhttp-download-settings.json"
+    local before summary
     local oldConfigFile="${PADM_XHTTP_CONFIG_FILE:-}"
     local oldCoreInstallType="${coreInstallType:-}"
     local oldAutoInstall="${AUTO_INSTALL:-}"
@@ -3697,7 +3796,15 @@ runXHTTPDownloadSettingsRegression() (
     AUTO_INSTALL=
     AUTO_INSTALL_TYPE=
     cat >"${xhttpConfigFile}" <<'JSON'
-{"inbounds":[{"streamSettings":{"realitySettings":{"serverNames":["reality.example.com"],"publicKey":"pubkey-down","shortIds":["","sid-down"]},"xhttpSettings":{"path":"/xhttp","host":"reality.example.com"}}}]}
+{"inbounds":[{"streamSettings":{
+    "realitySettings":{"serverNames":["reality.example.com"],"publicKey":"pubkey-down","shortIds":["","sid-down"]},
+    "xhttpSettings":{
+        "path":"/xhttp","host":"reality.example.com","mode":"auto",
+        "xmux":{"maxConcurrency":"8-16","hMaxRequestTimes":700,"hMaxReusableSecs":"1800-3000"},
+        "xPaddingBytes":"100-200","noGRPCHeader":true,"scMaxEachPostBytes":2000000,
+        "extra":{"host":"ignored.example.com","noGRPCHeader":false,"headers":{"X-Trace":"fixture"}}
+    }
+}}]}
 JSON
     PADM_XHTTP_CONFIG_FILE="${xhttpConfigFile}"
     coreInstallType=1
@@ -3730,6 +3837,55 @@ h3
 auto
 "
     jq -e '.inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings.address == "2001:db8::1" and .inbounds[0].streamSettings.xhttpSettings.extra.downloadSettings.xhttpSettings.path == "/ipv6-down"' "${xhttpConfigFile}" >/dev/null
+    jq -e '.inbounds[0].streamSettings.xhttpSettings |
+        keys == ["extra","host","mode","path"] and .host == "reality.example.com" and .path == "/xhttp" and
+        .extra.xmux.maxConcurrency == "8-16" and .extra.xPaddingBytes == "100-200" and
+        .extra.noGRPCHeader == false and .extra.scMaxEachPostBytes == 2000000 and .extra.headers["X-Trace"] == "fixture"' \
+        "${xhttpConfigFile}" >/dev/null
+
+    setXHTTPXmux 1
+    menuLine() { printf '%s\n' "$*"; }
+    summary=$(xhttpSettingsSummary)
+    grep -Fxq 'XMUX：maxConcurrency=1；maxConnections=0；hMaxRequestTimes=700；hMaxReusableSecs=1800-3000' <<<"${summary}"
+    grep -Fxq '高级：xPaddingBytes=100-200；noGRPCHeader=false；noSSEHeader=false' <<<"${summary}"
+    grep -Fxq '上下行分离：已配置下行 address=2001:db8::1' <<<"${summary}"
+
+    before=$(<"${xhttpConfigFile}")
+    regressionExpectStatus 1 setXHTTPMode stream-one
+    [[ "$(<"${xhttpConfigFile}")" == "${before}" ]]
+    setXHTTPPreset kernel
+    jq -e '.inbounds[0].streamSettings.xhttpSettings |
+        .mode == "auto" and (.extra | (has("xmux") | not) and .downloadSettings.address == "2001:db8::1")' \
+        "${xhttpConfigFile}" >/dev/null
+    grep -Fxq 'XMUX：跟随客户端内核默认值' <<<"$(xhttpSettingsSummary)"
+    setXHTTPXmux 1
+    disableXHTTPDownloadSettings
+    jq -e '.inbounds[0].streamSettings.xhttpSettings |
+        (has("extra") or has("downloadSettings") | not) and .xmux.maxConcurrency == 1 and
+        .xPaddingBytes == "100-200" and .noGRPCHeader == false and .scMaxEachPostBytes == 2000000 and
+        .headers["X-Trace"] == "fixture"' "${xhttpConfigFile}" >/dev/null
+    setXHTTPMode stream-one
+    (
+        # 两个 XHTTP 入口共存时，TLS 菜单必须忽略旧 Reality 路径覆盖，且只更新选定入口。
+        local configPath="${TMP_DIR}/" currentInstallProtocolType=,2,32, currentPort=
+        local tlsFile="${configPath}32_VLESS_XHTTP_TLS_inbounds.json" log="${TMP_DIR}/manage-tls.log"
+        readInstallType() { :; }
+        readInstallProtocolType() { :; }
+        readConfigHostPathUUID() { currentPort=8443; }
+        menuLine() { printf '%s\n' "$*" >>"${log}"; }
+        printf '%s\n' '{"inbounds":[{"port":31308,"streamSettings":{"network":"xhttp","security":"none",
+          "xhttpSettings":{"host":"tls.example.com","path":"/frontxhttp/","mode":"auto"}}}]}' >"${tlsFile}"
+        before=$(<"${xhttpConfigFile}")
+        manageXHTTP <<< $'32\n2\n2\n0\n3\n1\ndown.example.com\n\n\n\n\n\n\n\n0\n0'
+        grep -Fxq '当前配置：端口=8443；mode=auto；TLS SNI=tls.example.com' "${log}"
+        jq -e '.inbounds[0].streamSettings.xhttpSettings |
+            .host == "tls.example.com" and .path == "/frontxhttp/" and
+            (.extra.downloadSettings | .address == "down.example.com" and .port == 8443 and
+             .security == "tls" and .tlsSettings.serverName == "tls.example.com" and .tlsSettings.alpn == ["h2"] and
+             .xhttpSettings.host == "tls.example.com" and .xhttpSettings.path == "/frontxhttp/")' "${tlsFile}" >/dev/null
+        [[ "$(<"${xhttpConfigFile}")" == "${before}" ]]
+    )
+    runXHTTPNativeDiagnosticRegression || return 1
     if [[ -n "${oldConfigFile}" ]]; then
         PADM_XHTTP_CONFIG_FILE="${oldConfigFile}"
     else

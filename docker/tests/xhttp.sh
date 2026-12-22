@@ -125,6 +125,14 @@ for key in defaults:
     case(f"{key}-overflow", dict(defaults, **{key: "1-2147483648"}), False, True)
 case("zero-concurrency", dict(defaults, maxConcurrency=0), False)
 case("zero-concurrency-range", dict(defaults, maxConcurrency="0-1"), False)
+connections = dict(maxConnections="1-2147483647", hMaxRequestTimes=0, hMaxReusableSecs=17)
+case("connections", connections, True)
+case("connections-int", dict(connections, maxConnections=1), True)
+case("connections-conflict", dict(connections, maxConcurrency=1), False)
+for index, bad in enumerate((0, -1, 1.5, True, "1", "0-1", "01-2", "1-02", "1-2\n", 2147483648)):
+    case(f"connections-invalid-{index}", dict(connections, maxConnections=bad), False)
+case("connections-reversed", dict(connections, maxConnections="2-1"), False, True)
+case("connections-overflow", dict(connections, maxConnections="1-2147483648"), False, True)
 for index, padding in enumerate((1, 4096, "1-4096", "100-1000")):
     value = copy.deepcopy(base)
     next(p for p in value["core"]["protocols"] if p["id"] == 2)["xhttp"]["xPaddingBytes"] = padding
@@ -204,6 +212,16 @@ if dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${TEST_ROOT}/case-defaults.json"
     fail '旧包接受不支持的显式 XMUX'
 fi
 dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${XHTTP_SPEC}" || fail '旧包误拒无显式 XMUX'
+cp "${PROJECT_ROOT}/docker/contracts/configure.schema.json" "${COMPAT_BUNDLE}/docker/contracts/configure.schema.json"
+dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${TEST_ROOT}/case-connections.json" ||
+    fail '当前包拒绝 XMUX 连接数'
+jq 'del(."x-padm-xhttp-max-connections")' "${PROJECT_ROOT}/docker/contracts/configure.schema.json" \
+    >"${COMPAT_BUNDLE}/docker/contracts/configure.schema.json"
+if dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${TEST_ROOT}/case-connections.json" 2>/dev/null; then
+    fail '旧包接受不支持的 XMUX 连接数'
+fi
+dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${TEST_ROOT}/case-defaults.json" ||
+    fail '缺连接数能力的旧包误拒已有 XMUX 并发'
 cp "${PROJECT_ROOT}/docker/contracts/configure.schema.json" "${COMPAT_BUNDLE}/docker/contracts/configure.schema.json"
 dockerBundleSupportsSpec "${COMPAT_BUNDLE}" "${TEST_ROOT}/case-padding-valid-0.json" ||
     fail '当前包拒绝显式 Padding'
@@ -386,6 +404,16 @@ cp "${root}/data/traffic/state.json" "${TEST_ROOT}/traffic-before.json"
 cp "${root}/compose.json" "${TEST_ROOT}/compose-before.json"
 cp "${root}/data/subscription/${TOKEN}" "${TEST_ROOT}/links-before.txt"
 cp "${root}/data/subscription/xhttp-group-token" "${TEST_ROOT}/group-before.txt"
+jq -c --arg root "${root}" --slurpfile spec "${root}/config/spec.json" '
+  .services as $services | ["xray","sing-box","nginx","subscription"] | to_entries | map(
+    .value as $name | {Id:(.key | tostring)*64,RestartCount:0,
+      State:{Status:"running",Running:true,Health:{Status:"healthy"},StartedAt:"2026-01-01T00:00:00Z"},
+      Config:{Image:$spec[0].images[if $name == "subscription" then "ops" else $name end],
+        Labels:{"com.docker.compose.project":"padm-docker","com.docker.compose.service":$name,
+          "com.docker.compose.project.working_dir":$root,"com.docker.compose.project.config_files":($root+"/compose.json")}},
+      Mounts:[$services[$name].volumes[] | {Type:"bind",Destination:.target,RW:(.read_only | not),
+        Source:($root + (.source | ltrimstr("${PADM_DOCKER_ROOT}")))}]})
+' "${root}/compose.json" >"${TEST_ROOT}/running"
 fi
 
 xhttpClean() {
@@ -404,6 +432,17 @@ xhttpEdit() {
     [[ "${actual}" == "${expected}" ]] || fail "XHTTP edit $*: 预期 ${expected}，实际 ${actual}"
     xhttpClean
     [[ "${unchanged}" != unchanged || "$(snapshot)" == "${before}" ]] || fail 'XHTTP 未提交仍改变部署'
+}
+
+xhttpClientEdit() {
+    local status=$1 prior
+    shift
+    prior=$(stat -c '%d:%i' "${root}/"{config/xray,config/xray/config.json,data/subscription,compose.json})
+    FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" xhttpEdit "${status}" changed "$@" --confirm PADM-DOCKER-EDIT
+    ! grep -Eq '^compose .* (up|down|restart|stop) ' "${EVENTS}" &&
+        [[ "$(stat -c '%d:%i' "${root}/"{config/xray,config/xray/config.json,data/subscription,compose.json})" == "${prior}" ]] ||
+        fail "客户端编辑替换了运行目录或重启了服务: $1"
+    [[ "${status}" != 0 ]] || grep -q '容器未重建' "${STDOUT}" || fail '未执行订阅原位更新'
 }
 
 xhttpAssert() {
@@ -533,9 +572,12 @@ for before, after in ((temp / "links-before.txt", root / "data/subscription" / t
                 security["alpn"] = settings["alpn"]
             else:
                 security.update(publicKey=settings["public_key"], shortId=settings["short_id"])
+            transport = {key: settings[key] for key in ("path", "host", "mode")}
+            if padding is not None:
+                transport["xPaddingBytes"] = padding
             extra["downloadSettings"] = dict(
                 address=settings["address"], port=settings["port"], network="xhttp", security=settings["security"],
-                xhttpSettings={key: settings[key] for key in ("path", "host", "mode")},
+                xhttpSettings=transport,
                 **{settings["security"] + "Settings": security})
         if extra:
             assert "extra=%7B" in second and json.loads(actual.pop("extra")[0]) == extra
@@ -552,7 +594,7 @@ PY
         scStreamUpServerSecs:"20-80"} as $defaults |
       ($defaults + ($limits | with_entries(select(.value != 0 and .value != "0-0")))) as $effective |
       .entries == [{listener_id:"entry-xhttp",protocol:2,path:$path,host:$host,mode:$mode,explicit:($xmux != null),
-        xmux:($xmux // {maxConcurrency:"16-32",hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"}),
+        xmux:$xmux,
         xPaddingBytes:($padding // "100-1000"),padding_explicit:($padding != null),
         noGRPCHeader:($grpc // false),noSSEHeader:($sse // false),
         grpc_header_explicit:($grpc != null),sse_header_explicit:($sse != null),
@@ -568,12 +610,67 @@ defaults='{"maxConcurrency":"16-32","hMaxRequestTimes":"600-900","hMaxReusableSe
 downloadTLS='{"address":"download.example.net","port":443,"security":"tls","server_name":"tls.example.net","host":"relay.example.net","path":"/down/path","mode":"auto","alpn":["h2"]}'
 downloadReality='{"address":"192.0.2.10","port":8443,"security":"reality","server_name":"reality.example.net","host":"reality-relay.example.net","path":"/reality/down","mode":"stream-one","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":"0123456789abcdef"}'
 if [[ "${XHTTP_SCOPE}" == full || "${XHTTP_SCOPE}" == edit || "${XHTTP_SCOPE}" == edit-preset ]]; then
+FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" dockerClientEditRuntime "${root}" >/dev/null ||
+    fail '未识别正常运行的 XHTTP 部署'
+jq '.[3].Mounts[0].Source = "/other/subscription"' "${TEST_ROOT}/running" >"${TEST_ROOT}/wrong-mount"
+if FAKE_XHTTP_RUNTIME="${TEST_ROOT}/wrong-mount" dockerClientEditRuntime "${root}" >/dev/null; then
+    fail '订阅挂载目录漂移仍允许原位更新'
+fi
 runRead 0 xhttp-all-status dockerProtocolCommand xhttp-status
-jq -e '.entries | length == 2 and all(.[]; .explicit == false)' "${STDOUT}" >/dev/null
-for preset in daily compatible stream single; do
-    case "${preset}" in compatible) mode=packet-up ;; stream) mode=stream-up ;; *) mode=auto ;; esac
-    xmux=${defaults}
-    [[ "${preset}" != single ]] || xmux='{"maxConcurrency":1,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}'
+jq -e '.entries | length == 2 and all(.[]; .explicit == false and .xmux == null)' "${STDOUT}" >/dev/null
+diagnosticBaseline=$(snapshot)
+diagnosticAddress=$(jq -er '.core.protocols[] | select(.listener_id == "entry-xhttp") | .server' "${XHTTP_SPEC}")
+[[ "${diagnosticAddress}" != *:* ]] || diagnosticAddress="[${diagnosticAddress}]"
+diagnosticLog="2026/12/22 01:02:03.123456 [Info] [4242424242] transport/internet/splithttp: XHTTP is dialing to tcp:${diagnosticAddress}:35443, mode stream-one, HTTP version 2, host www.example.com"
+: >"${EVENTS}"
+(
+    # 全量编辑基线会进入主控规划，在主控部署中可启动额外容器。
+    dockerControlPrepareCandidate() { printf 'control-planner\n' >>"${EVENTS}"; return 1; }
+    FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" dockerProtocolCommand xhttp-diagnose <<<"${diagnosticLog}"
+) >"${STDOUT}" 2>"${STDERR}"
+! grep -Ev '^(info --format |context inspect |ps --filter label=|compose version |compose .* ps --all -q$|container inspect )' \
+    "${EVENTS}" >/dev/null || fail 'XHTTP 诊断执行了主控规划、容器修改或镜像操作'
+jq -e '.entries | length == 2 and all(.[]; .protocol == 2 and .configured_mode == "auto" and
+    .expected_mode == "stream-one" and .expected_http == "h2" and .observed_mode == null and
+    .observed_http == null and .observation == "unavailable" and
+    .checks == {xray_running:true,nginx_running:null,config_match:true})' "${STDOUT}" >/dev/null ||
+    fail 'REALITY XHTTP 诊断混淆了配置、预期、运行状态和客户端观测'
+printf '%s\r\n' "${diagnosticLog}" 'second-line-secret' |
+    FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" dockerProtocolCommand xhttp-diagnose entry-xhttp --client-log-stdin \
+        >"${STDOUT}" 2>"${STDERR}"
+jq -e '.entries | length == 1 and (.[0] | .listener_id == "entry-xhttp" and .port == 35443 and
+    .observed_mode == "stream-one" and .observed_http == "h2" and .observation == "matched")' \
+    "${STDOUT}" >/dev/null || fail 'XHTTP 日志未按默认分享别名端口匹配'
+! grep -Eq '4242424242|second-line-secret|XHTTP is dialing|Alice\.\-|44444444-4444-4444-8444-444444444444' \
+    "${STDOUT}" "${STDERR}" || fail 'XHTTP 诊断暴露原始客户端日志或账号凭据'
+jq '.services.xray.ports = []' "${TEST_ROOT}/compose-before.json" >"${root}/compose.json"
+FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" dockerProtocolCommand xhttp-diagnose entry-xhttp \
+    >"${STDOUT}" 2>"${STDERR}"
+cat "${TEST_ROOT}/compose-before.json" >"${root}/compose.json"
+jq -e '.entries[0].checks | .config_match == false and .xray_running == true' \
+    "${STDOUT}" >/dev/null || fail 'XHTTP 诊断未识别 Compose 入口端口漂移'
+: >"${EVENTS}"
+jq '.include = ["unmanaged-compose.json"]' "${TEST_ROOT}/compose-before.json" >"${root}/compose.json"
+FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" dockerProtocolCommand xhttp-diagnose entry-xhttp \
+    >"${STDOUT}" 2>"${STDERR}"
+cat "${TEST_ROOT}/compose-before.json" >"${root}/compose.json"
+jq -e '.entries[0].checks | .config_match == false and .xray_running == null' "${STDOUT}" >/dev/null &&
+    ! grep -Eq '^compose .* ps --all -q$' "${EVENTS}" || fail 'XHTTP 诊断解析了外部编排引用'
+runRead 2 xhttp-log-all dockerProtocolCommand xhttp-diagnose --client-log-stdin
+if printf '%04100d\n' 0 | dockerProtocolCommand xhttp-diagnose entry-xhttp --client-log-stdin \
+    >"${STDOUT}" 2>"${STDERR}"; then
+    fail 'XHTTP 诊断接受了超过行长限制的客户端日志'
+fi
+[[ ! -s "${STDOUT}" && "$(snapshot)" == "${diagnosticBaseline}" ]] || fail 'XHTTP 诊断修改了受管部署或泄漏解析数据'
+xhttpClean
+for preset in daily compatible stream single kernel; do
+    mode=auto xmux=null
+    case "${preset}" in
+    daily) xmux=${defaults} ;;
+    compatible) mode=packet-up ;;
+    stream) mode=stream-up ;;
+    single) xmux='{"maxConcurrency":1,"hMaxRequestTimes":"600-900","hMaxReusableSecs":"1800-3000"}' ;;
+    esac
     xhttpEdit 0 unchanged --xhttp-preset entry-xhttp "${preset}" --preview
     ! grep -Eq '^compose .* up -d ' "${EVENTS}" || fail '预览启动候选'
     xhttpEdit 0 changed --xhttp-preset entry-xhttp "${preset}" --confirm PADM-DOCKER-EDIT
@@ -581,6 +678,9 @@ for preset in daily compatible stream single; do
 done
 xhttpEdit 0 changed --xhttp-xmux entry-xhttp 2-4 0 17 --confirm PADM-DOCKER-EDIT
 xhttpAssert auto '{"maxConcurrency":"2-4","hMaxRequestTimes":0,"hMaxReusableSecs":17}'
+xhttpEdit 0 unchanged --xhttp-connections entry-xhttp 2-4 0 17 --preview
+xhttpClientEdit 0 --xhttp-connections entry-xhttp 2-4 0 17
+xhttpAssert auto '{"maxConnections":"2-4","hMaxRequestTimes":0,"hMaxReusableSecs":17}'
 xhttpEdit 0 changed --xhttp-concurrency entry-xhttp 7 --confirm PADM-DOCKER-EDIT
 xhttpAssert auto '{"maxConcurrency":7,"hMaxRequestTimes":0,"hMaxReusableSecs":17}'
 (
@@ -598,10 +698,55 @@ xhttpAssert auto '{"maxConcurrency":7,"hMaxRequestTimes":0,"hMaxReusableSecs":17
         fi
     done
 )
-xhttpEdit 0 changed --xhttp-xmux-clear entry-xhttp --confirm PADM-DOCKER-EDIT
+xhttpClientEdit 0 --xhttp-xmux-clear entry-xhttp
 xhttpAssert auto null
 cmp -s "${TEST_ROOT}/links-before.txt" "${root}/data/subscription/${TOKEN}" || fail '清除 XMUX 没有恢复旧 URI'
 cmp -s "${TEST_ROOT}/group-before.txt" "${root}/data/subscription/xhttp-group-token" || fail '清除 XMUX 没有恢复分享组'
+xhttpClientEdit 0 --cdn-entry entry-xhttp edge.example.com
+for target in "${TOKEN}" xhttp-group-token; do
+    grep -q '@edge.example.com:' "${root}/data/subscription/${target}" || fail 'CDN 地址未同步到订阅'
+done
+xhttpClientEdit 0 --cdn-entry-clear entry-xhttp
+# 第二个订阅文件替换失败后，第一份正文和规格都必须恢复。
+(
+    export FAKE_MV_MARKER="${TEST_ROOT}/published" FAKE_MV_BIN
+    FAKE_MV_BIN=$(command -v mv)
+    cat >"${MOCK_BIN}/mv" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *'/.publish-share.'* && "${!#}" == "${PADM_DOCKER_INSTALL_DIR}/data/subscription/"* ]]; then
+    if [[ -n "${FAKE_PUBLISH_SIGNAL:-}" && ! -e "${FAKE_MV_MARKER}.sent-${FAKE_PUBLISH_SIGNAL}" ]]; then
+        if [[ ! -e "${FAKE_MV_MARKER}.first-${FAKE_PUBLISH_SIGNAL}" ]]; then
+            "${FAKE_MV_BIN}" "$@" || exit 1
+            : >"${FAKE_MV_MARKER}.first-${FAKE_PUBLISH_SIGNAL}"
+            exit 0
+        fi
+        # 首个 token 已替换，第二个仍在暂存。模拟会话信号到达发布子进程和锁持有者。
+        : >"${FAKE_MV_MARKER}.sent-${FAKE_PUBLISH_SIGNAL}"
+        kill "-${FAKE_PUBLISH_SIGNAL}" "${PPID}" "$(<"${PADM_DOCKER_INSTALL_DIR}/locks/deployment.lock/pid")"
+        exit $?
+    fi
+    if [[ -e "${FAKE_MV_MARKER}" && ! -e "${FAKE_MV_MARKER}.failed" ]]; then
+        : >"${FAKE_MV_MARKER}.failed"
+        exit 1
+    fi
+    : >"${FAKE_MV_MARKER}"
+fi
+exec "${FAKE_MV_BIN}" "$@"
+EOF
+    chmod 0755 "${MOCK_BIN}/mv"
+    before=$(liveSnapshot)
+    xhttpClientEdit 14 --xhttp-concurrency entry-xhttp 6
+    [[ -e "${FAKE_MV_MARKER}.failed" && "$(liveSnapshot)" == "${before}" ]] || fail '订阅部分失败未完整恢复'
+    for signal in TERM HUP; do
+        status=$((128 + $(kill -l "${signal}")))
+        FAKE_PUBLISH_SIGNAL="${signal}" xhttpClientEdit "${status}" --xhttp-concurrency entry-xhttp 6
+        [[ -e "${FAKE_MV_MARKER}.sent-${signal}" && "$(liveSnapshot)" == "${before}" ]] ||
+            fail "订阅发布收到 SIG${signal} 后未完整恢复"
+    done
+    rm -- "${MOCK_BIN}/mv"
+    FAKE_XHTTP_RESTART="${TEST_ROOT}/restarted" xhttpClientEdit 14 --xhttp-concurrency entry-xhttp 6
+    [[ -e "${TEST_ROOT}/restarted" && "$(liveSnapshot)" == "${before}" ]] || fail '提交后容器重启未恢复规格和订阅'
+)
 # 常规编辑只改指定传输字段，发布仍复用同一别名入口与共享账号。
 xhttpEdit 0 unchanged --xhttp-mode entry-xhttp packet-up --preview
 for mode in packet-up stream-up auto; do
@@ -622,7 +767,8 @@ for mode in packet-up stream-up auto; do
     fi
 done
 xhttpEdit 0 unchanged --xhttp-path-host entry-xhttp /custom/path_2 edge.example.net --preview
-xhttpEdit 0 changed --xhttp-path-host entry-xhttp /custom/path_2 edge.example.net --confirm PADM-DOCKER-EDIT
+FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running" xhttpEdit 0 changed --xhttp-path-host entry-xhttp /custom/path_2 edge.example.net --confirm PADM-DOCKER-EDIT
+grep -Eq '^compose .* up -d ' "${EVENTS}" || fail '服务端路径变更未更新运行配置'
 xhttpAssert auto null null null null '{}' /custom/path_2 edge.example.net
 xhttpEdit 0 changed --xhttp-path-host entry-xhttp /padm/path-1 www.example.com --confirm PADM-DOCKER-EDIT
 xhttpAssert auto null
@@ -641,8 +787,6 @@ done
 xhttpEdit 0 changed --xhttp-xmux entry-xhttp 2 7-9 30-40 --confirm PADM-DOCKER-EDIT
 xhttpAssert auto '{"maxConcurrency":2,"hMaxRequestTimes":"7-9","hMaxReusableSecs":"30-40"}' '"100-1000"'
 xhttpEdit 0 changed --xhttp-preset entry-xhttp stream --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"100-1000"'
-xhttpEdit 0 changed --xhttp-xmux-clear entry-xhttp --confirm PADM-DOCKER-EDIT
 xhttpAssert stream-up null '"100-1000"'
 xhttpEdit 0 changed --xhttp-padding-clear entry-xhttp --confirm PADM-DOCKER-EDIT
 xhttpAssert stream-up null
@@ -676,7 +820,7 @@ for headers in 'true false' 'false true' 'false false'; do
     xhttpAssert auto null null "${grpcHeader}" "${sseHeader}"
 done
 xhttpEdit 0 changed --xhttp-preset entry-xhttp stream --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" null false false
+xhttpAssert stream-up null null false false
 xhttpEdit 0 changed --xhttp-xmux entry-xhttp 2 7-9 30-40 --confirm PADM-DOCKER-EDIT
 xhttpAssert stream-up '{"maxConcurrency":2,"hMaxRequestTimes":"7-9","hMaxReusableSecs":"30-40"}' null false false
 xhttpEdit 0 changed --xhttp-padding entry-xhttp 128-256 --confirm PADM-DOCKER-EDIT
@@ -766,9 +910,9 @@ xhttpAssert auto null null null null '{}' /padm/path-1 www.example.com null 3544
 # 下行路径及传输参数随来源修改，模式固定 auto，预设和恢复不能清掉绑定。
 xhttpEdit 0 changed --xhttp-path-host entry-xhttp /download/path edge.example.net --confirm PADM-DOCKER-EDIT
 xhttpEdit 0 changed --xhttp-preset entry-xhttp stream --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" null null null '{}' /download/path edge.example.net null 35444
+xhttpAssert stream-up null null null null '{}' /download/path edge.example.net null 35444
 xhttpEdit 0 changed --xhttp-advanced entry-xhttp 64-128 16384 5 16 1-2 false true --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"64-128"' false true \
+xhttpAssert stream-up null '"64-128"' false true \
     '{"scMaxEachPostBytes":16384,"scMinPostsIntervalMs":5,"scMaxBufferedPosts":16,"scStreamUpServerSecs":"1-2"}' \
     /download/path edge.example.net null 35444
 xhttpEdit 0 changed --xhttp-defaults entry-xhttp --confirm PADM-DOCKER-EDIT
@@ -809,7 +953,8 @@ xhttpAssert auto "${defaults}" '"100-1000"' false false "${defaultLimits}" \
     fi
 )
 downloadH3=$(jq -cn --argjson settings "${downloadTLS}" '$settings | .alpn = ["h3"]')
-xhttpEdit 0 changed --xhttp-download-settings entry-xhttp "${downloadH3}" --confirm PADM-DOCKER-EDIT
+dockerGenerateSubscription "${root}/config/spec.json" "${root}/data/subscription/${TOKEN}" published aes-128-gcm false
+xhttpClientEdit 0 --xhttp-download-settings entry-xhttp "${downloadH3}"
 xhttpAssert auto "${defaults}" '"100-1000"' false false "${defaultLimits}" \
     /download/path edge.example.net null null "${downloadH3}"
 before=$(liveSnapshot)
@@ -819,17 +964,17 @@ xhttpEdit 14 changed --xhttp-download-settings entry-xhttp "${downloadReality}" 
     fail '独立下行更新失败未恢复原身份、订阅和部署'
 xhttpEdit 0 changed --xhttp-download-settings entry-xhttp "${downloadReality}" --confirm PADM-DOCKER-EDIT
 xhttpEdit 0 changed --xhttp-preset entry-xhttp stream --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"100-1000"' false false "${defaultLimits}" \
+xhttpAssert stream-up null '"100-1000"' false false "${defaultLimits}" \
     /download/path edge.example.net null null "${downloadReality}"
 # 两类绑定切换必须互相清除，普通预设不得重写外部身份或继承上行高级参数。
 xhttpEdit 0 changed --xhttp-download entry-xhttp 35444 --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"100-1000"' false false "${defaultLimits}" \
+xhttpAssert stream-up null '"100-1000"' false false "${defaultLimits}" \
     /download/path edge.example.net null 35444
 xhttpEdit 0 changed --xhttp-download-settings entry-xhttp "${downloadTLS}" --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"100-1000"' false false "${defaultLimits}" \
+xhttpAssert stream-up null '"100-1000"' false false "${defaultLimits}" \
     /download/path edge.example.net null null "${downloadTLS}"
 xhttpEdit 0 changed --xhttp-download-clear entry-xhttp --confirm PADM-DOCKER-EDIT
-xhttpAssert stream-up "${defaults}" '"100-1000"' false false "${defaultLimits}" /download/path edge.example.net
+xhttpAssert stream-up null '"100-1000"' false false "${defaultLimits}" /download/path edge.example.net
 for mutation in \
     '(.core.protocols[] | select(.listener_id == "entry-xhttp") | .xhttp.download) = $settings' \
     '.core.protocols += [(.core.protocols[] | select(.id == 2) |
@@ -845,6 +990,7 @@ for listener in entry-missing vless-reality entry-grpc-sing; do
     runRead 15 "unsupported-${listener}" dockerProtocolCommand xhttp-status "${listener}"
     xhttpEdit 15 unchanged --xhttp-preset "${listener}" daily --preview
     xhttpEdit 15 unchanged --xhttp-concurrency "${listener}" 1 --preview
+    xhttpEdit 15 unchanged --xhttp-connections "${listener}" 1 0 0 --preview
     xhttpEdit 15 unchanged --xhttp-padding "${listener}" 100-1000 --preview
     xhttpEdit 15 unchanged --xhttp-headers "${listener}" true false --preview
     xhttpEdit 15 unchanged --xhttp-headers-clear "${listener}" --preview
@@ -895,6 +1041,11 @@ done
 xhttpEdit 2 unchanged --xhttp-concurrency entry-xhttp 0 --preview
 xhttpEdit 2 unchanged --xhttp-concurrency entry-xhttp --preview
 xhttpEdit 2 unchanged --xhttp-concurrency entry-xhttp 1 --xhttp-xmux-clear entry-xhttp --preview
+for bad in 0 2-1 2147483648; do
+    xhttpEdit 2 unchanged --xhttp-connections entry-xhttp "${bad}" 0 0 --preview
+done
+xhttpEdit 2 unchanged --xhttp-connections entry-xhttp 1 0 --preview
+xhttpEdit 2 unchanged --xhttp-connections entry-xhttp 1 0 0 --xhttp-concurrency entry-xhttp 1 --preview
 for key in scMaxEachPostBytes scMinPostsIntervalMs scMaxBufferedPosts scStreamUpServerSecs; do
     for mutation in \
         '(.core.protocols[] | select(.listener_id == "entry-xhttp") | .xhttp[$key]) = 0' \

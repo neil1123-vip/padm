@@ -21,7 +21,8 @@
 | 场景 | 菜单入口 | 说明 |
 | --- | --- | --- |
 | 🧭 用自有域名直连 | `1. 推荐直连 Reality Vision` | 首次安装推荐。域名需解析到本机。 |
-| 🌐 经 CDN 或反代连接 | `2. 推荐 CDN Reality XHTTP` | 客户端需支持 XHTTP。 |
+| 🌐 经 HTTPS CDN 或反代连接 | `5. 自定义安装` → Xray → VLESS XHTTP TLS | 协议 ID `32`，需要域名和受管证书。 |
+| 🌐 直连 XHTTP | `2. 直连 Reality XHTTP` | 客户端需支持 XHTTP。 |
 | 📍 没有域名 | `3. 无域名 Reality` | 使用服务器 IP 或自定义入口，无需本机 TLS 证书。 |
 | 🛡️ 需要 TLS 指纹抗性 | `4. TLS 指纹抗性 NaiveProxy` | 需要自有域名和可信证书。 |
 | 🧰 兼容旧客户端或迁移 | `6. 传统 TLS 兼容安装` | 适用于需要 WS/TLS、VMess 或 Trojan 等协议的场景。 |

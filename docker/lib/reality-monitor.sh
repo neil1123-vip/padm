@@ -267,7 +267,8 @@ dockerRealityMonitorClientDescriptor() {
             elif $entry.xhttp.download != null then
               $entry.xhttp.download as $d |
               {downloadSettings:({address:$d.address, port:$d.port, network:"xhttp", security:$d.security,
-                xhttpSettings:($d | {path,host,mode})} +
+                xhttpSettings:(($d | {path,host,mode}) +
+                  (if $entry.xhttp.xPaddingBytes != null then {xPaddingBytes:$entry.xhttp.xPaddingBytes} else {} end))} +
                 if $d.security == "tls" then {tlsSettings:{serverName:$d.server_name, fingerprint:"chrome", alpn:$d.alpn}}
                 else {realitySettings:{serverName:$d.server_name, fingerprint:"chrome", publicKey:$d.public_key, shortId:$d.short_id}}
                 end)}
@@ -383,32 +384,6 @@ dockerRealityMonitorRunCleanup() {
     dockerReleaseDeploymentLock
 }
 
-dockerRealityMonitorPublishPreparedSubscriptions() (
-    local root=$1 directory=$2 token target item stage=
-    trap '[[ -z "${stage}" ]] || rm -f -- "${stage}"' EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
-    dockerTrafficSafePath "${root}" "${root}/data/subscription" &&
-        [[ -d "${root}/data/subscription" && -d "${directory}" && ! -L "${directory}" ]] || return 1
-    shopt -s nullglob
-    for item in "${directory}/"*; do
-        token=${item##*/}
-        target="${root}/data/subscription/${token}"
-        [[ -f "${item}" && ! -L "${item}" ]] && dockerSubscriptionTokenIsValid "${token}" &&
-            dockerTrafficSafePath "${root}" "${target}" &&
-            { [[ ! -e "${target}" ]] || [[ -f "${target}" && -O "${target}" ]]; } || return 1
-    done
-    for item in "${directory}/"*; do
-        target="${root}/data/subscription/${item##*/}"
-        # 保留订阅容器绑定的目录，同目录暂存后替换单个订阅文件。
-        stage=$(mktemp "${target%/*}/.monitor-share.XXXXXX") || return 1
-        cp -- "${item}" "${stage}" && chmod 0640 "${stage}" &&
-            { [[ "${PADM_DOCKER_SKIP_CHOWN:-0}" == 1 ]] || chown "0:${PADM_DOCKER_CONTAINER_GID}" "${stage}"; } &&
-            mv -fT -- "${stage}" "${target}" || return 1
-        stage=
-    done
-)
-
 dockerRealityMonitorPublishSubscriptions() {
     local spec=$1 directory token
     directory=$(mktemp -d "${monitorWork}/publish.XXXXXX") || return 1
@@ -418,7 +393,7 @@ dockerRealityMonitorPublishSubscriptions() {
         token=$(jq -er '.subscription.token' "${spec}") && dockerSubscriptionTokenIsValid "${token}" &&
             dockerGenerateSubscription "${spec}" "${directory}/data/subscription/${token}" || return 1
     fi
-    dockerRealityMonitorPublishPreparedSubscriptions "${monitorRoot}" "${directory}/data/subscription"
+    dockerSubscriptionPublishPrepared "${monitorRoot}" "${directory}/data/subscription"
 }
 
 dockerRealityMonitorRecordBackup() {
@@ -435,7 +410,7 @@ dockerRealityMonitorVerifyCommit() {
         dockerError "REALITY 新入口握手或业务请求失败: ${monitorListener}"
         return 1
     }
-    dockerRealityMonitorPublishPreparedSubscriptions "${root}" "${candidate}/data/subscription" || {
+    dockerSubscriptionPublishPrepared "${root}" "${candidate}/data/subscription" || {
         dockerError "REALITY 订阅发布失败: ${monitorListener}"
         return 1
     }

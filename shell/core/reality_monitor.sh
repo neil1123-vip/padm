@@ -261,11 +261,16 @@ realityMonitorVerificationDescriptor() {
         .streamSettings.grpcSettings = {serviceName:($entry.streamSettings.grpcSettings.serviceName // $entry.transport.service_name // "grpc")} |
         if ($entry.streamSettings.grpcSettings.multiMode // false) then .streamSettings.grpcSettings.multiMode = true else . end
       elif $protocol == "xhttp" then
+        def clientXHTTP:
+          if .downloadSettings != null and .xPaddingBytes != null then
+            .downloadSettings.xhttpSettings.xPaddingBytes //= .xPaddingBytes
+          else . end |
+          del(.downloadSettings.realitySettings.privateKey, .downloadSettings.realitySettings.mldsa65Seed,
+            .downloadSettings.realitySettings.target, .downloadSettings.realitySettings.dest,
+            .downloadSettings.realitySettings.serverNames, .downloadSettings.realitySettings.shortIds);
         .streamSettings.xhttpSettings = (($entry.streamSettings.xhttpSettings // {}) |
           . + {host:(.host // ""),path:(.path // "/"),mode:(.mode // "auto")} |
-          del(.extra.downloadSettings.realitySettings.privateKey, .extra.downloadSettings.realitySettings.mldsa65Seed,
-            .extra.downloadSettings.realitySettings.target, .extra.downloadSettings.realitySettings.dest,
-            .extra.downloadSettings.realitySettings.serverNames, .extra.downloadSettings.realitySettings.shortIds))
+          if .extra != null then del(.downloadSettings) | .extra |= clientXHTTP else clientXHTTP end)
       else . end
     ' "${file}"
 }

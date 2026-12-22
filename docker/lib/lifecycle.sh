@@ -33,6 +33,7 @@ dockerUsage() {
   padm-docker edit --rotate-ss-server <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
     仅轮换选中入口的服务器密钥，所有该入口客户端重新导入链接；其它入口及用户密钥保持
   padm-docker edit --protocol-add <源入口 ID> <目标协议 ID> <新公开端口> [--protocol-core <xray|sing-box>] [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+    协议 32 为 Xray VLESS XHTTP TLS + Nginx，Host 沿用受管证书域名
     首个 TLS 协议: --tls-domain <域名>，并选择 --tls-existing、--tls-import <证书链> <私钥>、
       --tls-dns <邮箱> <dns_provider> <私密凭据文件>、--tls-standalone <邮箱>、--tls-webroot <邮箱> 或 --tls-alpn <邮箱>；已有 TLS 沿用原域名
     webroot 仅 Nginx TLS 协议，申请时临时提供 HTTP-01，成功后持久监听 80；不接管无关服务
@@ -42,7 +43,7 @@ dockerUsage() {
   padm-docker edit --protocol-remove <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --protocol-rebuild <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --protocol-rebuild <入口 ID> --repair-nginx [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
-    仅修复 v3 TLS 21–25/27/29 的受管 Nginx 配置，保留完整规格；带站点 Fail2ban 时先停用防护
+    仅修复 v3 TLS 21–25/27/29/32 的受管 Nginx 配置，保留完整规格；带站点 Fail2ban 时先停用防护
   padm-docker edit --site-static <独立站点目录> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --site-template <notes|photos|docs> [--site-title <2–60 字符站名>] [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --site-redirect <HTTP/HTTPS URL> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
@@ -72,7 +73,7 @@ dockerUsage() {
   padm-docker edit --redirect-off [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --tun-enable|--tun-off [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --internal-ports <入口 ID> <核心后端端口> <Nginx TLS 内部端口> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
-    仅已有 WS/HTTPUpgrade/gRPC TLS 入口；带站点 Fail2ban 时先停用防护
+    仅已有 WS/HTTPUpgrade/gRPC/XHTTP TLS 受管 Nginx 入口；带站点 Fail2ban 时先停用防护
   padm-docker edit --port-alias <入口 ID> <公开端口> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --port-alias-remove <入口 ID> <公开端口> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --port-alias-replace <入口 ID> <旧公开端口> <新公开端口> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
@@ -96,9 +97,10 @@ dockerUsage() {
     普通 migrate 与控制角色仍限单 Peer；stop 临时停连接，up/restart 可重新启动，控制角色依赖时拒绝停止
   padm-docker edit --cdn-entry <入口 ID> <IP或域名,...> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --cdn-entry-clear <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
-  padm-docker edit --xhttp-preset <入口 ID> <daily|compatible|stream|single> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
-  padm-docker edit --xhttp-xmux <入口 ID> <并发数或范围> <请求数或范围> <复用秒数或范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
-  padm-docker edit --xhttp-concurrency <入口 ID> <并发数或范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+  padm-docker edit --xhttp-preset <入口 ID> <kernel|daily|compatible|stream|single> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+  padm-docker edit --xhttp-xmux <入口 ID> <每连接并发数或范围> <请求数或范围> <复用秒数或范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+  padm-docker edit --xhttp-connections <入口 ID> <连接数或范围> <请求数或范围> <复用秒数或范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+  padm-docker edit --xhttp-concurrency <入口 ID> <每连接并发数或范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-xmux-clear <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-padding <入口 ID> <1-4096 的整数或正序范围> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-padding-clear <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
@@ -113,6 +115,7 @@ dockerUsage() {
   padm-docker edit --xhttp-limits-clear <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-mode <入口 ID> <auto|packet-up|stream-up> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-path-host <入口 ID> <路径> <非空域名 Host> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
+    协议 32 的 Host 必须与受管证书域名一致；修改域名用 --tls-migrate
   padm-docker edit --xhttp-advanced <入口 ID> <Padding> <POST字节数> <间隔毫秒> <缓冲POST数> <流式秒数或范围> <noGRPCHeader:true|false> <noSSEHeader:true|false> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --xhttp-defaults <入口 ID> [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
   padm-docker edit --hy2-bandwidth <入口 ID> bbr [--preview|--confirm PADM-DOCKER-EDIT] [发布资产参数]
@@ -189,6 +192,8 @@ dockerUsage() {
   padm-docker protocol target-monitor interval <5|10|15|30|60>
   padm-docker protocol links [入口 ID]
   padm-docker protocol xhttp-status [入口 ID]
+  padm-docker protocol xhttp-diagnose [入口 ID]
+  padm-docker protocol xhttp-diagnose <入口 ID> --client-log-stdin
   padm-docker protocol encryption-status [入口 ID]
   padm-docker protocol hy2-status [入口 ID]
   padm-docker protocol tuic-status [入口 ID]
@@ -3820,7 +3825,10 @@ dockerMain() {
     release) dockerReleaseCommand "$@" ;;
     setup) dockerSetupCommand "$@" ;;
     reinstall) dockerReinstallCommand "$@" ;;
-    edit) dockerEditCommand "$@" ;;
+    edit)
+        trap 'dockerCommandInterrupted 129' HUP
+        dockerEditCommand "$@"
+        ;;
     protocol)
         if [[ "${1:-}" == target-monitor ]]; then
             shift
@@ -3900,5 +3908,6 @@ dockerMain() {
         dockerEntryCleanup || [[ "${status}" -ne 0 ]] || status=${PADM_DOCKER_RC_BUNDLE}
     fi
     trap - INT TERM
+    [[ "${command}" != edit ]] || trap - HUP
     return "${status}"
 }

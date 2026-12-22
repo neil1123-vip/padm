@@ -851,6 +851,14 @@ runXhttpDriver() {
             targetReply 'XHTTP 请求首部 JSON 对象（0 返回，空值取消）' $'not-json\n'
         fi
         ;;
+    front)
+        targetReply 'Docker XHTTP 管理' $'11\n'
+        targetReply 'XHTTP 入口 ID（0 返回）' $'entry-xhttp\n'
+        targetReply 'XHTTP 路径（以 / 开头，0 返回）[/padm/path-1]' $'/front/new-path/\n'
+        targetReply 'Docker XHTTP 管理' $'22\n'
+        targetReply 'XHTTP 入口 ID（0 返回）' $'entry-xhttp\n'
+        targetReply '下行端口（已登记的额外非默认分享端口' $'9443\n'
+        ;;
     current)
         targetReply 'Docker XHTTP 管理' $'7\n'
         targetReply 'XHTTP 入口 ID（0 返回）' $'entry-missing\n'
@@ -1059,6 +1067,16 @@ runXhttpDriver() {
             targetReply 'Docker XHTTP 管理' "${choice}"$'\n'
             targetReply 'XHTTP 入口 ID（0 返回）' $'entry-xhttp\n'
         done
+    fi
+    if [[ "${scenario}" == flow ]]; then
+        targetReply 'Docker XHTTP 管理' $'25\n'
+        targetReply 'XHTTP 入口 ID（0 返回）' $'entry-xhttp\n'
+        targetReply 'Docker XHTTP 管理' $'26\n'
+        targetReply 'XHTTP 入口 ID（0 返回）' $'entry-xhttp\n'
+        targetReply 'XMUX 最大连接数（整数或 from-to）[3，0 返回]' $'2-4\n'
+        targetReply 'XMUX 每连接请求数（0-0 表示零）[600-900，0 返回]' $'0-0\n'
+        targetReply 'XMUX 连接复用秒数（0-0 表示零）[1800-3000，0 返回]' $'120-180\n'
+        targetReply 'Docker XHTTP 管理' $'27\n'
     fi
     targetReply 'Docker XHTTP 管理' $'1\n'
     targetReply 'Docker XHTTP 管理' $'0\n'
@@ -3681,7 +3699,7 @@ protocol)
         else
             jq -cn --arg fixture "${XHTTP_STATUS_FIXTURE:-default}" '
                 {entries:[{listener_id:"entry-xhttp",
-                  xmux:{maxConcurrency:"16-32",hMaxRequestTimes:"600-900",hMaxReusableSecs:"1800-3000"},
+                  xmux:null,
                   xPaddingBytes:"100-1000",noGRPCHeader:false,noSSEHeader:false,
                   limits:{scMaxEachPostBytes:1000000,scMinPostsIntervalMs:30,
                     scMaxBufferedPosts:30,scStreamUpServerSecs:"20-80"},
@@ -3693,9 +3711,15 @@ protocol)
                     limits:{scMaxEachPostBytes:8192,scMinPostsIntervalMs:5,
                       scMaxBufferedPosts:7,scStreamUpServerSecs:"10-15"},
                     mode:"stream-up",path:"/current/path",host:"current.example.net"})
+                elif $fixture == "front" then .entries[0].protocol = 32
                 elif $fixture == "incomplete" then del(.entries[0].xmux)
                 else . end'
         fi
+        exit 0
+        ;;
+    xhttp-diagnose)
+        [[ "$#" -eq 2 ]] || exit 2
+        printf 'fixture-xhttp-diagnosis\n'
         exit 0
         ;;
     hy2-status|tuic-status) exit "${UDP_PROTOCOL_STATUS:-0}" ;;
@@ -3919,10 +3943,10 @@ edit)
     elif [[ "${2:-}" == --cdn-entry-clear ]]; then
         [[ "$#" -eq 3 && "$3" == entry25 ]] || exit 2
     elif [[ "${2:-}" == --xhttp-preset ]]; then
-        [[ "$#" -eq 4 && "$3" == entry-xhttp &&
-            ( "$4" == daily || "$4" == compatible || "$4" == stream || "$4" == single ) ]] || exit 2
+        [[ "$#" -eq 4 && "$3" == entry-xhttp ]] || exit 2
+        case "$4" in kernel|daily|compatible|stream|single) ;; *) exit 2 ;; esac
         exit "${XHTTP_EDIT_STATUS:-0}"
-    elif [[ "${2:-}" == --xhttp-xmux ]]; then
+    elif [[ "${2:-}" == --xhttp-xmux || "${2:-}" == --xhttp-connections ]]; then
         [[ "$#" -eq 6 && "$3" == entry-xhttp && -n "$4" && -n "$5" && -n "$6" ]] || exit 2
         exit "${XHTTP_EDIT_STATUS:-0}"
     elif [[ "${2:-}" == --xhttp-concurrency ]]; then
@@ -6050,8 +6074,8 @@ for cdnCase in flow cancel failed; do
     [[ "$(<"${TLS_WIZARD_ACTIONS}")" == "${expectedCdn}" ]] ||
         fail "CDN ${cdnCase} 参数分发错误或取消后执行编辑"
     grep -Fq '2. 设置连接地址' "${CONTROL_LOG}" &&
-        grep -Fq '支持 Reality XHTTP 和使用 TLS 的 WS、HTTPUpgrade、gRPC 入口' "${CONTROL_LOG}" ||
-        fail 'CDN 菜单未显示 gRPC TLS 支持范围'
+        grep -Fq '支持 Reality XHTTP 和使用 TLS 的 XHTTP、WS、HTTPUpgrade、gRPC 入口' "${CONTROL_LOG}" ||
+        fail 'CDN 菜单未显示 TLS 支持范围'
     if [[ "${cdnCase}" == failed ]]; then
         [[ "$(grep -Fc '操作失败，退出码: 15' "${CONTROL_LOG}")" -eq 2 ]] ||
             fail 'gRPC TLS CDN 编辑失败未显示状态错误并继续读取'
@@ -6077,12 +6101,13 @@ XHTTP_LONG_HEADERS=$(jq -cn '[range(1;9) | {
 export XHTTP_LONG_HEADERS
 
 # 菜单只校验取消与参数分发；非法参数由 CLI 拒绝后必须能继续查看状态。
-for xhttpCase in flow headers-long cancel failed invalid current status-failed status-invalid status-incomplete; do
+for xhttpCase in flow headers-long cancel failed invalid front current status-failed status-invalid status-incomplete; do
     : >"${TLS_WIZARD_ACTIONS}"
     export XHTTP_EDIT_STATUS=0 XHTTP_STATUS=0 XHTTP_STATUS_FIXTURE=default
     case "${xhttpCase}" in
     failed) XHTTP_EDIT_STATUS=15 ;;
     invalid) XHTTP_EDIT_STATUS=2 ;;
+    front) XHTTP_STATUS_FIXTURE=front ;;
     current) XHTTP_STATUS_FIXTURE=current ;;
     status-failed) XHTTP_STATUS=15 ;;
     status-invalid) XHTTP_STATUS_FIXTURE=invalid ;;
@@ -6148,6 +6173,12 @@ for xhttpCase in flow headers-long cancel failed invalid current status-failed s
         [[ "$(grep -Fc '操作失败，退出码: 2' "${CONTROL_LOG}")" -eq 11 ]] ||
             fail 'XHTTP 非法参数未保留菜单'
         ;;
+    front)
+        expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-path-host entry-xhttp /front/new-path/ www.example.com'
+        expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-download entry-xhttp 9443'
+        grep -Fq '连接同一 Nginx TLS 入口' "${CONTROL_LOG}" ||
+            fail 'XHTTP TLS 下行菜单未说明连接目标'
+        ;;
     status-failed)
         for ((xhttpStatus = 0; xhttpStatus < 18; xhttpStatus++)); do
             expectedXhttp+=$'\nprotocol xhttp-status'
@@ -6209,12 +6240,22 @@ for xhttpCase in flow headers-long cancel failed invalid current status-failed s
         expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-concurrency entry-xhttp 16-32'
         expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-concurrency entry-xhttp 1'
     fi
+    if [[ "${xhttpCase}" == flow ]]; then
+        expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-preset entry-xhttp kernel'
+        expectedXhttp+=$'\nprotocol xhttp-status\nedit --xhttp-connections entry-xhttp 2-4 0-0 120-180'
+        expectedXhttp+=$'\nprotocol xhttp-diagnose'
+    fi
     expectedXhttp+=$'\nprotocol xhttp-status'
     [[ "$(<"${TLS_WIZARD_ACTIONS}")" == "${expectedXhttp}" ]] ||
         fail "XHTTP ${xhttpCase} 参数分发错误或取消后执行编辑"
+    if [[ "${xhttpCase}" == flow ]]; then
+        grep -Fq 'fixture-xhttp-diagnosis' "${CONTROL_LOG}" || fail 'XHTTP 菜单未展示链路诊断'
+    fi
     grep -Fq '10. XHTTP 管理' "${CONTROL_LOG}" || fail 'XHTTP 管理未接入协议菜单'
-    grep -Fq '已有 Xray Reality 入口' "${CONTROL_LOG}" || fail 'XHTTP 菜单未显示支持范围'
-    for label in 普通设置 高级设置 实验功能 '7. XMUX 日常并发' '8. XMUX 单并发'; do
+    grep -Fq '支持 Xray Reality XHTTP 和 VLESS XHTTP TLS + Nginx 入口' "${CONTROL_LOG}" ||
+        fail 'XHTTP 菜单未显示支持范围'
+    for label in 普通设置 高级设置 实验功能 '5. 每连接单请求测速预设' '7. XMUX 日常并发' \
+        '8. XMUX 每连接单请求' '25. 内核默认预设' '26. 自定义 XMUX 连接数' '27. 链路诊断与客户端兼容性'; do
         grep -Fq "${label}" "${CONTROL_LOG}" || fail "XHTTP 菜单缺少 ${label}"
     done
     grep -Fq '12. 设置 Padding' "${CONTROL_LOG}" &&
