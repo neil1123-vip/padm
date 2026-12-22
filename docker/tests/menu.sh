@@ -3413,7 +3413,7 @@ grep -Fq '┌─ ' "${CONTROL_LOG}" && grep -Fq '└─' "${CONTROL_LOG}" ||
 : >"${MENU_UI_ACTIONS}"
 runPty ui-menu-order plain $'2\n\n3\n3\n0\n\n4\n0\n5\n2\n0\n3\n\n1\n3\n1\n0\n\n4\n0\n5\n\n0\n0\n0\n' "${MENU_UI_CLI}"
 awk '
-    /^┌─ (订阅与用户|协议与入口|站点与证书|分流工具|Docker XHTTP 管理（[^）]+）|BT 下载管理|访问控制|Socks5 出站|DNS 覆盖|DNS\/hosts 覆盖) / {
+    /^┌─ (订阅与用户|协议与入口|站点与证书|分流工具|Docker XHTTP 管理|BT 下载管理|访问控制|Socks5 出站|DNS 覆盖|DNS\/hosts 覆盖) / {
         split($0, title, " ─"); menu = title[1]; last = 0; returned = 0; next
     }
     !menu { next }
@@ -3428,8 +3428,14 @@ awk '
         seen[menu] = 1
         menu = ""
     }
-    END { exit invalid || length(seen) != 10 }
-' "${CONTROL_LOG}" || fail '菜单功能编号不连续，或 0 返回未放在最后'
+    END {
+        if (length(seen) != 10) {
+            printf "菜单标题匹配不完整，实际匹配 %d/10 个菜单\n", length(seen) > "/dev/stderr"
+            exit 1
+        }
+        exit invalid
+    }
+' "${CONTROL_LOG}" || fail '菜单标题、连续编号或末项返回键检查失败'
 [[ "$(<"${MENU_UI_ACTIONS}")" == "$(printf 'status --summary\n%.0s' {1..5})" ]] ||
     fail '输入 0 或回车未逐层返回，或触发了业务命令'
 
