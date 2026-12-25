@@ -695,9 +695,16 @@ padmRunRollback() {
 
 padmStopCommandGroup() {
     local padmCommandPid=$1 padmCommandAttempt padmCommandWaitAttempts=${2:-20}
+    local padmUptime padmDeadline=
     kill -TERM -- "-${padmCommandPid}" 2>/dev/null || true
     for ((padmCommandAttempt=0; padmCommandAttempt < padmCommandWaitAttempts; padmCommandAttempt++)); do
         kill -0 -- "-${padmCommandPid}" 2>/dev/null || break
+        # 用系统运行时间（百分之一秒）限制累计唤醒延迟，缺少 procfs 时仍按次数收尾。
+        if [[ -r /proc/uptime ]] && IFS=' ' read -r padmUptime _ </proc/uptime; then
+            padmUptime=$((10#${padmUptime/./}))
+            [[ -n "${padmDeadline}" ]] || padmDeadline=$((padmUptime + padmCommandWaitAttempts * 10))
+            (( padmUptime < padmDeadline )) || break
+        fi
         sleep 0.1
     done
     kill -KILL -- "-${padmCommandPid}" 2>/dev/null || true

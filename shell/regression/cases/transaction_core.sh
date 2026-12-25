@@ -3042,7 +3042,12 @@ runCoreInstallSignalRollbackRegression() (
 
     (
         # 无 timeout 工具或命令忽略 TERM 时，安装预算仍须收回整个进程组。
-        local timeoutMode timeoutStatus timeoutStarted
+        local timeoutMode timeoutStatus timeoutStarted timeoutEnded
+        # 仅延迟父进程的回收轮询，模拟繁忙环境下的唤醒延迟。
+        sleep() {
+            [[ "$1" != 0.1 ]] || set -- 0.16
+            command sleep "$@"
+        }
         command() {
             [[ "${timeoutMode}" != no-tool || "$*" != "-v timeout" ]] || return 1
             builtin command "$@"
@@ -3051,11 +3056,16 @@ runCoreInstallSignalRollbackRegression() (
             printf -v commandString 'sleep 4; printf continued >%q' "${fixture}/${timeoutMode}.continued"
             [[ "${timeoutMode}" != ignore-term ]] || commandString="trap '' TERM; ${commandString}"
             timeoutStatus=0
-            timeoutStarted=$(date +%s%N)
+            regressionNowMs timeoutStarted
             runPackageCommandWithProgress "${timeoutMode}" 1 "${commandString}" "${fixture}/${timeoutMode}.log" || timeoutStatus=$?
-            [[ "${timeoutStatus}" == 124 && ! -e "${fixture}/${timeoutMode}.continued" ]]
-            [[ $(( ($(date +%s%N) - timeoutStarted) / 1000000 )) -lt 3800 ]]
-            [[ ! -e "${fixture}/${timeoutMode}.log.progress" && -z "${PADM_EXIT_ROLLBACKS[*]}" ]]
+            regressionNowMs timeoutEnded
+            if [[ "${timeoutStatus}" != 124 || -e "${fixture}/${timeoutMode}.continued" ||
+                $((timeoutEnded - timeoutStarted)) -ge 3800 ||
+                -e "${fixture}/${timeoutMode}.log.progress" || -n "${PADM_EXIT_ROLLBACKS[*]}" ]]; then
+                printf '安装超时回滚失败: %s, rc=%s, elapsed=%sms\n' \
+                    "${timeoutMode}" "${timeoutStatus}" "$((timeoutEnded - timeoutStarted))" >&2
+                return 1
+            fi
         done
     )
 
