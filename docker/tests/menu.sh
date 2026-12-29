@@ -1214,11 +1214,11 @@ runMaintenanceDriver() {
             targetReply "${prompt}" $'/root/private recovery.tar\n'
             targetReply '恢复发布资产（1 默认发布，2 自备匹配资产，0 返回）' $'1\n'
             case "${scenario}" in
-            restore-apply-cancel) answer=n ;;
+            restore-apply-cancel) answer=$'n\n' ;;
             restore-apply-eof) answer=$'\004' ;;
-            *) answer=y ;;
+            *) answer=$'y\n' ;;
             esac
-            targetReply '确认向空目标应用灾备归档？[y/N]' "${answer}"$'\n'
+            targetReply '确认向空目标应用灾备归档？[y/N]' "${answer}"
         fi
         ;;
     restore-source-cancel)
@@ -1300,10 +1300,10 @@ runMaintenanceDriver() {
             targetReply '匹配归档的 control-bundle 绝对路径（0 返回）' $'/root/historical release/control-bundle.tar.gz\n'
         fi
         if [[ "${choice}" == 12 ]]; then
-            answer=y
-            [[ "${scenario}" != restore-controller-cancel ]] || answer=n
+            answer=$'y\n'
+            [[ "${scenario}" != restore-controller-cancel ]] || answer=$'n\n'
             [[ "${scenario}" != restore-controller-eof ]] || answer=$'\004'
-            targetReply '确认旧主控已停机隔离，并以新身份恢复到空目标？[y/N]' "${answer}"$'\n'
+            targetReply '确认旧主控已停机隔离，并以新身份恢复到空目标？[y/N]' "${answer}"
         fi
         if [[ "${scenario}" == restore-controller-reset ]]; then
             targetReply 'Docker 服务维护' $'8\n'

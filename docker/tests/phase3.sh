@@ -1845,6 +1845,19 @@ else
 fi
 
 if [[ "${PHASE3_MANAGEMENT_GROUP}" != protocol ]]; then
+# 模拟的 Docker 没有占用挑战端口，80/443 的监听表也要与宿主隔离。冲突场景由 tls.sh 覆盖。
+export FAKE_PHASE3_HOST_AWK
+FAKE_PHASE3_HOST_AWK=$(command -v awk)
+cat >"${MOCK_BIN}/awk" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${*: -2}" == '/proc/net/tcp /proc/net/tcp6' &&
+    ( "${2:-}" == port=:0050 || "${2:-}" == port=:01BB ) ]]; then
+    set -- "${@:1:$#-2}" /dev/null
+fi
+exec "${FAKE_PHASE3_HOST_AWK}" "$@"
+EOF
+chmod 0755 "${MOCK_BIN}/awk"
+
 # 首个 TLS 协议只追加本次入口和域名；证书来源复用已有事务。
 FIRST_TLS_REALITY="${TEST_ROOT}/protocol-ss-base.json"
 FIRST_TLS_SS="${TEST_ROOT}/protocol-ss-installed.json"
