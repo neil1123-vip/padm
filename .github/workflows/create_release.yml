@@ -12,6 +12,8 @@ on:
       - main
     paths:
       - '.github/workflows/**'
+      - '.github/scripts/release-candidate.sh'
+      - '.github/scripts/release-images.sh'
       - 'install.sh'
       - 'install-docker.sh'
       - 'shell/**'
@@ -99,11 +101,20 @@ jobs:
       source_ref: ${{ needs.static.outputs.source_sha }}
       subset: long
 
+  # 没有候选构建时，直接投递剩余分片；发版时先给双架构构建预留 runner。
+  check_contracts:
+    name: Check Docker contracts
+    needs: [static, plan]
+    if: ${{ !cancelled() && needs.static.result == 'success' && needs.plan.outputs.skip != 'false' }}
+    uses: ./.github/workflows/docker-contracts.yml
+    with:
+      source_ref: ${{ needs.static.outputs.source_sha }}
+      subset: remaining
+
   contracts:
     name: Release Docker contracts
-    # 发布计划运行时先把 runner 分配给长分片。
-    needs: [static, plan]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.static.result == 'success' }}
+    needs: [static, plan, tls]
+    if: ${{ !cancelled() && needs.static.result == 'success' && needs.plan.outputs.skip == 'false' }}
     uses: ./.github/workflows/docker-contracts.yml
     with:
       source_ref: ${{ needs.static.outputs.source_sha }}
@@ -119,7 +130,7 @@ jobs:
       contents: read
     outputs:
       release_version: ${{ steps.resolve.outputs.release_version }}
-      needs_bump: ${{ steps.resolve.outputs.needs_bump }}
+      bump_time: ${{ steps.resolve.outputs.bump_time }}
       deferred: ${{ steps.revision.outputs.deferred == 'true' }}
       skip: ${{ steps.revision.outputs.deferred == 'true' || steps.scope.outputs.changed != 'true' || steps.existing.outputs.result == 'true' }}
     steps:
@@ -138,6 +149,7 @@ jobs:
           set -euo pipefail
           if git diff --quiet "${WORKFLOW_SHA}" HEAD -- \
             .github/workflows/create_release.yml .github/workflows/build-images.yml \
+            .github/scripts/release-candidate.sh .github/scripts/release-images.sh \
             .github/workflows/docker-contracts.yml; then
             echo 'deferred=false' >>"${GITHUB_OUTPUT}"
           else
@@ -238,7 +250,9 @@ jobs:
             exit 1
           }
           echo "release_version=${release_version}" >>"${GITHUB_OUTPUT}"
-          echo "needs_bump=${needs_bump}" >>"${GITHUB_OUTPUT}"
+          if [[ "${needs_bump}" == true ]]; then
+            echo "bump_time=$(date +%s)" >>"${GITHUB_OUTPUT}"
+          fi
 
       - name: Check complete release assets
         id: existing
@@ -246,7 +260,7 @@ jobs:
         uses: actions/github-script@v9
         env:
           RELEASE_TAG: v${{ steps.resolve.outputs.release_version }}
-        with:
+        with: &check-release
           script: |
             const tag = process.env.RELEASE_TAG;
             const { owner, repo } = context.repo;
@@ -256,16 +270,24 @@ jobs:
                 if (error.status === 404) return null;
                 throw error;
               });
+            if (!release || release.draft) return 'false';
             const required = [
               'release-manifest.json',
               'release-manifest.sigstore.json',
               'padm-docker-bundle.tar.gz'
             ];
-            return release && !release.draft && !release.prerelease && required.every(name =>
+            if (release.prerelease || !required.every(name =>
               release.assets.filter(asset => asset.name === name && asset.size > 0 &&
-                /^sha256:[0-9a-f]{64}$/.test(asset.digest || '')).length === 1)
-              ? 'true'
-              : 'false';
+                /^sha256:[0-9a-f]{64}$/.test(asset.digest || '')).length === 1)) {
+              throw new Error('Existing release is incomplete or not stable');
+            }
+            if (process.env.CANDIDATE_SHA) {
+              const { data } = await github.rest.git.getRef({ owner, repo, ref: 'tags/' + tag });
+              if (data.object.type !== 'commit' || data.object.sha !== process.env.CANDIDATE_SHA) {
+                throw new Error('Existing release tag does not match the candidate');
+              }
+            }
+            return 'true';
           result-encoding: string
 
       - name: Preflight pinned distroless dependencies
@@ -273,130 +295,131 @@ jobs:
         shell: bash
         run: bash docker/release.sh preflight
 
-  prepare:
-    name: Resolve release
-    needs: [static, native, tls, long_contracts, contracts, plan]
-    # 工作流版本过时也会设置 skip，仍需移交给最新版本。
-    if: github.ref == 'refs/heads/main' && (needs.plan.outputs.deferred == 'true' || needs.plan.outputs.skip == 'false')
+  # 只按摘要上传候选，不打标签、不签名。正式写入仍等全部回归和候选实测通过。
+  candidates:
+    name: Validate image candidates
+    needs: [static, plan]
+    if: needs.plan.outputs.skip == 'false'
+    uses: ./.github/workflows/build-images.yml
+    permissions:
+      contents: read
+      packages: write
+    with:
+      version: ${{ needs.plan.outputs.release_version }}
+      source_ref: ${{ needs.static.outputs.source_sha }}
+      bump_time: ${{ needs.plan.outputs.bump_time }}
+      registry: ghcr.io/neil1123-vip
+      push: true
+
+  release:
+    name: Publish Release
+    needs: [static, native, tls, long_contracts, contracts, plan, candidates]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.static.result == 'success' && needs.plan.result == 'success' &&
+      needs.native.result == 'success' && needs.tls.result == 'success' &&
+      needs.long_contracts.result == 'success' && needs.contracts.result == 'success' &&
+      needs.plan.outputs.skip == 'false' && needs.candidates.result == 'success' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     permissions:
       contents: write
-      actions: write
+      packages: write
+      id-token: write
     outputs:
-      release_version: ${{ needs.plan.outputs.release_version }}
-      release_sha: ${{ steps.target.outputs.release_sha }}
-      deferred: ${{ needs.plan.outputs.deferred }}
-      skip: ${{ needs.plan.outputs.skip == 'true' || steps.bump.outputs.handoff == 'true' }}
+      handoff: ${{ steps.bump.outputs.handoff }}
     steps:
+      # 只重跑失败任务可能复用旧计划，先确认前一次是否已经公开了该版本。
+      - name: Recheck release before retry
+        id: recheck
+        if: github.run_attempt != '1'
+        uses: actions/github-script@v9
+        env:
+          RELEASE_TAG: v${{ needs.plan.outputs.release_version }}
+          CANDIDATE_SHA: ${{ needs.candidates.outputs.candidate_sha }}
+        with: *check-release
+
       - name: Checkout checked source
+        if: github.run_attempt == '1' || steps.recheck.outputs.result == 'false'
         uses: actions/checkout@v7
         with:
           ref: ${{ needs.static.outputs.source_sha }}
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Use latest workflow revision
-        if: needs.plan.outputs.deferred == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_release }}
-        run: |
-          set -euo pipefail
-          gh workflow run create_release.yml --repo "${GITHUB_REPOSITORY}" --ref main \
-            -F force_release="${FORCE_RELEASE}"
-          echo 'Release handed to the latest workflow revision.' >>"${GITHUB_STEP_SUMMARY}"
 
       - name: Bump script and lock version
         id: bump
-        if: ${{ needs.plan.outputs.needs_bump == 'true' && needs.plan.outputs.skip != 'true' }}
+        if: github.run_attempt == '1' || steps.recheck.outputs.result == 'false'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FORCE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_release }}
+          BUMP_TIME: ${{ needs.plan.outputs.bump_time }}
+          CANDIDATE_SHA: ${{ needs.candidates.outputs.candidate_sha }}
+          IMAGES: ${{ needs.candidates.outputs.images }}
         run: |
           set -euo pipefail
+          jq -se 'length == 1 and (.[0] | map(.name) | sort == ["net","nginx","ops","sing-box","xray"])' <<<"${IMAGES}" >/dev/null
           base_sha=$(git rev-parse HEAD)
-          bash docker/release.sh set-version "${RELEASE_VERSION}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add shell/core/version.sh versions.lock
-          git commit -m "chore(release): v${RELEASE_VERSION}"
-          release_sha=$(git rev-parse HEAD)
-          if ! git push origin HEAD:main; then
+          release_sha=$(bash .github/scripts/release-candidate.sh "${RELEASE_VERSION}" "${BUMP_TIME}")
+          [[ "${release_sha}" == "${CANDIDATE_SHA}" ]] || { echo 'Candidate commit mismatch' >&2; exit 1; }
+          if [[ "${release_sha}" != "${base_sha}" ]] && ! git push origin HEAD:main; then
             git fetch origin main
             if [[ "$(git rev-parse origin/main)" != "${base_sha}" ]]; then
               # 文档等被过滤的推送也可能造成竞争，重新调度后必须重新解析版本。
-              gh workflow run create_release.yml --repo "${GITHUB_REPOSITORY}" --ref main \
-                -F force_release="${FORCE_RELEASE}"
               echo '::notice::Main advanced; a new release run will resolve the latest source.'
               echo 'handoff=true' >>"${GITHUB_OUTPUT}"
               exit 0
             fi
             exit 1
           fi
-          # 版本提交只更新版本元数据，当前 run 继续构建，避免新 run 重复执行原生回归。
-          echo 'Release version commit pushed; this run will continue with the build and publication.' >>"${GITHUB_STEP_SUMMARY}"
           echo "release_sha=${release_sha}" >>"${GITHUB_OUTPUT}"
 
-      - name: Resolve build commit
-        id: target
-        if: steps.bump.outputs.handoff != 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          release_sha="${{ steps.bump.outputs.release_sha }}"
-          if [[ -z "${release_sha}" ]]; then
-            release_sha=$(git rev-parse HEAD)
-          fi
-          [[ "${release_sha}" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          echo "release_sha=${release_sha}" >>"${GITHUB_OUTPUT}"
-
-  images:
-    name: Validate or publish images
-    needs: [prepare, contracts]
-    if: ${{ needs.prepare.outputs.deferred == 'false' && needs.prepare.outputs.skip != 'true' }}
-    uses: ./.github/workflows/build-images.yml
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-    with:
-      version: ${{ needs.prepare.outputs.release_version || 'dev' }}
-      source_ref: ${{ needs.prepare.outputs.release_sha }}
-      registry: ghcr.io/neil1123-vip
-      push: true
-    secrets: inherit
-
-  release:
-    name: Publish Release
-    needs: [prepare, images]
-    if: ${{ needs.prepare.outputs.skip != 'true' && needs.images.result == 'success' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions:
-      contents: write
-      id-token: write
-    steps:
-      - name: Checkout release commit
-        uses: actions/checkout@v7
+      - name: Log in to registry
+        if: steps.bump.outputs.release_sha != ''
+        uses: docker/login-action@v4
         with:
-          ref: ${{ needs.prepare.outputs.release_sha }}
-          fetch-depth: 1
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Download image evidence
+      - name: Install Cosign
+        if: steps.bump.outputs.release_sha != ''
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: Download tested platform digests
+        if: steps.bump.outputs.release_sha != ''
         uses: actions/download-artifact@v8
         with:
-          pattern: padm-image-*-${{ github.run_id }}
-          path: ${{ runner.temp }}/image-results
+          pattern: padm-platform-*-${{ github.run_id }}-${{ steps.bump.outputs.release_sha }}
+          path: ${{ runner.temp }}/platforms
           merge-multiple: true
 
-      - name: Build control bundle and release manifest
+      - name: Publish and verify image indexes
+        if: steps.bump.outputs.release_sha != ''
+        timeout-minutes: 15
         shell: bash
         env:
-          PADM_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
-          PADM_SOURCE_REF: ${{ needs.prepare.outputs.release_sha }}
+          PADM_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          PADM_REGISTRY: ghcr.io/neil1123-vip
+          IMAGES: ${{ needs.candidates.outputs.images }}
+          PADM_COSIGN_IDENTITY_REGEX: https://github.com/${{ github.repository }}/.github/workflows/.*@refs/heads/main
+          PADM_COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
+        run: bash .github/scripts/release-images.sh
+
+      - name: Upload image evidence
+        if: steps.bump.outputs.release_sha != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: padm-images-${{ github.run_id }}-${{ steps.bump.outputs.release_sha }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+          path: ${{ runner.temp }}/image-results/*.json
+
+      - name: Build control bundle and release manifest
+        if: steps.bump.outputs.release_sha != ''
+        shell: bash
+        env:
+          PADM_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          PADM_SOURCE_REF: ${{ steps.bump.outputs.release_sha }}
           PADM_REGISTRY: ghcr.io/neil1123-vip
         run: |
           set -euo pipefail
@@ -424,16 +447,14 @@ jobs:
             --results-dir "${RUNNER_TEMP}/image-results" \
             --output "${assets}/release-manifest.json"
 
-      - name: Install Cosign
-        uses: sigstore/cosign-installer@v4.1.4
-
       - name: Sign and verify release manifest
+        if: steps.bump.outputs.release_sha != ''
         shell: bash
         env:
           PADM_COSIGN_IDENTITY_REGEX: https://github.com/${{ github.repository }}/.github/workflows/.*@refs/heads/main
           PADM_COSIGN_OIDC_ISSUER: https://token.actions.githubusercontent.com
-          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
-          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          RELEASE_SHA: ${{ steps.bump.outputs.release_sha }}
         run: |
           set -euo pipefail
           manifest=release-assets/release-manifest.json
@@ -449,12 +470,13 @@ jobs:
             --certificate-oidc-issuer "${PADM_COSIGN_OIDC_ISSUER}" "${manifest}" >/dev/null
 
       - name: Create or update GitHub Release
+        if: steps.bump.outputs.release_sha != ''
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
-          RELEASE_SHA: ${{ needs.prepare.outputs.release_sha }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}
+          RELEASE_SHA: ${{ steps.bump.outputs.release_sha }}
         run: |
           set -euo pipefail
           tag="v${RELEASE_VERSION}"
@@ -517,3 +539,30 @@ jobs:
           jq -e --arg tag "${tag}" --argjson id "${release_id}" \
             '.id == $id and .tag_name == $tag and .draft == false and .prerelease == false' \
             "${RUNNER_TEMP}/release.json" >/dev/null
+
+  # 只有工作流已变更或推送发生竞争时才需要重新调度。
+  handoff:
+    name: Hand off to latest main
+    needs: [static, native, tls, long_contracts, check_contracts, plan, release]
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' &&
+      needs.static.result == 'success' && needs.plan.result == 'success' &&
+      needs.native.result == 'success' && needs.tls.result == 'success' &&
+      needs.long_contracts.result == 'success' &&
+      ((needs.plan.outputs.deferred == 'true' && needs.check_contracts.result == 'success') ||
+       (needs.release.result == 'success' && needs.release.outputs.handoff == 'true')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Use latest workflow revision
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.force_release }}
+        run: |
+          set -euo pipefail
+          gh workflow run create_release.yml --repo "${GITHUB_REPOSITORY}" --ref main \
+            -F force_release="${FORCE_RELEASE}"
+          echo 'Release handed to the latest workflow revision.' >>"${GITHUB_STEP_SUMMARY}"

@@ -117,7 +117,7 @@ jobs:
       subset: long
 
   contracts:
-    # 静态检查通过就投递最后一个安装分片，避免排在双架构镜像矩阵之后。
+    # 静态检查通过就投递剩余分片，避免排在双架构镜像矩阵之后。
     needs: static
     uses: ./.github/workflows/docker-contracts.yml
     with:

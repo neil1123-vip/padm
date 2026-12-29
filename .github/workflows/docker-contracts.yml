@@ -28,16 +28,15 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        # 先投递长分片，给静态、原生、TLS 和镜像检查预留 runner。
+        # 先投递长分片，给原生、TLS 和双架构的四组镜像构建预留 runner。
         selector:
-          - docker-contracts-recovery-topology
+          - docker-contracts-xhttp-edit-a
+          - docker-contracts-xhttp-edit-b
           - docker-contracts-setup-basic
           - docker-contracts-recovery-tls
           - docker-contracts-recovery-policy
           - docker-contracts-routing-udp
           - docker-routing-dns-csv
-          - docker-xhttp-edit
-          - docker-contracts-system-light
           - docker-contracts-reality-migration
           - docker-contracts-reality-ports
           - docker-contracts-fast-menu
@@ -45,8 +44,6 @@ jobs:
           - docker-contracts-fast-rest
           - docker-contracts-phase3-protocol-a
           - docker-contracts-phase3-protocol-b
-          - docker-port-hopping-preflight
-          - docker-routing-core-network
     steps: &contract-steps
       - name: Checkout checked source
         uses: actions/checkout@v7
@@ -140,4 +137,8 @@ jobs:
       matrix:
         selector:
           - docker-contracts-transports-tls
+          - docker-contracts-recovery-topology
+          - docker-routing-core-network
+          - docker-contracts-system-light
+          - docker-port-hopping-preflight
     steps: *contract-steps

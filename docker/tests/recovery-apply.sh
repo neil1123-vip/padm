@@ -1400,7 +1400,10 @@ run_recovery_worker() {
     schedule) run_core_schedule_regressions ;;
     recovery) run_core_recovery_regressions ;;
     before|after) run_atomic_unit_regressions "$1" ;;
-    webroot|alpn|dns_acmedns) run_renewal_regressions "$1" ;;
+    standalone|webroot|alpn|dns_acmedns) run_renewal_regressions "$1" ;;
+    hopping) run_hopping_regressions ;;
+    wireguard) run_wireguard_regressions ;;
+    controller) run_controller_regressions ;;
     *) return 2 ;;
     esac
     printf '%s\n' "${CASES}" >"${TEST_ROOT}/$1.cases"
@@ -2071,23 +2074,7 @@ assert_empty
     fail '健康失败后仍安装了恢复调度'
 }
 
-# 复用已有的两个 worker，空闲的一路可直接开始续期恢复。
-case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${PADM_REGRESSION_PARALLEL_JOBS:-1}" in
-core:[2-8]) run_recovery_workers schedule recovery "${renewal_providers[@]}" ;;
-atomic:[2-8]) run_recovery_workers "${renewal_providers[@]}" ;;
-*)
-    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
-    all) run_core_recovery_regressions ;;
-    core) run_core_schedule_regressions; run_core_recovery_regressions ;;
-    esac
-    for provider in "${renewal_providers[@]}"; do
-        run_renewal_regressions "${provider}"
-    done
-    ;;
-esac
-
-if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == variants ]]; then
+run_hopping_regressions() {
 for protocol in hy2 tuic; do
     prepare_target "hopping-${protocol}"
     RECOVERY_ARCHIVE="${TEST_ROOT}/hopping-${protocol}.tar"
@@ -2121,11 +2108,9 @@ run_child apply killed 137
     fail '跳跃恢复硬杀未保留登记，或意外恢复了运行态'
 run_child recover ok 0
 assert_empty
+}
 
-fi
-if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == variants ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == wireguard ]]; then
+run_wireguard_regressions() {
 for role in standalone controlled standalone-multi; do
     prepare_target "wireguard-${role}"
     RECOVERY_ARCHIVE="${TEST_ROOT}/wireguard-${role}.tar"
@@ -2190,11 +2175,9 @@ for mode in ok wireguard-leftover wireguard-drift wireguard-probe-fail wireguard
     run_child recover ok 0
     assert_empty
 done
-fi
+}
 
-if [[ "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == all ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == variants ||
-    "${PADM_DOCKER_RECOVERY_SCOPE:-all}" == controller ]]; then
+run_controller_regressions() {
 for action in controller-old-confirm controller-wrong-mode controller-duplicate controller-recover-flag; do
     prepare_target "${action}"
     RECOVERY_ARCHIVE="${TEST_ROOT}/controller.tar"
@@ -2266,5 +2249,26 @@ run_child recover ok 0
 assert_empty
 run_child recover ok 0
 assert_empty
-fi
+}
+
+# 复用两个 worker 和只读归档，先派发较长的恢复组。
+case "${PADM_DOCKER_RECOVERY_SCOPE:-all}:${PADM_REGRESSION_PARALLEL_JOBS:-1}" in
+core:[2-8]) run_recovery_workers schedule recovery "${renewal_providers[@]}" ;;
+atomic:[2-8]) run_recovery_workers "${renewal_providers[@]}" ;;
+variants:[2-8]) run_recovery_workers wireguard "${renewal_providers[@]}" controller hopping ;;
+*)
+    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
+    all) run_core_recovery_regressions ;;
+    core) run_core_schedule_regressions; run_core_recovery_regressions ;;
+    esac
+    for provider in "${renewal_providers[@]}"; do
+        run_renewal_regressions "${provider}"
+    done
+    case "${PADM_DOCKER_RECOVERY_SCOPE:-all}" in
+    all|variants) run_hopping_regressions; run_wireguard_regressions; run_controller_regressions ;;
+    wireguard) run_wireguard_regressions ;;
+    controller) run_controller_regressions ;;
+    esac
+    ;;
+esac
 printf 'docker-recovery-apply-ok: %s cases\n' "${CASES}"

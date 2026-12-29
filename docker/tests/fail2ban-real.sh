@@ -20,8 +20,9 @@ source "${PROJECT_ROOT}/docker/lib/services.sh"
 docker() { cat >"${TEST_ROOT}/fail2ban-audit.py"; }
 dockerFail2banRuntimeAudit aaaaaaaaaaaa
 unset -f docker
-mkdir -p "${TEST_ROOT}/config/net/fail2ban" "${TEST_ROOT}/logs/nginx" "${TEST_ROOT}/collector"
-chmod 0700 "${TEST_ROOT}/collector"
+mkdir -p "${TEST_ROOT}/config/net/fail2ban" "${TEST_ROOT}/logs/nginx"
+# 两个独立网络空间并行验收，各自写入 SSH 采集夹具。
+mkdir -m 0700 "${TEST_ROOT}"/collector-{ipv4,dual}
 jq -n '{
   core: {protocols: [
     {id: 21, public_port: 24444, address_families: ["ipv4"]},
@@ -42,6 +43,7 @@ MOUNT_ROOT=${TEST_ROOT}
 if command -v cygpath >/dev/null 2>&1; then
     MOUNT_ROOT=$(cygpath -m "${TEST_ROOT}")
 fi
+pids=()
 for family in ipv4 dual; do
     config="${MOUNT_ROOT}/config/net/fail2ban/fail2ban.local"
     [[ "${family}" != ipv4 ]] || config="${MOUNT_ROOT}/ipv4.local"
@@ -50,15 +52,15 @@ for family in ipv4 dual; do
         --tmpfs /run:rw,mode=0755 --tmpfs /tmp:rw --tmpfs /var/lib/padm/net:rw,exec \
         -e "PADM_TEST_FAMILY=${family}" \
         --mount "type=bind,source=${MOUNT_ROOT},target=/test,readonly" \
-        --mount "type=bind,source=${MOUNT_ROOT}/collector,target=/run/padm/ssh-collector,readonly" \
-        --mount "type=bind,source=${MOUNT_ROOT}/collector,target=/collector-fixture" \
+        --mount "type=bind,source=${MOUNT_ROOT}/collector-${family},target=/run/padm/ssh-collector,readonly" \
+        --mount "type=bind,source=${MOUNT_ROOT}/collector-${family},target=/collector-fixture" \
         --mount "type=bind,source=${MOUNT_ROOT}/entrypoint.sh,target=/usr/local/bin/padm-entrypoint,readonly" \
         --mount "type=bind,source=${config},target=/etc/fail2ban/fail2ban.local,readonly" \
         --mount "type=bind,source=${MOUNT_ROOT}/config/net/fail2ban/padm.local,target=/etc/fail2ban/jail.d/padm.local,readonly" \
         --mount "type=bind,source=${MOUNT_ROOT}/config/net/fail2ban/padm-nginx.conf,target=/etc/fail2ban/filter.d/padm-nginx.conf,readonly" \
         --mount "type=bind,source=${MOUNT_ROOT}/config/net/fail2ban/padm-docker-user.conf,target=/etc/fail2ban/action.d/padm-docker-user.conf,readonly" \
         --mount "type=bind,source=${MOUNT_ROOT}/logs/nginx,target=/var/log/padm/nginx,readonly" \
-        --entrypoint sh "${NET_IMAGE}" -s <<'EOF'
+        --entrypoint sh "${NET_IMAGE}" -s <<'EOF' &
 set -eu
 fail() { cat /tmp/fail2ban.log >&2; echo "$*" >&2; exit 1; }
 wait_ready() {
@@ -495,4 +497,10 @@ fi
 stop_server
 printf 'fail2ban-real-%s-ok\n' "$PADM_TEST_FAMILY"
 EOF
+    pids+=("$!")
 done
+status=0
+for pid in "${pids[@]}"; do
+    wait "${pid}" || status=$?
+done
+exit "${status}"

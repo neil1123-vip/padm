@@ -4,6 +4,7 @@ set -euo pipefail
 PHASE3_SCOPE=${PADM_DOCKER_PHASE3_SCOPE:-full}
 PHASE3_ENTRIES_BRANCH=${PADM_DOCKER_PHASE3_ENTRIES_BRANCH:-all}
 PHASE3_MANAGEMENT_GROUP=${PADM_DOCKER_PHASE3_MANAGEMENT_GROUP:-all}
+PHASE3_TLS_STAGE=${PADM_DOCKER_PHASE3_TLS_STAGE:-all}
 case "${PHASE3_SCOPE}" in
 full|edit|entries) ;;
 *) printf 'docker-phase3-regression-fail: unknown scope %s\n' "${PHASE3_SCOPE}" >&2; exit 1 ;;
@@ -15,6 +16,10 @@ esac
 case "${PHASE3_SCOPE}:${PHASE3_ENTRIES_BRANCH}:${PHASE3_MANAGEMENT_GROUP}" in
 *:all|entries:management:protocol|entries:management:protocol-xray|entries:management:protocol-sing-box|entries:management:protocol-ports|entries:management:protocol-migrate|entries:management:protocol-lifecycle|entries:management:protocol-lifecycle-reality|entries:management:protocol-lifecycle-tls|entries:management:protocol-[1-5]|entries:management:protocol-[1-5]-[12]|entries:management:tls|entries:management:tls-reinstall) ;;
 *) printf 'docker-phase3-regression-fail: unknown management group %s\n' "${PHASE3_MANAGEMENT_GROUP}" >&2; exit 1 ;;
+esac
+case "${PHASE3_MANAGEMENT_GROUP}:${PHASE3_TLS_STAGE}" in
+*:all|tls-reinstall:renewal|tls-reinstall:reinstall) ;;
+*) printf 'docker-phase3-regression-fail: unknown TLS stage %s\n' "${PHASE3_TLS_STAGE}" >&2; exit 1 ;;
 esac
 PHASE3_MANAGEMENT_CORE=all
 PHASE3_PROTOCOL_PART=all
@@ -62,6 +67,25 @@ fail() {
     printf 'docker-phase3-regression-fail: %s\n' "$*" >&2
     exit 1
 }
+
+if [[ "${PHASE3_MANAGEMENT_GROUP}:${PHASE3_TLS_STAGE}:${PADM_REGRESSION_PARALLEL_JOBS:-1}" == tls-reinstall:all:[2-8] ]]; then
+    # 两段分别配置自己的基线，避免共享证书、续期登记和模拟服务。
+    # shellcheck source=/dev/null
+    source "${PROJECT_ROOT}/shell/regression/framework/runtime.sh"
+    runRegressionStep() {
+        shift
+        "$@"
+    }
+    runPhase3TlsStage() {
+        PADM_DOCKER_PHASE3_TLS_STAGE="$1" bash "${PROJECT_ROOT}/docker/tests/phase3.sh"
+    }
+    PADM_REGRESSION_PARALLEL_JOBS=2 \
+        PADM_REGRESSION_PARALLEL_SELECTOR_MODE=selectors \
+        PADM_REGRESSION_PARALLEL_SELECTOR_RUNNER=runPhase3TlsStage \
+        runFrameworkParallelRegressionSelectors "${TEST_ROOT}/workers" renewal reinstall
+    printf 'docker-phase3-regression-ok\n'
+    exit
+fi
 
 cat >"${MOCK_BIN}/uname" <<'EOF'
 #!/usr/bin/env bash
@@ -2070,8 +2094,8 @@ jq -e '.schema_version==4 and .enabled and .domain=="first-alpn.example.com" and
     fail '首个 ALPN TLS 未登记无 DNS 凭据的 schema 4 续期'
 fi
 
-if [[ "${PHASE3_MANAGEMENT_GROUP}" != tls ]]; then
-# 首次 standalone 自建完整切点，续期和 webroot 迁移随重装分片执行。
+if [[ "${PHASE3_MANAGEMENT_GROUP}" != tls && "${PHASE3_TLS_STAGE}" != reinstall ]]; then
+# 首次 standalone 从独立基线开始，随后验证续期和 webroot 迁移。
 runControl 0 protocol-first-tls-standalone-baseline configure --spec "${FIRST_TLS_SS}"
 if [[ "${FAKE_PHASE3_HOST_SYSTEM}" == Linux ]]; then
     : >"${DOCKER_LOG}"
@@ -2256,14 +2280,28 @@ if [[ "${PHASE3_MANAGEMENT_GROUP}" != tls-reinstall ]]; then
 runControl 0 protocol-first-tls-foreign-baseline configure --spec "${FIRST_TLS_REALITY}"
 firstTlsEdit 15 protocol-first-tls-import-not-authorized \
     --spec "${TEST_ROOT}/protocol-first-tls-foreign.json" --preview
-else
-    # 重装分片从真实配置重建切点，保留非零流量、Geo、证书及独立 ACME 账号。
+elif [[ "${PHASE3_TLS_STAGE}" != renewal ]]; then
+    # 独立重装分片也要带入曾受管域的证书和 ACME 资料。
+    if [[ "${PHASE3_TLS_STAGE}" == reinstall ]]; then
+        firstTlsEdit 0 protocol-reinstall-old-domain --protocol-add entry-1 21 32446 \
+            --protocol-core xray --tls-domain first-webroot.example.com --tls-webroot admin@example.com \
+            --confirm PADM-DOCKER-EDIT
+    fi
     runControl 0 protocol-reinstall-baseline configure --spec "${FIRST_TLS_REALITY}"
 fi
 [[ "$(sha256sum "${DOCKER_ROOT}/data/traffic/state.json" | cut -d ' ' -f 1)" == \
     "${PROTOCOL_TRAFFIC_HASH}" ]] || fail '首个 TLS 增量改变累计流量或额度'
 
+if [[ "${PHASE3_TLS_STAGE}" == renewal ]]; then
+    printf 'docker-phase3-tls-renewal-ok\n'
+    exit
+fi
+
 if [[ "${PHASE3_MANAGEMENT_GROUP}" != tls ]]; then
+[[ -s "${DOCKER_ROOT}/secrets/tls/first-webroot.example.com.crt" &&
+    -s "${DOCKER_ROOT}/secrets/tls/first-webroot.example.com.key" &&
+    -s "${DOCKER_ROOT}/data/acme/first-webroot.example.com_ecc/first-webroot.example.com.conf" ]] ||
+    fail '重装前缺少历史域证书、私钥或 ACME 资料'
 # 重装复用完整候选事务，只用一次跨核心、协议和账号替换验证编辑边界与恢复。
 REINSTALL_SPEC="${TEST_ROOT}/reinstall-private.json"
 jq '.core.protocols[0] |= (.public_port=33443 | .name="reinstalled-hy2" |
@@ -2731,4 +2769,8 @@ del(.host_integrations.redirect)
 EOF
 fi
 
-printf 'docker-phase3-regression-ok\n'
+if [[ "${PHASE3_TLS_STAGE}" == reinstall ]]; then
+    printf 'docker-phase3-tls-reinstall-ok\n'
+else
+    printf 'docker-phase3-regression-ok\n'
+fi

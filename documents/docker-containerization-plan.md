@@ -171,7 +171,7 @@ Fail2ban、WireGuard、端口跳跃和 TUN/TProxy 的业务工具放在 `net` �
 
 `versions.lock` 固定每个镜像的 base index digest、上游版本、源码/归档 SHA-256、系统包快照和补丁摘要；Dockerfile 不执行无锁的 `latest`、在线脚本安装或构建时下载运行时配置。Buildx 为 `amd64/arm64` 生成同一 tag 的多架构 index，输出 digest、SBOM 和 provenance；“可复现”定义为输入锁定、构建步骤固定、产物 digest 可验证，不虚假承诺不同时间必然得到相同 digest。
 
-Release 工作流对运行内容、Docker 测试、发布脚本和 CI 变化自动执行，串行处理最新 `main`；没有待发布运行变化时只跑 Docker 契约测试，否则先解析并提交版本 bump，再校验镜像和生成已签名 manifest。变化镜像按架构各构建一次，精确摘要通过 smoke 后才合并签名；未变化镜像复用可信旧 manifest 的引用。三个客户端附件上传并核对摘要后才公开 Release 草稿，不完整发布不会成为 latest。`GITHUB_TOKEN` 提交不会额外触发普通 push 工作流，失败后可推送测试或 CI 修复以续发，也可手动运行 Release。
+Release 工作流对运行内容、Docker 测试、发布脚本和 CI 变化自动执行，串行处理最新 `main`。没有待发布的运行变化时只执行检查和回归。需要发布时，镜像验证与回归并行，所有检查通过后才更新 `main`、发布正式镜像并签名。三个客户端附件上传并核对摘要后才公开 Release 草稿，不完整发布不会成为 latest。`GITHUB_TOKEN` 提交不会额外触发普通 push 工作流，失败后可推送测试或 CI 修复以续发，也可手动运行 Release。
 
 ### 发布信任与 manifest
 
@@ -309,12 +309,12 @@ Release API 由 GitHub CI 执行。
 
 CI 流程：
 
-1. 读取 `versions.lock` 和脚本版本。
-2. 使用 Buildx 构建 `amd64/arm64`。
-3. 对每个镜像执行 smoke test。
-4. 推送 GHCR 或指定 Registry。
-5. 生成 SBOM、provenance、签名和 digest manifest。
-6. 所有镜像成功后才创建正式 Release。
+1. 固定已检查的源码提交，并行执行原生、TLS、Docker 契约回归和版本解析。
+2. 需要发布时，用相同父提交、版本和时间在各 runner 本地生成候选提交，核对 SHA。未变化的镜像复用已验签 manifest 中的引用。
+3. 变更镜像在 amd64 和 arm64 原生构建，生成 SBOM 和 provenance，按摘要上传 GHCR。回归失败可能留下无标签候选。
+4. 按精确摘要执行双架构冒烟测试。有新构建时，使用全部 5 个镜像在 arm64 上执行真实运行测试。
+5. 回归和候选验证全部通过后，核对候选 SHA 并推送版本提交，合并已测试的平台镜像，核对摘要并签名。复用的镜像也要验签。
+6. 生成并签署发布 manifest，核对附件后正式发布。
 
 需要增加 `packages: write`；使用 keyless 签名时增加 `id-token: write`。生成的 `release-manifest.json` 作为 Release 附件，不回提交到 `main`。
 

@@ -352,7 +352,7 @@ runRegressionDockerContractsAggregateContract() (
         printf '%s\n' "${expectedSelectors[@]}" | grep -qxF "${selector}"
     done
 
-    # 工作流分片与本机 full 套件必须恰好覆盖同一组叶子，不能漏测或重复执行。
+    # 工作流分片展开 XHTTP 编辑等组合后须覆盖本机 full 套件的同一组用例。
     local workflow="${PROJECT_ROOT}/.github/workflows/docker-contracts.yml"
     local actual="${TMP_DIR}/docker-contract-shards.actual"
     local expected="${TMP_DIR}/docker-contract-shards.expected"
@@ -363,7 +363,11 @@ runRegressionDockerContractsAggregateContract() (
         case "${batch}" in
         long) longCount=$((longCount + 1)) ;;
         remaining)
-            [[ "${selector}" == docker-contracts-transports-tls ]] || return 1
+            case "${selector}" in
+            docker-contracts-transports-tls|docker-port-hopping-preflight|docker-contracts-recovery-topology|\
+            docker-routing-core-network|docker-contracts-system-light) ;;
+            *) return 1 ;;
+            esac
             remainingCount=$((remainingCount + 1))
             ;;
         *) return 1 ;;
@@ -396,15 +400,16 @@ runRegressionDockerContractsAggregateContract() (
         inside {inside = 0}
     ' "${workflow}")
     {
-        printf '%s\n' "${expectedSelectors[@]}" | grep -vxE 'docker-recovery-apply|docker-reality-parameters'
+        printf '%s\n' "${expectedSelectors[@]}" | grep -vxE 'docker-recovery-apply|docker-reality-parameters|docker-xhttp-edit'
         printf '%s\n' docker-recovery-apply-{core,atomic,variants}
         printf '%s\n' docker-reality-parameters-{regeneration,target-and-mldsa}
+        printf '%s\n' docker-xhttp-{preset,headers,front,download,limits,padding}
     } | sort >"${expected}"
     sort -o "${actual}" "${actual}"
     cmp -s "${expected}" "${actual}"
-    [[ "${longCount}" -eq 17 && "${remainingCount}" -eq 1 ]]
+    [[ "${longCount}" -eq 14 && "${remainingCount}" -eq 5 ]]
     [[ "${#expectedSelectors[@]}" -eq 73 ]]
-    [[ "$(sort -u "${actual}" | wc -l)" -eq 76 ]]
+    [[ "$(sort -u "${actual}" | wc -l)" -eq 81 ]]
     ! listRegressionDockerContractsFastRestChildSelectors | grep -qx docker-port-hopping-preflight
     ! listRegressionDockerContractsFastRestChildSelectors | grep -qx docker-recovery-apply
     [[ "$(listRegressionDockerContractsFastChildSelectors | grep -c '^docker-port-hopping-preflight$')" -eq 1 ]]
@@ -427,9 +432,9 @@ runRegressionDockerContractsAggregateContract() (
         "${workflowAggregates[@]}"; do
         expectedJobs=2
         case "${selector}" in
-        docker-contracts-reality-metadata|docker-contracts-setup-basic|docker-contracts-system-light|docker-routing-dns-csv|\
+        docker-contracts-reality-metadata|docker-contracts-setup-basic|docker-contracts-system-light|docker-routing-dns-csv|docker-routing-core-network|\
         docker-contracts-transports-tls|docker-contracts-recovery-policy|docker-contracts-routing-udp|\
-        docker-contracts-reality-ports|docker-contracts-phase3-protocol-[ab]) expectedJobs=3 ;;
+        docker-contracts-reality-ports|docker-contracts-phase3-protocol-[ab]|docker-contracts-xhttp-edit-[ab]) expectedJobs=3 ;;
         docker-contracts-recovery-topology|docker-contracts-reality-migration|\
         docker-contracts-fast-rest|docker-contracts-fast-state|docker-contracts-fast-menu) expectedJobs=4 ;;
         esac
@@ -856,7 +861,11 @@ runDockerPortHoppingParallelContract() (
     sh() { :; }
     python3() { :; }
     runRegressionStep() { :; }
-    runParallelRegressionRunners() { :; }
+    runParallelRegressionRunners() {
+        [[ "$1" == */redirect-focused-* ]] || return 0
+        [[ "$2" == ownership && "$4" == management ]] || return 8
+        "$3" && "$5"
+    }
     shellcheck() {
         [[ "$1" == --severity=error && $# -gt 1 ]] || return 8
         shift
@@ -875,6 +884,7 @@ runDockerPortHoppingParallelContract() (
     printf '%s\n' lib/bundle.sh tests/port-hopping-{config,target,start,target-real}.sh >>"${expectedLog}"
     cmp -s <(sort "${expectedLog}") <(sort "${callLog}")
     shellcheck() { return 9; }
+    regressionExpectStatus 9 runDockerRedirectOwnershipRegression
     regressionExpectStatus 9 runDockerPortHoppingConfigRegression
     regressionExpectStatus 9 runDockerPortHoppingGuardedRegression
 )
@@ -912,7 +922,18 @@ runDockerXhttpParallelContract() (
     }
     runDockerXhttpEditRegression || status=$?
     [[ "${status}" == 7 ]]
-    [[ "$(<"${callLog}")" == $'xhttp-preset\nrunDockerXhttpPresetRegression\nxhttp-padding\nrunDockerXhttpPaddingRegression\nxhttp-headers\nrunDockerXhttpHeadersRegression\nxhttp-limits\nrunDockerXhttpLimitsRegression\nxhttp-download\nrunDockerXhttpDownloadRegression\nxhttp-front\nrunDockerXhttpFrontRegression' ]]
+    [[ "$(<"${callLog}")" == $'xhttp-preset\nrunDockerXhttpPresetRegression\nxhttp-padding\nrunDockerXhttpPaddingRegression\nxhttp-headers\nrunDockerXhttpHeadersRegression\nxhttp-limits\nrunDockerXhttpLimitsRegression\nxhttp-download\nrunDockerXhttpDownloadRegression\nxhttp-front\nrunDockerXhttpFrontRegression' ]] ||
+        return 1
+
+    shellcheck() { return 9; }
+    runFrameworkParallelRegressionSelectorListWithJobs() {
+        printf '%s\n' "$@" >>"${callLog}"
+    }
+    : >"${callLog}"
+    regressionExpectStatus 9 runRegisteredRegressionSelector docker-xhttp-edit &&
+        regressionExpectStatus 9 runRegisteredRegressionSelector docker-contracts-xhttp-edit-a &&
+        regressionExpectStatus 9 runRegisteredRegressionSelector docker-contracts-xhttp-edit-b &&
+        [[ ! -s "${callLog}" ]]
 )
 
 runDockerRecoveryParallelContract() (
@@ -952,6 +973,8 @@ runDockerRecoveryParallelContract() (
     PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryCoreApplyRegression
     scope=atomic
     PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryAtomicApplyRegression
+    scope=variants
+    PADM_REGRESSION_PARALLEL_JOBS=3 runDockerRecoveryVariantsApplyRegression
 )
 
 runDockerTProxyParallelContract() (

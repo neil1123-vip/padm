@@ -113,7 +113,8 @@ assert_pr_image_plan() (
     PADM_PUSH=false PADM_BASE_REF="${base}" PADM_REGISTRY=ghcr.io/example \
         RUNNER_TEMP="${planRoot}" GITHUB_OUTPUT="${planRoot}/output" \
         GITHUB_STEP_SUMMARY="${planRoot}/summary" bash "${IMAGE_PLAN_SCRIPT}"
-    names=$(sed -n 's/^build_images=//p' "${planRoot}/output" | jq -c 'map(.name) | sort')
+    names=$(sed -n 's/^build_images=//p' "${planRoot}/output" |
+        jq -ce 'select(all(.[]; (.targets | length) == 1)) | map(.targets[]) | sort')
     case "${affected}" in
     all) expected='["net","nginx","ops","sing-box","xray"]' ;;
     none) expected='[]' ;;
@@ -142,6 +143,75 @@ assert_image_impact() {
     assert_pr_image_plan "${base}" "${4:-${affected}}"
 }
 inputBase=$(input_commit)
+# 无可复用基线时验证完整发布矩阵，每组的锁定参数用实际 Bake 解析。
+(
+    cd "${INPUT_ROOT}"
+    gh() { return 1; }
+    export -f gh
+    export RUNNER_TEMP="${TEST_ROOT}/batches" GITHUB_REPOSITORY=example/padm PADM_REGISTRY=ghcr.io/example
+    mkdir -p "${RUNNER_TEMP}"
+    PADM_PUSH=true GITHUB_OUTPUT="${RUNNER_TEMP}/plan" GITHUB_STEP_SUMMARY="${RUNNER_TEMP}/summary" \
+        bash "${IMAGE_PLAN_SCRIPT}"
+    groups=$(sed -n 's/^build_images=//p' "${RUNNER_TEMP}/plan")
+    jq -e 'length == 2 and all(.[]; (.targets | length) <= 3) and
+        (map(.targets[]) | sort) == ["net","nginx","ops","sing-box","xray"]' <<<"${groups}" >/dev/null ||
+        fail '完整重建的镜像分组存在遗漏或重复'
+    awk '
+        /^      - name: Export locked build inputs$/ {step = 1; next}
+        step && /^        run: \|$/ {code = 1; next}
+        code && /^          / {sub(/^          /, ""); print; next}
+        code && NF {exit}
+    ' "${BUILD_WORKFLOW}" >"${RUNNER_TEMP}/overrides.sh"
+    export GITHUB_ENV="${RUNNER_TEMP}/env" GITHUB_OUTPUT="${RUNNER_TEMP}/overrides" REGISTRY=${PADM_REGISTRY}
+    while read -r targets; do
+        : >"${GITHUB_OUTPUT}"
+        PADM_TARGETS="${targets}" ARCH=arm64 PUSH=true bash "${RUNNER_TEMP}/overrides.sh"
+        read -ra batch <<<"${targets}"
+        flags=()
+        while read -r override; do flags+=(--set "${override}"); done < <(sed '1d;$d' "${GITHUB_OUTPUT}")
+        set -a
+        # shellcheck source=/dev/null
+        source "${GITHUB_ENV}"
+        set +a
+        docker buildx bake --print --set '*.platform=linux/arm64' "${flags[@]}" "${batch[@]}" |
+            jq -e --arg targets "${targets}" --arg registry "${REGISTRY}" '
+                (.target | keys) == ($targets | split(" ") | sort) and
+                all(.target | to_entries[]; .key as $name |
+                    .value.tags == [($registry + "/padm-" + $name)] and .value.platforms == ["linux/arm64"] and
+                    (.value["cache-to"][0].scope == ("padm-" + $name + "-arm64")))' >/dev/null ||
+            fail "分组构建参数错误：${targets}"
+    done < <(jq -r '.[].targets | join(" ")' <<<"${groups}")
+)
+
+# 同批第一个冒烟失败时仍须等其它镜像结束，失败镜像不能留下通过证据。
+(
+    cd "${INPUT_ROOT}"
+    export RUNNER_TEMP="${TEST_ROOT}/smoke" PADM_REGISTRY=ghcr.io/example PADM_RELEASE_VERSION=dev
+    export PADM_PLATFORM_NAME=arm64 PADM_PLATFORM=linux/arm64 PADM_PUSH=true PADM_TARGETS='xray net'
+    export IMAGE_DIGEST PLATFORM_DIGEST
+    BUILD_METADATA=$(jq -cn --arg d "sha256:${IMAGE_DIGEST}" '{xray:{"containerimage.digest":$d},net:{"containerimage.digest":$d}}')
+    export BUILD_METADATA
+    docker() {
+        case "$1" in
+        pull) [[ "$4" == "${PADM_REGISTRY}/padm-"*@"sha256:${IMAGE_DIGEST}" ]] ;;
+        run) [[ "$4" == "${PADM_REGISTRY}/padm-net@sha256:${IMAGE_DIGEST}" ]] || return 7 ;;
+        buildx) printf '{"manifests":[{"platform":{"os":"linux","architecture":"arm64"},"digest":"sha256:%s"}]}\n' "${PLATFORM_DIGEST}" ;;
+        *) return 8 ;;
+        esac
+    }
+    export -f docker
+    awk '
+        /^      - name: Test the exact image$/ {step = 1; next}
+        step && /^        run: \|$/ {code = 1; next}
+        code && /^          / {sub(/^          /, ""); print; next}
+        code && NF {exit}
+    ' "${BUILD_WORKFLOW}" >"${TEST_ROOT}/smoke.sh"
+    status=0
+    bash "${TEST_ROOT}/smoke.sh" || status=$?
+    [[ "${status}" == 7 && ! -e "${RUNNER_TEMP}/tested/xray-arm64.json" ]] &&
+        jq -e --arg p "sha256:${PLATFORM_DIGEST}" '.platform_digest == $p' "${RUNNER_TEMP}/tested/net-arm64.json" >/dev/null ||
+        fail '同批冒烟未正确传播失败或收集平台证据'
+)
 sed 's/^PADM_LOCK_VERSION=.*/PADM_LOCK_VERSION=99.0.0/' "${INPUT_ROOT}/versions.lock" >"${INPUT_ROOT}/lock.next"
 mv "${INPUT_ROOT}/lock.next" "${INPUT_ROOT}/versions.lock"
 printf ':\n' >"${INPUT_ROOT}/shell/control.sh"
@@ -618,6 +688,59 @@ if bash "${RELEASE_SCRIPT}" validate-manifest "${MANIFEST}.bad" >/dev/null 2>&1;
     fail 'manifest validator accepted an unknown field'
 fi
 
+# 同一发布任务并行处理重建和复用镜像，任一路失败都必须阻断清单生成。
+(
+    export PADM_RELEASE_VERSION=3.8.0 PADM_REGISTRY=ghcr.io/example
+    export PADM_COSIGN_IDENTITY_REGEX=example PADM_COSIGN_OIDC_ISSUER=https://example.invalid
+    export index="sha256:${IMAGE_DIGEST}" platform="sha256:${PLATFORM_DIGEST}"
+    docker() {
+        case "$1 $2 $3" in
+        'buildx imagetools create')
+            [[ "$4" == --tag && "$6" == --metadata-file && "$8" == *@${index} && "$9" == *@${index} ]] || return 8
+            jq -n --arg digest "${index}" '{"containerimage.descriptor":{digest:$digest}}' >"$7" ;;
+        'buildx imagetools inspect')
+            [[ "$4" == *@${index} && "$5" == --raw ]] || return 9
+            jq -n --arg digest "${platform}" '{manifests:[
+                {platform:{os:"linux",architecture:"amd64"},digest:$digest},
+                {platform:{os:"linux",architecture:"arm64"},digest:$digest},
+                {annotations:{"vnd.docker.reference.type":"attestation-manifest","vnd.docker.reference.digest":$digest}}]}' ;;
+        *) return 10 ;;
+        esac
+    }
+    cosign() {
+        printf '%s\n' "$1" >>"${TUF_ROOT}.calls"
+        [[ "${TUF_ROOT}" != */sigstore-xray || "$1" != "${scenario}" ]] || return 11
+        printf '[]\n'
+    }
+    export -f docker cosign
+    IMAGES=$(jq -cn --arg digest "${index}" '["xray","sing-box","nginx","ops","net"] |
+        map({name:.,reference:(if . == "xray" then "" else "ghcr.io/example/padm-\(.):3.7.0@\($digest)" end)})')
+    export IMAGES
+    for scenario in mixed sign verify mismatch; do
+        export scenario RUNNER_TEMP="${TEST_ROOT}/indexes-${scenario}"
+        mkdir -p "${RUNNER_TEMP}/platforms"
+        for arch in amd64 arm64; do
+            expected=${platform}
+            if [[ "${scenario}:${arch}" == mismatch:arm64 ]]; then expected=${index}; fi
+            jq -n --arg digest "${index}" --arg p "${expected}" '{digest:$digest,platform_digest:$p}' \
+                >"${RUNNER_TEMP}/platforms/xray-${arch}.json"
+        done
+        status=0
+        bash "${PROJECT_ROOT}/.github/scripts/release-images.sh" >"${RUNNER_TEMP}/output" 2>&1 || status=$?
+        for name in sing-box nginx ops net; do
+            [[ "$(<"${RUNNER_TEMP}/sigstore-${name}.calls")" == verify && -s "${RUNNER_TEMP}/image-results/${name}.json" ]] ||
+                fail "复用镜像未独立验签：${name}"
+        done
+        if [[ "${scenario}" == mixed ]]; then
+            [[ "${status}" == 0 && "$(<"${RUNNER_TEMP}/sigstore-xray.calls")" == $'sign\nverify' &&
+                -s "${RUNNER_TEMP}/image-results/xray.json" ]] || fail '混合发布缺少签名或证据'
+        else
+            [[ "${status}" != 0 && ! -e "${RUNNER_TEMP}/image-results/xray.json" ]] || fail "镜像发布漏报错误：${scenario}"
+            [[ "${scenario}" != mismatch || ! -e "${RUNNER_TEMP}/sigstore-xray.calls" ]] || fail '平台摘要不符仍签名'
+        fi
+    done
+)
+
 # 执行工作流中的实际 Bash 块，模拟无标签草稿及部分上传失败后的重试。
 PUBLISH_SCRIPT=${TEST_ROOT}/publish.sh
 awk '
@@ -738,6 +861,36 @@ for scenario in new draft untagged stale-untagged duplicate published conflictin
     [[ "${scenario}" == new || ! -f "${publishRoot}/created" ]] || fail "publish ${scenario} created a duplicate release"
 done
 
+# 公开操作已成功但响应丢失时，局部重跑不得重写镜像；草稿仍可续发。
+awk '
+    /^        with: &check-release$/ {step = 1; next}
+    step && /^          script: \|$/ {code = 1; next}
+    code && /^            / {sub(/^            /, ""); print; next}
+    code && NF {exit}
+' "${RELEASE_WORKFLOW}" >"${TEST_ROOT}/recheck.js"
+node --input-type=module - "${TEST_ROOT}/recheck.js" <<'JS'
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+const check = new (async () => {}).constructor('github', 'context', readFileSync(process.argv[2], 'utf8'));
+process.env.RELEASE_TAG = 'v3.8.0';
+process.env.CANDIDATE_SHA = 'a'.repeat(40);
+const data = {draft: false, prerelease: false, assets: [
+  'release-manifest.json', 'release-manifest.sigstore.json', 'padm-docker-bundle.tar.gz'
+].map(name => ({name, size: 1, digest: 'sha256:' + '1'.repeat(64)}))};
+const object = {type: 'commit', sha: process.env.CANDIDATE_SHA};
+const run = () => check({rest: {
+  repos: {getReleaseByTag: async () => ({data})},
+  git: {getRef: async ({ref}) => {assert.equal(ref, 'tags/v3.8.0'); return {data: {object}};}}
+}}, {repo: {owner: 'example', repo: 'padm'}});
+assert.equal(await run(), 'true');
+object.sha = 'b'.repeat(40);
+await assert.rejects(run, /does not match/);
+data.assets.pop();
+await assert.rejects(run, /incomplete/);
+data.draft = true;
+assert.equal(await run(), 'false');
+JS
+
 # 执行版本 bump 的实际 Bash 块，确认正常推送后继续本次发布，竞争时不覆盖主分支。
 BUMP_SCRIPT=${TEST_ROOT}/bump.sh
 awk '
@@ -751,6 +904,14 @@ awk '
 ' "${RELEASE_WORKFLOW}" >"${BUMP_SCRIPT}"
 [[ -s "${BUMP_SCRIPT}" ]] || fail 'release bump script is missing'
 bash -n "${BUMP_SCRIPT}" || fail 'release bump script is invalid'
+HANDOFF_SCRIPT=${TEST_ROOT}/handoff.sh
+awk '
+    /^      - name: Use latest workflow revision$/ {step = 1; next}
+    step && /^        run: \|$/ {code = 1; next}
+    code && /^          / {sub(/^          /, ""); print; next}
+    code && NF {exit}
+' "${RELEASE_WORKFLOW}" >"${HANDOFF_SCRIPT}"
+[[ -s "${HANDOFF_SCRIPT}" ]] || fail '发布移交步骤缺失'
 BUMP_BIN=${TEST_ROOT}/bump-bin
 mkdir -p "${BUMP_BIN}"
 cat >"${BUMP_BIN}/gh" <<'EOF'
@@ -769,6 +930,8 @@ make_bump_fixture() {
     cp "${PROJECT_ROOT}/shell/core/version.sh" "${root}/shell/core/version.sh"
     git init --bare "${root}/remote.git" >/dev/null
     git init --initial-branch=main "${root}/work" >/dev/null
+    mkdir -p "${root}/work/.github/scripts"
+    cp "${PROJECT_ROOT}/.github/scripts/release-candidate.sh" "${root}/work/.github/scripts/"
     cp -R "${root}/docker" "${root}/work/docker"
     cp -R "${root}/shell" "${root}/work/shell"
     cp "${root}/versions.lock" "${root}/work/versions.lock"
@@ -780,9 +943,24 @@ make_bump_fixture() {
     git -C "${root}/work" remote add origin "${root}/remote.git"
     git -C "${root}/work" push origin HEAD:main >/dev/null
 }
-for scenario in success push-race push-race-dispatch-failed; do
+for scenario in success retry mismatch missing-images push-race push-race-dispatch-failed; do
     bumpRoot=${TEST_ROOT}/bump-${scenario}
     make_bump_fixture "${bumpRoot}"
+    baseSha=$(git -C "${bumpRoot}/work" rev-parse HEAD)
+    bumpTime=1780000000
+    version=3.8.1
+    if [[ "${scenario}" == retry ]]; then
+        bumpTime=
+        version=${CURRENT_VERSION}
+    fi
+    # 候选和正式提交在独立检出中生成，浅克隆也必须产生同一对象。
+    git clone -q --no-local --depth 1 --branch main "${bumpRoot}/remote.git" "${bumpRoot}/candidate"
+    candidateSha=$(cd "${bumpRoot}/candidate" && bash .github/scripts/release-candidate.sh "${version}" "${bumpTime}")
+    [[ "$(git --git-dir="${bumpRoot}/remote.git" rev-parse main)" == "${baseSha}" ]] ||
+        fail '候选构建提前修改了 main'
+    images=$(jq -cn '["net","nginx","ops","sing-box","xray"] | map({name:.})')
+    [[ "${scenario}" != mismatch ]] || bumpTime=1780000001
+    [[ "${scenario}" != missing-images ]] || images=
     if [[ "${scenario}" == push-race* ]]; then
         git clone --branch main "${bumpRoot}/remote.git" "${bumpRoot}/race" >/dev/null
         git -C "${bumpRoot}/race" config user.name 'concurrent change'
@@ -798,10 +976,19 @@ for scenario in success push-race push-race-dispatch-failed; do
     actual=success
     (cd "${bumpRoot}/work" && PATH="${BUMP_BIN}:${PATH}" \
         BUMP_LOG="${bumpRoot}/calls" BUMP_SCENARIO="${scenario}" \
-        GITHUB_REPOSITORY=example/padm FORCE_RELEASE=true RELEASE_VERSION=3.8.1 \
+        GITHUB_REPOSITORY=example/padm FORCE_RELEASE=true RELEASE_VERSION="${version}" \
+        BUMP_TIME="${bumpTime}" CANDIDATE_SHA="${candidateSha}" IMAGES="${images}" \
         GITHUB_OUTPUT="${bumpRoot}/output.env" GITHUB_STEP_SUMMARY="${bumpRoot}/summary" \
         bash "${BUMP_SCRIPT}") >"${outputFile}" 2>&1 || actual=failure
     case "${scenario}" in
+    mismatch|missing-images)
+        [[ "${actual}" == failure && ! -s "${bumpRoot}/calls" &&
+            ! -s "${bumpRoot}/output.env" && "$(git --git-dir="${bumpRoot}/remote.git" rev-parse main)" == "${baseSha}" ]] ||
+            fail "无效候选未阻止版本提交: ${scenario}" ;;
+    retry)
+        [[ "${actual}" == success && "${candidateSha}" == "${baseSha}" &&
+            "$(<"${bumpRoot}/output.env")" == "release_sha=${baseSha}" ]] ||
+            fail '已存在的版本提交重跑时没有复用原 SHA' ;;
     success)
         [[ "${actual}" == success ]] || { cat "${outputFile}"; fail 'release bump failed'; }
         [[ ! -s "${bumpRoot}/calls" ]] || fail 'release bump dispatched a duplicate release run'
@@ -809,6 +996,7 @@ for scenario in success push-race push-race-dispatch-failed; do
             fail 'release bump still stops the current release run'
         fi
         pushedSha=$(git --git-dir="${bumpRoot}/remote.git" rev-parse main)
+        [[ "${pushedSha}" == "${candidateSha}" ]] || fail '推送的版本提交与镜像实测版本不一致'
         grep -Fxq "release_sha=${pushedSha}" "${bumpRoot}/output.env" ||
             fail 'release bump did not expose the pushed build commit'
         [[ "$(git --git-dir="${bumpRoot}/remote.git" diff-tree --no-commit-id --name-only -r main)" == \
@@ -818,6 +1006,11 @@ for scenario in success push-race push-race-dispatch-failed; do
         git --git-dir="${bumpRoot}/remote.git" show main:versions.lock | grep -Fxq 'PADM_LOCK_VERSION=3.8.1' ||
             fail 'release bump did not push the version commit' ;;
     push-race | push-race-dispatch-failed)
+        [[ "${actual}" == success && "$(<"${bumpRoot}/output.env")" == handoff=true && ! -s "${bumpRoot}/calls" ]] ||
+            fail '版本竞争后必须仅移交，不得继续发布'
+        PATH="${BUMP_BIN}:${PATH}" BUMP_LOG="${bumpRoot}/calls" BUMP_SCENARIO="${scenario}" \
+            GITHUB_REPOSITORY=example/padm FORCE_RELEASE=true GITHUB_STEP_SUMMARY="${bumpRoot}/summary" \
+            bash "${HANDOFF_SCRIPT}" || actual=failure
         grep -q '^workflow run create_release.yml ' "${bumpRoot}/calls" || fail 'race recovery did not dispatch successor'
         [[ "$(git --git-dir="${bumpRoot}/remote.git" rev-parse main)" == "${raceSha}" ]] ||
             fail 'race recovery changed the concurrent main head'
@@ -825,7 +1018,7 @@ for scenario in success push-race push-race-dispatch-failed; do
             [[ "${actual}" == success && "$(cat "${bumpRoot}/output.env")" == handoff=true ]] ||
                 fail 'successful dispatch did not hand off the release'
         else
-            [[ "${actual}" == failure && ! -s "${bumpRoot}/output.env" ]] ||
+            [[ "${actual}" == failure ]] ||
                 fail 'failed dispatch was reported as a successful handoff'
         fi ;;
     esac
@@ -979,7 +1172,12 @@ bash -n "${RUNTIME_SCRIPT}" || fail 'ARM64 真实运行门禁语法错误'
             containerd) printf 'overlayfs\n' ;;
             *) printf 'overlay2\n' ;;
             esac ;;
+        'load --input')
+            [[ "${RUNTIME_CASE}" != failed-load && -f "$3" ]] ;;
+        'build --target')
+            [[ "${RUNTIME_CASE}" != failed-build && "$*" == 'build --target full --tag padm-regression:runtime shell/regression/container' ]] ;;
         'pull --platform')
+            [[ "${RUNTIME_CASE}" != failed-pull || "$4" != */padm-xray@* ]] || return 9
             [[ "$3" == linux/arm64 && "$4" == "${PADM_REGISTRY}/padm-"*"@${RUNTIME_DIGEST}" ]] ;;
         'image inspect')
             local architecture=arm64
@@ -990,6 +1188,11 @@ bash -n "${RUNTIME_SCRIPT}" || fail 'ARM64 真实运行门禁语法错误'
             [[ "${RUNTIME_CASE}" != failed-tag ]] || return 9
             [[ "$2" == "${RUNTIME_DIGEST}" && "$3" == padm-runtime/padm-*:pinned ]] ;;
         'save --output')
+            if [[ "$3" == "${RUNNER_TEMP}/padm-runtime-tools.tar" ]]; then
+                [[ "$4" == padm-regression:runtime ]] || return 1
+                : >"$3"
+                return
+            fi
             [[ "${*:4}" == 'padm-runtime/padm-xray:pinned padm-runtime/padm-sing-box:pinned padm-runtime/padm-nginx:pinned padm-runtime/padm-ops:pinned padm-runtime/padm-net:pinned' ]] ||
                 return 1
             : >"$3" ;;
@@ -1011,9 +1214,13 @@ bash -n "${RUNTIME_SCRIPT}" || fail 'ARM64 真实运行门禁语法错误'
     }
     git() { [[ "$*" == 'ls-files -z' ]] && printf 'install-docker.sh\0'; }
     export -f docker git
-    for scenario in built mixed containerd unsupported-store wrong-arch missing-digest failed-tag failed-start failed-exit; do
+    for scenario in built mixed containerd unsupported-store wrong-arch missing-digest failed-tag failed-start failed-exit \
+        failed-load failed-build failed-pull; do
         export RUNTIME_CASE=${scenario} RUNNER_TEMP=${TEST_ROOT}/runtime-${scenario}
         mkdir -p "${RUNNER_TEMP}/platforms"
+        if [[ "${scenario}" != built && "${scenario}" != failed-build ]]; then
+            : >"${RUNNER_TEMP}/padm-runtime-tools.tar"
+        fi
         PADM_IMAGES='[]'
         for name in xray sing-box nginx ops net; do
             reference=
@@ -1033,16 +1240,23 @@ bash -n "${RUNTIME_SCRIPT}" || fail 'ARM64 真实运行门禁语法错误'
         case "${scenario}" in
         built|mixed|containerd)
             [[ "${status}" -eq 0 ]] || { cat "${RUNNER_TEMP}/output" >&2; fail "运行门禁误拒绝：${scenario}"; }
+            [[ "$(grep -c '^pull --platform linux/arm64 ' "${RUNNER_TEMP}/calls")" == 5 &&
+                -f "${RUNNER_TEMP}/padm-runtime-tools.tar" ]] || fail "候选或工具镜像准备不完整：${scenario}"
             jq -e --arg id "${RUNTIME_DIGEST}" 'length == 5 and all(.[]; .reference == $id and .image_id == $id)' \
                 "${RUNNER_TEMP}/node-images.json" >/dev/null || fail '运行门禁未绑定精确镜像 ID'
             ;;
         *) [[ "${status}" -ne 0 ]] || fail "运行门禁未拒绝：${scenario}" ;;
         esac
-        if [[ "${scenario}" != unsupported-store && "${scenario}" != wrong-arch &&
-            "${scenario}" != missing-digest && "${scenario}" != failed-tag ]]; then
+        case "${scenario}" in
+        built|mixed|containerd|failed-start|failed-exit)
             grep -qx 'rm --force --volumes runtime-fixture' "${RUNNER_TEMP}/calls" ||
                 fail "运行门禁未清场：${scenario}"
-        fi
+            ;;
+        *)
+            if grep -Eq '^create |^save --output .*node-images[.]tar ' "${RUNNER_TEMP}/calls"; then
+                fail "准备失败后仍导出或运行候选：${scenario}"
+            fi ;;
+        esac
     done
 )
 
@@ -1121,37 +1335,40 @@ grep -Fq 'linux/amd64' "${BUILD_WORKFLOW}" || fail 'build workflow lacks amd64'
 grep -Fq 'linux/arm64' "${BUILD_WORKFLOW}" || fail 'build workflow lacks arm64'
 grep -Eq '^[[:space:]]+provenance:.*mode=max' "${BUILD_WORKFLOW}" || fail 'provenance attestation is not enabled'
 grep -Eq '^[[:space:]]+sbom:.*inputs[.]push' "${BUILD_WORKFLOW}" || fail 'SBOM attestation is not enabled'
-grep -Fq 'cosign sign' "${BUILD_WORKFLOW}" || fail 'image signing is not enabled'
+if grep -Eq 'cosign sign|imagetools create|id-token: write|git push' "${BUILD_WORKFLOW}"; then
+    fail '回归完成前候选任务不能签名、发布标签或推送版本'
+fi
+grep -Fq 'push-by-digest=true,name-canonical=true,push=true' "${BUILD_WORKFLOW}" ||
+    fail '候选镜像没有按摘要暂存'
+grep -Fq 'name: padm-runtime-arm64-${{ github.run_id }}-${{ github.run_attempt }}' "${BUILD_WORKFLOW}" ||
+    fail '重跑时运行日志与上次尝试同名'
+grep -FA1 "name: padm-platform-\${{ join(matrix.batch.targets, '-') }}-\${{ matrix.platform.name }}-\${{ github.run_id }}-\${{ needs.contract.outputs.candidate_sha }}" "${BUILD_WORKFLOW}" |
+    grep -Fq 'overwrite: true' || fail '重跑时无法替换同一候选的平台证据'
+grep -FA1 'name: padm-images-${{ github.run_id }}-${{ steps.bump.outputs.release_sha }}' "${RELEASE_WORKFLOW}" |
+    grep -Fq 'overwrite: true' || fail '重跑时无法替换同一版本的镜像证据'
 grep -Fq 'Preflight pinned distroless dependencies' "${BUILD_WORKFLOW}" ||
     fail 'image workflow does not preflight pinned distroless dependencies'
 grep -Fq 'max-parallel: 10' "${BUILD_WORKFLOW}" ||
     fail 'smoke matrix does not allow all ten native platform builds'
-grep -Fq 'max-parallel: 5' "${BUILD_WORKFLOW}" ||
-    fail 'publish matrix does not allow all five images'
-publishDefinition=$(awk '
-    /^  publish:$/ {inside = 1; next}
-    inside && /^  [^ ]/ {exit}
-    inside {print}
-' "${BUILD_WORKFLOW}")
-grep -Fq 'needs: [contract, smoke, runtime]' <<<"${publishDefinition}" &&
-    grep -Fq "needs.runtime.result == 'success' || (needs.contract.outputs.build_required != 'true' && needs.runtime.result == 'skipped')" <<<"${publishDefinition}" ||
-    fail '镜像发布没有等待真实运行通过，或错误接受有新构建的跳过结果'
-grep -Fq 'driver: docker' <<<"${publishDefinition}" ||
-    fail '镜像索引发布仍启动不需要的 BuildKit 容器'
-grep -Fq 'packages: write' "${RELEASE_WORKFLOW}" || fail 'Release caller lacks package write permission'
-grep -Fq 'id-token: write' "${RELEASE_WORKFLOW}" || fail 'Release caller lacks OIDC permission'
+grep -Fq 'needs: [contract, smoke]' "${BUILD_WORKFLOW}" &&
+    grep -Fq "needs.smoke.result == 'success' && steps.test.outcome == 'success' && needs.contract.outputs.images" "${BUILD_WORKFLOW}" &&
+    grep -Fq "jobs.contract.outputs.build_required == 'false' && jobs.contract.outputs.images || jobs.runtime.outputs.images" "${BUILD_WORKFLOW}" ||
+    fail '候选镜像没有等待双架构和真实运行通过，或错误接受有新构建的跳过结果'
 releaseDefinition=$(awk '
     /^  release:$/ {inside = 1; next}
     inside && /^  [^ ]/ {exit}
     inside {print}
 ' "${RELEASE_WORKFLOW}")
 for requirement in \
-    '    needs: [prepare, images]' \
-    "    if: \${{ needs.prepare.outputs.skip != 'true' && needs.images.result == 'success' }}" \
-    'ref: ${{ needs.prepare.outputs.release_sha }}' \
-    'pattern: padm-image-*-${{ github.run_id }}' \
-    'PADM_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}' \
-    'PADM_SOURCE_REF: ${{ needs.prepare.outputs.release_sha }}' \
+    '    needs: [static, native, tls, long_contracts, contracts, plan, candidates]' \
+    'with: *check-release' \
+    "if: github.run_attempt == '1' || steps.recheck.outputs.result == 'false'" \
+    '      contents: write' '      packages: write' '      id-token: write' \
+    'pattern: padm-platform-*-${{ github.run_id }}-${{ steps.bump.outputs.release_sha }}' \
+    'timeout-minutes: 15' 'run: bash .github/scripts/release-images.sh' \
+    'path: ${{ runner.temp }}/image-results/*.json' \
+    'PADM_RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}' \
+    'PADM_SOURCE_REF: ${{ steps.bump.outputs.release_sha }}' \
     'assets=release-assets' \
     'bash docker/release.sh manifest \' \
     '--results-dir "${RUNNER_TEMP}/image-results"' \
@@ -1175,25 +1392,37 @@ if grep -Fq -- '--output-signature' "${RELEASE_WORKFLOW}" ||
 fi
 grep -Fq 'uses: ./.github/workflows/build-images.yml' "${RELEASE_WORKFLOW}" ||
     fail 'Release workflow does not call reusable image workflow'
-grep -Fq 'needs: [prepare, images]' "${RELEASE_WORKFLOW}" || fail 'Release workflow lacks image gate'
 grep -Fq 'concurrency:' "${RELEASE_WORKFLOW}" || fail 'Release workflow lacks concurrency'
 grep -Fq 'build_images: ${{ steps.plan.outputs.build_images }}' "${BUILD_WORKFLOW}" ||
     fail 'image contract does not expose build-only images'
 grep -Fq 'build_required: ${{ steps.plan.outputs.build_required }}' "${BUILD_WORKFLOW}" ||
     fail 'image contract does not expose build-required state'
-grep -Fq 'image: ${{ fromJSON(needs.contract.outputs.build_images) }}' "${BUILD_WORKFLOW}" ||
+grep -Fq 'batch: ${{ fromJSON(needs.contract.outputs.build_images) }}' "${BUILD_WORKFLOW}" &&
+    grep -Fq "targets: \${{ join(matrix.batch.targets, ',') }}" "${BUILD_WORKFLOW}" &&
+    grep -Fq 'for name in ${PADM_TARGETS}; do' "${BUILD_WORKFLOW}" ||
     fail 'smoke matrix still includes reused images'
 grep -Fq "needs.contract.outputs.build_required == 'true'" "${BUILD_WORKFLOW}" ||
     fail 'smoke job is not skipped when every image is reused'
-grep -Fq 'needs.smoke.result == '\''skipped'\''' "${BUILD_WORKFLOW}" ||
-    fail 'publish job cannot continue when all images are reused'
-grep -Fq 'needs.contract.result == '\''success'\''' "${BUILD_WORKFLOW}" ||
-    fail 'publish job can bypass a failed contract job'
-grep -Fq "if: \${{ needs.prepare.outputs.skip != 'true' && needs.images.result == 'success' }}" "${RELEASE_WORKFLOW}" ||
-    fail '最终资产组装或发布绕过了镜像成功门槛'
+# 推送发生竞争时不产生 release_sha，后续步骤必须全部停下。镜像失败不能继续组装。
+awk '
+    /^      - name: Bump script and lock version$/ {bump = 1; next}
+    bump && /^      - name:/ {
+        if ($0 ~ /Publish and verify image indexes$/) images = 1
+        if ($0 ~ /Build control bundle and release manifest$/) {if (!images) exit 1; bundle = 1}
+        if ($0 ~ /Create or update GitHub Release$/) {if (!bundle) exit 1; publish = 1}
+        if (getline <= 0 || $0 != "        if: steps.bump.outputs.release_sha != \047\047") exit 1
+    }
+    END {if (!publish) exit 1}
+' <<<"${releaseDefinition}" || fail '正式发布没有按已确认的提交、镜像、清单顺序执行'
+if grep -Eq 'actions: write|continue-on-error: true|docker/setup-buildx-action' <<<"${releaseDefinition}"; then
+    fail '正式发布权限、失败处理或工具初始化不符合要求'
+fi
 # 测试和发布流程修复必须进入检查，是否发布由相对已发布版本的运行差异决定。
 grep -Fq "      - '.github/workflows/**'" "${RELEASE_WORKFLOW}" ||
     fail 'main workflow does not receive workflow changes'
+grep -Fxq "      - '.github/scripts/release-candidate.sh'" "${RELEASE_WORKFLOW}" &&
+    grep -Fxq "      - '.github/scripts/release-images.sh'" "${RELEASE_WORKFLOW}" ||
+    fail '候选提交脚本变更没有触发 main 检查'
 grep -Fq "      - 'docker/**'" "${RELEASE_WORKFLOW}" ||
     fail 'main workflow does not receive Docker changes'
 if grep -Eq "^      - '!(docker/tests/\*\*|docker/release[.]sh)'$" "${RELEASE_WORKFLOW}"; then
@@ -1204,11 +1433,12 @@ grep -Fq "if: \${{ !inputs.contracts_only }}" "${BUILD_WORKFLOW}" ||
 grep -Fq -- "-F force_release=\"\${FORCE_RELEASE}\"" "${RELEASE_WORKFLOW}" ||
     fail 'automatic workflow handoff loses release intent'
 grep -Fq 'is_release_commit' "${RELEASE_WORKFLOW}" || fail 'Release workflow lacks release commit guard'
-grep -Fq 'docker/release.sh set-version' "${RELEASE_WORKFLOW}" || fail 'lock/version bump is not unified'
-grep -Fq 'release_sha="${{ steps.bump.outputs.release_sha }}"' "${RELEASE_WORKFLOW}" ||
-    fail 'Release build target does not use the version commit'
-grep -Fq 'source_ref: ${{ needs.prepare.outputs.release_sha }}' "${RELEASE_WORKFLOW}" ||
-    fail 'Release images do not use the resolved build commit'
+grep -Fq 'docker/release.sh set-version' "${PROJECT_ROOT}/.github/scripts/release-candidate.sh" ||
+    fail 'lock/version bump is not unified'
+grep -Fq 'GIT_REVISION: ${{ needs.contract.outputs.candidate_sha || inputs.source_ref }}' "${BUILD_WORKFLOW}" &&
+    [[ "$(grep -Fc '      - *restore-candidate' "${BUILD_WORKFLOW}")" == 1 ]] &&
+    grep -Fq '[[ "${sha}" == "${EXPECTED_SHA}" ]]' "${BUILD_WORKFLOW}" ||
+    fail '镜像构建与实测必须使用同一候选版本'
 grep -Eq '^  static:' "${RELEASE_WORKFLOW}" || fail 'Release static gate is not a separate job'
 grep -Eq '^  native:' "${RELEASE_WORKFLOW}" || fail 'Release native gate is not a separate job'
 # 只读发布计划与回归并行，版本提交仍等待计划和全部回归成功。
@@ -1222,7 +1452,7 @@ for requirement in \
     '      contents: read' \
     "      deferred: \${{ steps.revision.outputs.deferred == 'true' }}" \
     "      skip: \${{ steps.revision.outputs.deferred == 'true' || steps.scope.outputs.changed != 'true' || steps.existing.outputs.result == 'true' }}" \
-    '      needs_bump: ${{ steps.resolve.outputs.needs_bump }}'; do
+    '      bump_time: ${{ steps.resolve.outputs.bump_time }}'; do
     grep -Fxq "${requirement}" <<<"${planDefinition}" ||
         fail "Release 只读计划合同缺失: ${requirement}"
 done
@@ -1230,23 +1460,25 @@ if grep -Eq ':[[:space:]]*write$|gh workflow run |git (commit|push)|cosign sign'
     fail 'Release 只读计划包含发布权限或外部写入'
 fi
 # 版本提交必须等全部回归成功，失败或取消时保留主分支版本。
-prepareDefinition=$(awk '
-    /^  prepare:$/ {inside = 1; next}
-    inside && /^  [^ ]/ {exit}
-    inside {print}
-' "${RELEASE_WORKFLOW}")
-grep -Fxq '    needs: [static, native, tls, long_contracts, contracts, plan]' <<<"${prepareDefinition}" ||
-    fail 'Release resolution can bypass its read-only plan or regression gates'
-grep -Fxq "    if: github.ref == 'refs/heads/main' && (needs.plan.outputs.deferred == 'true' || needs.plan.outputs.skip == 'false')" <<<"${prepareDefinition}" ||
-    fail 'Release 必须在门禁通过后按需执行版本解析或工作流移交'
+handoffDefinition=$(sed -n '/^  handoff:$/,$p' "${RELEASE_WORKFLOW}")
+for gate in static native tls long_contracts plan; do
+    grep -Fq "needs.${gate}.result == 'success'" <<<"${releaseDefinition}" &&
+        grep -Fq "needs.${gate}.result == 'success'" <<<"${handoffDefinition}" ||
+        fail "Release 没有要求 ${gate} 成功"
+done
+grep -Fq "needs.contracts.result == 'success'" <<<"${releaseDefinition}" &&
+    grep -Fq "needs.plan.outputs.skip == 'false' && needs.candidates.result == 'success'" <<<"${releaseDefinition}" &&
+    grep -Fq "needs.plan.outputs.deferred == 'true' && needs.check_contracts.result == 'success'" <<<"${handoffDefinition}" &&
+    grep -Fq "needs.release.result == 'success' && needs.release.outputs.handoff == 'true'" <<<"${handoffDefinition}" &&
+    grep -Fq 'actions: write' <<<"${handoffDefinition}" ||
+    fail '工作流移交或正式发版绕过了对应的第二批回归或候选检查'
 for requirement in \
-    '      release_version: ${{ needs.plan.outputs.release_version }}' \
-    '      deferred: ${{ needs.plan.outputs.deferred }}' \
-    "      skip: \${{ needs.plan.outputs.skip == 'true' || steps.bump.outputs.handoff == 'true' }}" \
-    "        if: steps.bump.outputs.handoff != 'true'" \
-    "        if: \${{ needs.plan.outputs.needs_bump == 'true' && needs.plan.outputs.skip != 'true' }}" \
+    '      handoff: ${{ steps.bump.outputs.handoff }}' \
+    '          CANDIDATE_SHA: ${{ needs.candidates.outputs.candidate_sha }}' \
+    '          IMAGES: ${{ needs.candidates.outputs.images }}' \
+    '          BUMP_TIME: ${{ needs.plan.outputs.bump_time }}' \
     '          RELEASE_VERSION: ${{ needs.plan.outputs.release_version }}'; do
-    grep -Fxq "${requirement}" <<<"${prepareDefinition}" ||
+    grep -Fxq "${requirement}" <<<"${releaseDefinition}" ||
         fail "Release 提交没有使用已通过的只读计划: ${requirement}"
 done
 # 拆分 job 后固定到静态门槛检出的提交，避免并发推送绕过原生回归。
@@ -1254,7 +1486,7 @@ grep -Fq 'source_sha: ${{ steps.checked.outputs.source_sha }}' "${RELEASE_WORKFL
     fail 'Release static gate does not expose the checked source commit'
 grep -Fq "git rev-parse HEAD | sed 's/^/source_sha=/'" "${RELEASE_WORKFLOW}" ||
     fail 'Release static gate does not record its checkout commit'
-for job in native tls plan prepare; do
+for job in native tls plan release; do
     jobDefinition=$(awk -v job="${job}" '
         $0 == "  " job ":" {inside = 1; next}
         inside && /^  [^ ]/ {exit}
@@ -1275,7 +1507,9 @@ for workflow in "${RELEASE_WORKFLOW}" "${PR_WORKFLOW}"; do
         fail "TLS 回归没有固定到已检查源码: ${workflow}"
     grep -Fq 'shell/subscription_groups_regression.sh docker-tls-focused' <<<"${tlsDefinition}" ||
         fail "TLS 门槛没有执行事务与续期回归: ${workflow}"
-    for contractJob in long_contracts contracts; do
+    contractJobs=(long_contracts contracts)
+    if [[ "${workflow}" == "${RELEASE_WORKFLOW}" ]]; then contractJobs+=(check_contracts); fi
+    for contractJob in "${contractJobs[@]}"; do
         contractDefinition=$(awk -v job="${contractJob}" '
             $0 == "  " job ":" {inside = 1; next}
             inside && /^  [^ ]/ {exit}
@@ -1291,9 +1525,12 @@ for workflow in "${RELEASE_WORKFLOW}" "${PR_WORKFLOW}"; do
                 contractNeeds=
                 contractRef='      source_ref: ${{ github.sha }}'
             fi
-        elif [[ "${workflow}" == "${RELEASE_WORKFLOW}" ]]; then
+        elif [[ "${contractJob}" == check_contracts ]]; then
             contractNeeds='    needs: [static, plan]'
-            contractCondition="    if: \${{ !cancelled() && github.ref == 'refs/heads/main' && needs.static.result == 'success' }}"
+            contractCondition="    if: \${{ !cancelled() && needs.static.result == 'success' && needs.plan.outputs.skip != 'false' }}"
+        elif [[ "${workflow}" == "${RELEASE_WORKFLOW}" ]]; then
+            contractNeeds='    needs: [static, plan, tls]'
+            contractCondition="    if: \${{ !cancelled() && needs.static.result == 'success' && needs.plan.outputs.skip == 'false' }}"
         fi
         if [[ -n "${contractNeeds}" ]]; then
             grep -Fxq "${contractNeeds}" <<<"${contractDefinition}" ||
@@ -1313,13 +1550,15 @@ for workflow in "${RELEASE_WORKFLOW}" "${PR_WORKFLOW}"; do
     done
 done
 releaseImageDefinition=$(awk '
-    /^  images:$/ {inside = 1; next}
+    /^  candidates:$/ {inside = 1; next}
     inside && /^  [^ ]/ {exit}
     inside {print}
 ' "${RELEASE_WORKFLOW}")
-grep -Fxq '    needs: [prepare, contracts]' <<<"${releaseImageDefinition}" ||
-    fail 'Release images can bypass failed contract shards'
-grep -Fxq "    if: \${{ needs.prepare.outputs.deferred == 'false' && needs.prepare.outputs.skip != 'true' }}" <<<"${releaseImageDefinition}" ||
+grep -Fxq '    needs: [static, plan]' <<<"${releaseImageDefinition}" &&
+    grep -Fxq '      source_ref: ${{ needs.static.outputs.source_sha }}' <<<"${releaseImageDefinition}" &&
+    grep -Fxq '      bump_time: ${{ needs.plan.outputs.bump_time }}' <<<"${releaseImageDefinition}" ||
+    fail '候选镜像必须在静态检查与发布计划通过后并行构建'
+grep -Fxq "    if: needs.plan.outputs.skip == 'false'" <<<"${releaseImageDefinition}" ||
     fail '无需发布或需要移交时仍然调用镜像工作流'
 grep -Fxq '      push: true' <<<"${releaseImageDefinition}" ||
     fail '真正发布没有开启镜像推送'
@@ -1375,7 +1614,7 @@ grep -Fxq '    needs: [static, signing]' <<<"${prImages}" &&
     grep -Fxq "    if: \${{ !cancelled() && needs.static.result == 'success' }}" <<<"${prImages}" &&
     grep -Fxq '      push: false' <<<"${prImages}" ||
     fail '镜像矩阵必须在签名检查结束且静态验证通过后执行，并禁止推送'
-grep -Fxq '      - name: Bump script and lock version' <<<"${prepareDefinition}" ||
+grep -Fxq '      - name: Bump script and lock version' <<<"${releaseDefinition}" ||
     fail '版本提交不在全部门禁之后'
 preflightStep=$(awk '
     /^      - name: Preflight pinned distroless dependencies$/ {step = 1; next}

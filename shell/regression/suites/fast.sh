@@ -452,9 +452,13 @@ runDockerXhttpValidationRegression() {
     PADM_DOCKER_XHTTP_SCOPE=validation runDockerXhttpRegression
 }
 
-runDockerXhttpEditRegression() {
+checkDockerXhttpEditScript() {
     bash -n "${PROJECT_ROOT}/docker/tests/xhttp.sh" &&
-        shellcheck --severity=error "${PROJECT_ROOT}/docker/tests/xhttp.sh" &&
+        checkDockerScripts tests/xhttp.sh
+}
+
+runDockerXhttpEditRegression() {
+    checkDockerXhttpEditScript &&
         PADM_REGRESSION_PARALLEL_JOBS=5 runParallelRegressionRunners \
             "${TMP_DIR}/xhttp-edit-${BASHPID:-$$}" \
             xhttp-preset runDockerXhttpPresetRegression \
@@ -463,6 +467,18 @@ runDockerXhttpEditRegression() {
             xhttp-limits runDockerXhttpLimitsRegression \
             xhttp-download runDockerXhttpDownloadRegression \
             xhttp-front runDockerXhttpFrontRegression
+}
+
+listRegressionDockerXhttpEditAChildSelectors() {
+    printf '%s\n' docker-xhttp-preset docker-xhttp-headers docker-xhttp-front
+}
+
+listRegressionDockerXhttpEditBChildSelectors() {
+    printf '%s\n' docker-xhttp-download docker-xhttp-limits docker-xhttp-padding
+}
+
+runDockerXhttpEditShard() {
+    checkDockerXhttpEditScript && runRegressionDockerContracts "$@"
 }
 
 runDockerXhttpPresetRegression() {
@@ -915,7 +931,7 @@ runDockerRecoveryAtomicApplyRegression() {
 }
 
 runDockerRecoveryVariantsApplyRegression() {
-    PADM_DOCKER_RECOVERY_SCOPE=variants bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
+    PADM_REGRESSION_PARALLEL_JOBS=1 PADM_DOCKER_RECOVERY_SCOPE=variants bash "${PROJECT_ROOT}/docker/tests/recovery-apply.sh"
 }
 
 runDockerWireGuardRecoveryApplyRegression() {
@@ -1169,8 +1185,6 @@ runDockerRedirectOwnershipRegression() {
         "${PROJECT_ROOT}/docker/tests/redirect-ownership.sh" \
         "${PROJECT_ROOT}/docker/tests/redirect-real.sh" \
         "${PROJECT_ROOT}/docker/tests/redirect-management.sh" &&
-        checkDockerScripts images/net/entrypoint.sh lib/{setup,menu,services,lifecycle}.sh \
-            tests/redirect-{ownership,management}.sh &&
         PADM_REGRESSION_PARALLEL_JOBS=2 runParallelRegressionRunners \
             "${TMP_DIR}/redirect-focused-${BASHPID:-$$}" \
             ownership runDockerRedirectOwnershipOnlyRegression \
@@ -1182,7 +1196,10 @@ runDockerRedirectOwnershipOnlyRegression() {
 }
 
 runDockerRedirectManagementMenuRegression() {
-    bash "${PROJECT_ROOT}/docker/tests/redirect-management.sh" &&
+    # 静态检查放在较短的管理分支，与耗时更长的所有权回归并行。
+    checkDockerScripts images/net/entrypoint.sh lib/{setup,menu,services,lifecycle}.sh \
+        tests/redirect-{ownership,management}.sh &&
+        bash "${PROJECT_ROOT}/docker/tests/redirect-management.sh" &&
         bash "${PROJECT_ROOT}/docker/tests/redirect-menu.sh"
 }
 
@@ -1423,6 +1440,8 @@ registerRegressionFunctionLeaf docker-alpn-real runDockerAlpnRealRegression
 registerRegressionFunctionLeaf docker-xhttp runDockerXhttpRegression
 registerRegressionFunctionLeaf docker-xhttp-validation runDockerXhttpValidationRegression
 registerRegressionFunctionLeaf docker-xhttp-edit runDockerXhttpEditRegression
+registerRegressionFunctionLeaf docker-xhttp-preset runDockerXhttpPresetRegression
+registerRegressionFunctionLeaf docker-xhttp-padding runDockerXhttpPaddingRegression
 registerRegressionFunctionLeaf docker-xhttp-headers runDockerXhttpHeadersRegression
 registerRegressionFunctionLeaf docker-xhttp-limits runDockerXhttpLimitsRegression
 registerRegressionFunctionLeaf docker-xhttp-download runDockerXhttpDownloadRegression
@@ -1677,9 +1696,13 @@ registerRegressionParallelSelectorList docker-contracts-policy runFrameworkParal
 registerRegressionParallelSelectorList docker-routing-ip-ownership runFrameworkParallelRegressionSelectorListWithJobs \
     "${TMP_DIR}/docker-routing-ip-ownership-${BASHPID:-$$}" listRegressionDockerRoutingIpOwnershipChildSelectors 2
 registerRegressionParallelSelectorList docker-routing-core-network runFrameworkParallelRegressionSelectorListWithJobs \
-    "${TMP_DIR}/docker-routing-core-network-parallel-${BASHPID:-$$}" listRegressionDockerRoutingCoreNetworkChildSelectors 2
+    "${TMP_DIR}/docker-routing-core-network-parallel-${BASHPID:-$$}" listRegressionDockerRoutingCoreNetworkChildSelectors 3
 registerRegressionParallelSelectorList docker-routing-dns-csv runFrameworkParallelRegressionSelectorListWithJobs \
     "${TMP_DIR}/docker-routing-dns-csv-parallel-${BASHPID:-$$}" listRegressionDockerRoutingDnsCsvChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-xhttp-edit-a runDockerXhttpEditShard \
+    "${TMP_DIR}/docker-contracts-xhttp-edit-a-${BASHPID:-$$}" listRegressionDockerXhttpEditAChildSelectors 3
+registerRegressionParallelSelectorList docker-contracts-xhttp-edit-b runDockerXhttpEditShard \
+    "${TMP_DIR}/docker-contracts-xhttp-edit-b-${BASHPID:-$$}" listRegressionDockerXhttpEditBChildSelectors 3
 registerRegressionParallelSelectorList docker-contracts-recovery-topology runRegressionDockerContracts \
     "${TMP_DIR}/docker-contracts-recovery-topology-${BASHPID:-$$}" listRegressionDockerContractsRecoveryTopologyChildSelectors 4
 registerRegressionParallelSelectorList docker-contracts-recovery-tls runRegressionDockerContracts \
