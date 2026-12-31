@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-SCRIPT_VERSION="3.50.4"
+SCRIPT_VERSION="3.50.5"
 
 commitRequiresMajorBump() {
     local commitMessage=$1
