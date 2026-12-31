@@ -174,7 +174,7 @@ image_inputs_unchanged() {
     git -C "${PROJECT_ROOT}" merge-base --is-ancestor "${base}" "${head}" || return 1
     git -C "${PROJECT_ROOT}" diff --quiet "${base}" "${head}" -- \
         "docker/images/${image}" docker/runtime docker-bake.hcl docker/release.sh \
-        .github/workflows/build-images.yml || return 1
+        .github/workflows/build-images.yml .github/workflows/actions.lock || return 1
     baseLock=$(git -C "${PROJECT_ROOT}" show "${base}:versions.lock") || return 1
     headLock=$(git -C "${PROJECT_ROOT}" show "${head}:versions.lock") || return 1
     baseInputs=$(image_lock_inputs "${image}" <<<"${baseLock}" | LC_ALL=C sort) || return 1

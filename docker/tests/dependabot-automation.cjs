@@ -14,6 +14,7 @@ const merged = 'd'.repeat(40);
 const testedTree = 'e'.repeat(40);
 const currentTime = Date.parse('2026-11-18T02:00:00Z');
 const workflowPath = '.github/workflows/docker-ci.yml';
+const lockPath = '.github/workflows/actions.lock';
 const source = 'name: Docker CI\njobs:\n  static:\n    steps:\n      - uses: actions/cache@v6.1.0\n';
 const updated = source.replace('v6.1.0', 'v6.1.1');
 const signingJob = 'Cosign install and signature checks';
@@ -95,10 +96,17 @@ function fixture(options = {}) {
                 behind_by: options.behind && params.head === head ? 1 : 0,
                 merge_base_commit: { sha: base }
             })),
+            getCommit: method('repos.getCommit', params => {
+                assert.deepEqual(params, { owner: 'actions', repo: 'cache', ref: 'refs/tags/v6.1.1' });
+                if (options.missingTag) throw Object.assign(new Error('Tag not found'), { status: 404 });
+                return { sha: newer };
+            }),
             getContent: method('repos.getContent', params => ({
                 type: 'file',
                 encoding: 'base64',
-                content: Buffer.from(params.ref === base ? options.source ?? source : options.updated ?? updated).toString('base64')
+                content: Buffer.from(params.path === lockPath
+                    ? (params.ref === base ? options.lock : options.nextLock)
+                    : (params.ref === base ? options.source ?? source : options.updated ?? updated)).toString('base64')
             }))
         },
         git: {
@@ -116,7 +124,8 @@ function fixture(options = {}) {
             }),
             getTree: method('git.getTree', () => ({
                 truncated: false,
-                tree: [{ path: workflowPath, type: 'blob', mode: options.mode ?? '100644' }]
+                tree: [{ path: workflowPath, type: 'blob', mode: options.mode ?? '100644' },
+                    ...(options.lock ? [{ path: lockPath, type: 'blob', mode: '100644' }] : [])]
             })),
             updateRef: method('git.updateRef', params => {
                 assert.equal(params.force, false, '必须使用非强制快进');
@@ -237,6 +246,42 @@ function writes(state) {
 function releaseReads(state) {
     return state.calls.filter(call => call.name === 'actions.listWorkflowRuns' &&
         call.params.workflow_id === 'create_release.yml');
+}
+
+const lock = `version: 'v0.0.3'
+workflows:
+    '${workflowPath}':
+        - 'actions/cache@v6.1.0'
+dependencies:
+    'actions/cache@v6.1.0':
+        ref: 'v6.1.0'
+        commit: 'sha1-${base}'
+        owner_id: 44036562
+        repo_id: 215566462
+`;
+const nextLock = lock.replaceAll('v6.1.0', 'v6.1.1').replace(base, newer);
+const lockedUpdate = {
+    lock, nextLock, pr: { changed_files: 2 },
+    files: [lockPath, workflowPath].map(filename => ({ filename, status: 'modified' }))
+};
+
+test('同一 PR 可同时升级 Action 和对应的完整标签锁', async () => {
+    const state = await execute(lockedUpdate);
+    assert.equal(state.calls.filter(call => call.name === 'git.updateRef').length, 1);
+});
+
+for (const [name, options] of [
+    ['未同步锁文件', { lock }],
+    ['上游标签不存在', { ...lockedUpdate, missingTag: true }],
+    ['只更新锁文件', { lock, nextLock, files: lockedUpdate.files.slice(0, 1) }],
+    ['标签提交不符', { ...lockedUpdate, nextLock: nextLock.replace(newer, head) }],
+    ['仓库身份变更', { ...lockedUpdate, nextLock: nextLock.replace('215566462', '1') }],
+    ['夹带传递依赖', { ...lockedUpdate, nextLock: nextLock + "        uses: ['other/action@v1']\n" }]
+]) {
+    test(`自动合入拒绝${name}`, async () => {
+        const state = await execute(options);
+        assert.deepEqual(writes(state), []);
+    });
 }
 
 test('未配置专用工作流凭据时在任何 API 调用前明确失败', async () => {

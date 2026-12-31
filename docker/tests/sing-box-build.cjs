@@ -54,7 +54,7 @@ function commit() {
 
 async function main() {
     const detect = script('Detect sing-box build input changes');
-    const inputs = ['.github/workflows/build-sing-box.yml', 'shell/build-sing-box.sh',
+    const inputs = ['.github/workflows/build-sing-box.yml', '.github/workflows/actions.lock', 'shell/build-sing-box.sh',
         'shell/core/singbox_build.sh',
         'shell/subscription/traffic.sh', 'shell/core/stats_grpc.sh', 'docker-bake.hcl',
         'docker/images/sing-box/Dockerfile', 'docker/runtime/export-runtime.py', 'docker/tests/image-smoke.sh', 'docker/tests/sing-box-build.cjs',
@@ -116,6 +116,21 @@ async function main() {
 
     const resolve = new (Object.getPrototypeOf(async function () {}).constructor)('github', 'context', 'core', script('Resolve immutable source and release assets', 'script'));
     const digest = 'a'.repeat(64);
+    const goEnv = { RUNNER_TEMP: root, COMMIT: digest.slice(0, 40), GITHUB_OUTPUT: path.join(root, 'output') };
+    const goStep = `curl() {
+        case "$*" in
+            *"/$COMMIT/go.mod "*) printf 'go 1.26.0\\n' >"\${!#}" ;;
+            *go.dev/dl/*) cp releases.json "\${!#}" ;;
+            *) return 99 ;;
+        esac
+    }\n` + script('Resolve Go patch version');
+    const goFiles = ['amd64', 'arm64'].map(arch => ({ os: 'linux', arch, kind: 'archive', sha256: digest }));
+    write('output', '');
+    write('releases.json', JSON.stringify([{ version: 'go1.26.12', stable: true, files: goFiles }]));
+    shell(goStep, goEnv);
+    assert.equal(fs.readFileSync(goEnv.GITHUB_OUTPUT, 'utf8'), 'version=1.26.12\n');
+    write('releases.json', JSON.stringify([{ version: 'go1.26.12', stable: true, files: goFiles.slice(0, 1) }]));
+    shell(goStep, goEnv, false);
     const version = 'v1.14.1';
     process.env.LOCK_VERSION = version;
     process.env.LOCK_AMD64 = digest;
@@ -220,6 +235,7 @@ async function main() {
     write('shell/regression/install-ci-jq.sh', 'exit "${JQ_STATUS:-0}"\n');
     const reality = script('Verify native Reality candidate');
     const fixed = script('Verify fixed Reality key shares');
+    assert.match(workflow, /PADM_SINGBOX_BUILD_GO_VERSION: \$\{\{ needs\.prepare\.outputs\.go_version \}\}/);
     const realityEnv = { ARCH: 'amd64', XRAY_IMAGE: 'pinned-xray', OPS_IMAGE: 'pinned-ops', RUNNER_TEMP: root };
     const realityMock = `sudo() { "$@"; }
 docker() { [[ "$1" == pull && "$2" == --platform && "$3" == linux/amd64 ]] || return 90; return "\${PULL_STATUS:-0}"; }
@@ -236,6 +252,7 @@ docker() {
     cp) [[ "$2" == 'extractor:/usr/local/bin/xray' ]] || return 92; return "\${COPY_STATUS:-0}" ;;
     run)
         [[ "$*" == *'--network bridge --init'* && "$*" == *'dst=/snapshot.tar,readonly'* &&
+           "$*" == *'--env PADM_SINGBOX_BUILD_GO_VERSION '* &&
            "$*" == *'dst=/routing-cores,readonly'* && "$*" == *'dst=/sing-box-build-cache/upstream-v1.14.4,readonly'* &&
            "$*" == *'src=/verified-cache,dst=/sing-box-build-cache/go,readonly'* &&
            "$*" == *'src=/verified-cache,dst=/sing-box-build-cache/gopath/pkg/mod,readonly'* &&

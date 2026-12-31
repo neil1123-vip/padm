@@ -17,6 +17,7 @@ on:
     paths:
       - 'versions.lock'
       - '.github/workflows/build-sing-box.yml'
+      - '.github/workflows/actions.lock'
       - 'shell/build-sing-box.sh'
       - 'shell/core/singbox_build.sh'
       - 'shell/subscription/traffic.sh'
@@ -59,11 +60,12 @@ jobs:
     outputs:
       version: ${{ steps.resolve.outputs.version }}
       commit: ${{ steps.resolve.outputs.commit }}
+      go_version: ${{ steps.go.outputs.version }}
       matrix: ${{ steps.resolve.outputs.matrix }}
       skip: ${{ steps.resolve.outputs.skip || 'true' }}
       publish: ${{ steps.resolve.outputs.publish || 'false' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - name: Check build workflow decisions
@@ -81,7 +83,8 @@ jobs:
           if [[ "${GITHUB_EVENT_NAME}" == push && "${BEFORE_SHA}" =~ ^[0-9a-f]{40}$ &&
             "${BEFORE_SHA}" != 0000000000000000000000000000000000000000 ]] &&
             git cat-file -e "${BEFORE_SHA}:versions.lock"; then
-            if git diff --quiet "${BEFORE_SHA}" HEAD -- .github/workflows/build-sing-box.yml shell/build-sing-box.sh shell/core/singbox_build.sh \
+            if git diff --quiet "${BEFORE_SHA}" HEAD -- .github/workflows/build-sing-box.yml .github/workflows/actions.lock \
+              shell/build-sing-box.sh shell/core/singbox_build.sh \
               shell/subscription/traffic.sh shell/core/stats_grpc.sh docker-bake.hcl docker/images/sing-box docker/runtime \
               docker/tests/image-smoke.sh docker/tests/sing-box-build.cjs docker/tests/reality-real.sh \
               docker/tests/reality-key-share-real.sh docker/tests/reality-key-share-real_test.go \
@@ -126,7 +129,7 @@ jobs:
       - name: Resolve immutable source and release assets
         if: steps.inputs.outputs.changed == 'true'
         id: resolve
-        uses: actions/github-script@v9
+        uses: actions/github-script@v9.0.0
         env:
           BUILD_VERSION: ${{ steps.lock.outputs.version }}
           UPSTREAM_VERSION: ${{ steps.lock.outputs.upstream }}
@@ -188,6 +191,26 @@ jobs:
             core.setOutput('commit', object.sha);
             core.setOutput('matrix', JSON.stringify(matrix));
 
+      - name: Resolve Go patch version
+        if: steps.resolve.outputs.skip == 'false'
+        id: go
+        shell: bash
+        env:
+          COMMIT: ${{ steps.resolve.outputs.commit }}
+        run: |
+          set -euo pipefail
+          . ./shell/core/singbox_build.sh
+          curl -fLSs --retry 3 --connect-timeout 10 --max-time 30 --max-filesize 1048576 \
+            "https://raw.githubusercontent.com/SagerNet/sing-box/${COMMIT}/go.mod" -o "${RUNNER_TEMP}/go.mod"
+          minimum=$(singBoxMinimumGoVersion "${RUNNER_TEMP}")
+          curl -fLSs --retry 3 --connect-timeout 10 --max-time 30 --max-filesize 5242880 \
+            'https://go.dev/dl/?mode=json&include=all' -o "${RUNNER_TEMP}/go-releases.json"
+          for arch in amd64 arm64; do
+            selected=$(singBoxGoArchive "${minimum}" "${arch}" <"${RUNNER_TEMP}/go-releases.json")
+            version=${selected%% *}
+          done
+          printf 'version=%s\n' "${version}" >>"${GITHUB_OUTPUT}"
+
   build:
     name: Build sing-box (${{ matrix.arch }})
     needs: prepare
@@ -199,17 +222,17 @@ jobs:
       matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Checkout pinned upstream source
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           repository: SagerNet/sing-box
           ref: ${{ needs.prepare.outputs.commit }}
           path: .tmp-sing-box-source
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - uses: actions/setup-go@v7.1.0
         with:
-          go-version-file: .tmp-sing-box-source/go.mod
+          go-version: ${{ needs.prepare.outputs.go_version }}
           cache-dependency-path: .tmp-sing-box-source/go.sum
       - name: Build and verify native binary
         shell: bash
@@ -221,7 +244,7 @@ jobs:
         run: |
           bash shell/build-sing-box.sh "${VERSION}" "${COMMIT}" "${ARCH}" \
             .tmp-sing-box-source .tmp-sing-box-artifacts "${UPSTREAM_SHA256}"
-      - uses: docker/setup-buildx-action@v4
+      - uses: docker/setup-buildx-action@v4.4.1
       - name: Verify candidate in the distroless image
         shell: bash
         env:
@@ -264,6 +287,7 @@ jobs:
         shell: bash
         env:
           ARCH: ${{ matrix.arch }}
+          PADM_SINGBOX_BUILD_GO_VERSION: ${{ needs.prepare.outputs.go_version }}
           XRAY_IMAGE: ghcr.io/neil1123-vip/padm-xray@sha256:0f768569d91783b640b911da2956c7db5f3d4607852a8489968c3a571cd45bf7
         run: |
           set -euo pipefail
@@ -276,6 +300,7 @@ jobs:
           docker cp "${extractor}:/usr/local/bin/xray" "${RUNNER_TEMP}/reality-xray/xray"
           # 测试容器内解包当前源码；只读复用本次构建的固定上游、工具链和模块下载缓存。
           docker run --rm --network bridge --init \
+            --env PADM_SINGBOX_BUILD_GO_VERSION \
             --env PADM_REGRESSION_PARALLEL_JOBS=2 --env PADM_REGRESSION_VERBOSE=1 \
             --mount "type=bind,src=${RUNNER_TEMP}/reality-source.tar,dst=/snapshot.tar,readonly" \
             --mount "type=bind,src=${PWD}/.tmp-sing-box-source,dst=/sing-box-build-cache/upstream-v1.14.4,readonly" \
@@ -283,7 +308,7 @@ jobs:
             --mount "type=bind,src=$(go env GOMODCACHE),dst=/sing-box-build-cache/gopath/pkg/mod,readonly" \
             --mount "type=bind,src=${RUNNER_TEMP}/reality-xray,dst=/routing-cores,readonly" \
             padm-regression:contracts docker-reality-hybrid-only-real
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: sing-box-${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
           path: .tmp-sing-box-artifacts/*.tar.gz
@@ -300,7 +325,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: sing-box-${{ needs.prepare.outputs.version }}-*
           path: .tmp-sing-box-release

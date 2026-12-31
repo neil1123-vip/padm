@@ -50,7 +50,7 @@ Wrangler 自动绑定域名、创建 DNS 记录及证书，成功后 padm 使用
 此脚本仅部署短链服务，padm 本身需按 [安装说明](../../README.md#安装) 安装。
 
 Alpine、Debian 11、Ubuntu 20.04 和 Rocky/AlmaLinux 9 不满足脚本的 glibc 要求。
-可在兼容系统上部署后，将生成的配置传入 VPS。macOS 部署需自行准备 Node.js 22+、
+可在兼容系统上部署后，将生成的配置传入 VPS。macOS 部署需自行准备 Node.js 22.19.0 或更新版本、
 npm 和 openssl，由 Wrangler 处理授权。
 
 ## 配置与使用

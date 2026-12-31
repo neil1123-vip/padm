@@ -5,13 +5,14 @@ const allowedActions = new Set([
   'sigstore/cosign-installer',
 ]);
 const workflow = '.github/workflows/docker-ci.yml';
+const lockfile = '.github/workflows/actions.lock';
 const requiredJobs = [
   'Native static checks', 'Native shell and workflow checks',
   'TLS transactions and renewal', 'Cosign install and signature checks',
 ];
 const triggerGraceMs = 10 * 60 * 1000;
 
-function actionVersionUpdate(before, after) {
+function actionVersionUpdate(before, after, upgrades) {
   const pattern = /^([ \t]*(?:-[ \t]*)?uses:[ \t]+)([\w./-]+)@(v\d+(?:\.\d+){0,2})([ \t]*(?:#[^\r\n]*)?)$/gm;
   const oldUses = [...before.matchAll(pattern)];
   const newUses = [...after.matchAll(pattern)];
@@ -28,10 +29,38 @@ function actionVersionUpdate(before, after) {
     while (newVersion.length < 3) newVersion.push(0);
     const different = oldVersion.findIndex((part, index) => part !== newVersion[index]);
     if (different < 0 || newVersion[different] < oldVersion[different]) return false;
+    const key = `${oldUse[2]}@${oldUse[3]}`;
+    if (upgrades.has(key) && upgrades.get(key) !== newUse[3]) return false;
+    upgrades.set(key, newUse[3]);
     changes++;
   }
   const normalize = text => text.replace(pattern, '$1$2@VERSION$4');
   return changes > 0 && normalize(before) === normalize(after);
+}
+
+// 只接受由受信基线和新标签提交推导出的逐字更新。新增依赖或锁格式变化交人工检查。
+async function matchesLockUpdate(github, before, after, upgrades) {
+  if (!upgrades.size) return false;
+  let expected = before;
+  for (const [key, version] of upgrades) {
+    if (!/^v\d+\.\d+\.\d+$/.test(version)) return false;
+    const [action, previous] = key.split('@');
+    const [owner, repo] = action.split('/');
+    const header = `    '${key}':\n        ref: '${previous}'\n        commit: 'sha1-`;
+    const offset = expected.indexOf(header);
+    if (offset < 0) return false;
+    const commit = expected.slice(offset + header.length, offset + header.length + 40);
+    if (!/^[0-9a-f]{40}$/.test(commit)) return false;
+    const { data } = await github.rest.repos.getCommit({ owner, repo, ref: `refs/tags/${version}` })
+      .catch(error => {
+        if (error.status === 404) return { data: null };
+        throw error;
+      });
+    if (!/^[0-9a-f]{40}$/.test(data?.sha)) return false;
+    expected = expected.replace(header + commit, header.replace(`ref: '${previous}'`, `ref: '${version}'`) + data.sha)
+      .replaceAll(`'${key}'`, `'${action}@${version}'`);
+  }
+  return expected === after;
 }
 
 module.exports = async ({
@@ -106,11 +135,14 @@ module.exports = async ({
       ...repo, pull_number: pr.number, per_page: 100,
     });
     if (files.length !== pr.changed_files || files.some(file =>
-      file.status !== 'modified' || !/^\.github\/workflows\/[\w-]+\.ya?ml$/.test(file.filename))) continue;
+      file.status !== 'modified' ||
+      (file.filename !== lockfile && !/^\.github\/workflows\/[\w-]+\.ya?ml$/.test(file.filename)))) continue;
     const base = diff.merge_base_commit.sha;
     const trees = await Promise.all([base, pr.head.sha].map(async tree_sha =>
       (await github.rest.git.getTree({ ...repo, tree_sha, recursive: '1' })).data));
     if (trees.some(tree => tree.truncated)) throw new Error('Cannot verify a truncated Git tree.');
+    const upgrades = new Map();
+    let lock;
     let eligible = true;
     for (const file of files) {
       if (trees.some(tree => !tree.tree.some(entry =>
@@ -121,10 +153,15 @@ module.exports = async ({
       const [before, after] = await Promise.all([
         content(file.filename, base), content(file.filename, pr.head.sha),
       ]);
-      if (!actionVersionUpdate(before, after)) {
+      if (file.filename === lockfile) {
+        lock = { before, after };
+      } else if (!actionVersionUpdate(before, after, upgrades)) {
         eligible = false;
         break;
       }
+    }
+    if (eligible && trees[0].tree.some(entry => entry.path === lockfile)) {
+      eligible = lock && await matchesLockUpdate(github, lock.before, lock.after, upgrades);
     }
     if (!eligible) {
       core.info(`PR #${pr.number} needs manual review: changes exceed allowed Action version updates.`);

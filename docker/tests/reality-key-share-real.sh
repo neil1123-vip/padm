@@ -27,7 +27,10 @@ if [[ ! -f "${source_dir}/go.mod" || ! -f "${source_dir}/go.sum" ]]; then
 fi
 grep -Fxq $'\tgithub.com/metacubex/utls v1.8.7' "${source_dir}/go.mod"
 go_bin="${cache}/go/bin"
-if [[ ! -x "${go_bin}/go" ||
+if [[ -n "${PADM_SINGBOX_BUILD_GO_VERSION:-}" ]]; then
+    # CI 必须复用构建候选时的工具链。
+    [[ "$("${go_bin}/go" version)" == "go version go${PADM_SINGBOX_BUILD_GO_VERSION} linux/${arch}" ]]
+elif [[ ! -x "${go_bin}/go" ||
     "$("${go_bin}/go" version)" != "go version go1.25.5 linux/${arch}" ]]; then
     ensureSingBoxBuildGo "${source_dir}" "${root}" "${arch}" go_bin
 fi

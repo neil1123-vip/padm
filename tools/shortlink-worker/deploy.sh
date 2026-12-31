@@ -68,7 +68,10 @@ nodeReady() {
     command -v node >/dev/null 2>&1 &&
         command -v npx >/dev/null 2>&1 &&
         command -v npm >/dev/null 2>&1 &&
-        node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' >/dev/null 2>&1
+        node -e '
+const [major, minor] = process.versions.node.split(".").map(Number);
+process.exit(major > 22 || (major === 22 && minor >= 19) ? 0 : 1);
+' >/dev/null 2>&1
 }
 
 system=$(uname -s)
@@ -162,7 +165,7 @@ if [[ "${system}" == Linux ]]; then
     fi
 fi
 nodeReady || {
-    deployLine '1;31' '  Node.js 无法运行，需要 Node.js 22+ 和 npm' >&2
+    deployLine '1;31' '  Node.js 无法运行，需要 Node.js 22.19.0 或更新版本及 npm' >&2
     printf '%s\n' '  Linux 还需兼容的 glibc/libstdc++。' >&2
     exit 1
 }

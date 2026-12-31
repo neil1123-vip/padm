@@ -80,7 +80,7 @@ DEPLOY_TEST_AGE_VERSION=$(age --version)
 DEPLOY_TEST_AGE_VERSION="v${DEPLOY_TEST_AGE_VERSION#v}"
 cat >"${fakeBin}/node" <<'SH'
 #!/usr/bin/env bash
-if [[ "${1:-}" == --version ]]; then printf 'v24.21.0\n'; else exec "${DEPLOY_TEST_REAL_NODE}" "$@"; fi
+if [[ "${1:-}" == --version ]]; then printf 'v26.15.1\n'; else exec "${DEPLOY_TEST_REAL_NODE}" "$@"; fi
 SH
 cat >"${fakeBin}/curl" <<'SH'
 #!/usr/bin/env bash
@@ -96,7 +96,7 @@ done
 case "${url}" in
 https://nodejs.org/dist/index.tab)
     printf 'version\tdate\tfiles\tnpm\tv8\tuv\tzlib\topenssl\tmodules\tlts\tsecurity\n' >"${output}"
-    printf 'v26.11.1\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\nv24.21.0\t-\t-\t-\t-\t-\t-\t-\t-\tKrypton\t-\n' >>"${output}"
+    printf 'v27.0.0-alpha.0.6.0\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\nv26.15.1\t-\t-\t-\t-\t-\t-\t-\t-\tLithium\t-\n' >>"${output}"
     ;;
 https://api.github.com/repos/FiloSottile/age/releases/latest)
     printf '{"tag_name":"%s","assets":[{"name":"age-%s-linux-amd64.tar.gz","digest":"sha256:%064d"},{"name":"age-%s-linux-arm64.tar.gz","digest":"sha256:%064d"}]}\n' \
@@ -604,9 +604,9 @@ cmp "${tmp}/domain-previous.json" "${PADM_INSTALL_DIR}/qr-shortener.json"
 
 # 模拟全新 VPS，用真实 tar 和 SHA-256 验证下载、安装及失败路径。
 for arch in x64 arm64; do
-    nodeName="node-v24.21.0-linux-${arch}"
+    nodeName="node-v26.15.1-linux-${arch}"
     mkdir -p "${tmp}/archive/${nodeName}/bin"
-    printf '#!/usr/bin/env bash\nif [[ "${1:-}" == --version ]]; then printf "v24.21.0\\n"; else exec "${DEPLOY_TEST_REAL_NODE}" "$@"; fi\n' \
+    printf '#!/usr/bin/env bash\nif [[ "${1:-}" == --version ]]; then printf "v26.15.1\\n"; else exec "${DEPLOY_TEST_REAL_NODE}" "$@"; fi\n' \
         >"${tmp}/archive/${nodeName}/bin/node"
     cp -- "${fakeBin}/"{npx,npm} "${tmp}/archive/${nodeName}/bin/"
     chmod 755 "${tmp}/archive/${nodeName}/bin/node"
@@ -632,18 +632,18 @@ https://nodejs.org/dist/index.tab)
         printf 'invalid index\n' >"${output}"
     else
         printf 'version\tdate\tfiles\tnpm\tv8\tuv\tzlib\topenssl\tmodules\tlts\tsecurity\n' >"${output}"
-        printf 'v26.11.1\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\nv24.21.0\t-\t-\t-\t-\t-\t-\t-\t-\tKrypton\t-\n' >>"${output}"
+        printf 'v27.0.0-alpha.0.6.0\t-\t-\t-\t-\t-\t-\t-\t-\t-\t-\nv26.15.1\t-\t-\t-\t-\t-\t-\t-\t-\tLithium\t-\n' >>"${output}"
     fi
     ;;
-https://nodejs.org/dist/v24.21.0/SHASUMS256.txt)
+https://nodejs.org/dist/v26.15.1/SHASUMS256.txt)
     if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" == missing-hash-failure ]]; then
         printf '%064d  other.tar.xz\n' 0 >"${output}"
     else
         fixtureHash=$(sha256sum "${DEPLOY_TEST_TMP}/node-${DEPLOY_TEST_ARCH}.tar.xz")
-        printf '%s  node-v24.21.0-linux-%s.tar.xz\n' "${fixtureHash%% *}" "${DEPLOY_TEST_ARCH}" >"${output}"
+        printf '%s  node-v26.15.1-linux-%s.tar.xz\n' "${fixtureHash%% *}" "${DEPLOY_TEST_ARCH}" >"${output}"
     fi
     ;;
-https://nodejs.org/dist/v24.21.0/node-v24.21.0-linux-*.tar.xz)
+https://nodejs.org/dist/v26.15.1/node-v26.15.1-linux-*.tar.xz)
     if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" == checksum-failure ]]; then
         printf 'corrupt download\n' >"${output}"
     else
@@ -673,7 +673,7 @@ command() {
         node | npx | npm)
             if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" != old-node &&
                 "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" != upgrade &&
-                "${PATH}" != "${DEPLOY_TEST_PROJECT}/.state/node-v24.21.0-linux-"* ]]; then
+                "${PATH}" != "${DEPLOY_TEST_PROJECT}/.state/node-v26.15.1-linux-"* ]]; then
                 return 1
             fi
             ;;
@@ -684,7 +684,7 @@ command() {
     builtin command "$@"
 }
 node() {
-    if [[ "${PATH}" != "${DEPLOY_TEST_PROJECT}/.state/node-v24.21.0-linux-"* ]]; then
+    if [[ "${PATH}" != "${DEPLOY_TEST_PROJECT}/.state/node-v26.15.1-linux-"* ]]; then
         if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" == old-node ]]; then return 1; fi
         if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE:-}" == upgrade && "${1:-}" == --version ]]; then
             printf 'v22.23.3\n'
@@ -744,13 +744,13 @@ for spec in apt-get:fresh:x64 apt-get:reuse:x64 dnf:old-node:arm64 yum:standalon
         [[ "${status}" == 0 && ! -e "${DEPLOY_TEST_PROJECT}/.state/vps.env" &&
             ! -e "${DEPLOY_TEST_PROJECT}/.state/cloudflare.age" ]]
         [[ "$(stat -c '%a' "${PADM_INSTALL_DIR}/qr-shortener.json")" == 600 ]]
-        [[ -x "${DEPLOY_TEST_PROJECT}/.state/node-v24.21.0-linux-${DEPLOY_TEST_ARCH}/bin/node" ]]
+        [[ -x "${DEPLOY_TEST_PROJECT}/.state/node-v26.15.1-linux-${DEPLOY_TEST_ARCH}/bin/node" ]]
         [[ ! -e "${DEPLOY_TEST_PROJECT}/.state/node-v22.23.3-linux-${DEPLOY_TEST_ARCH}" ]]
         grep -q '/dist/index.tab' "${tmp}/downloads"
         if [[ "${DEPLOY_TEST_BOOTSTRAP_MODE}" == reuse ]]; then
             ! grep -qE 'tar.xz|SHASUMS256.txt' "${tmp}/downloads"
         else
-            grep -q '/dist/v24.21.0/SHASUMS256.txt' "${tmp}/downloads"
+            grep -q '/dist/v26.15.1/SHASUMS256.txt' "${tmp}/downloads"
         fi
         ! grep -qF "${CLOUDFLARE_API_TOKEN}" "${tmp}/output"
         ! grep -r -qF "${CLOUDFLARE_API_TOKEN}" "${DEPLOY_TEST_PROJECT}/.state"
@@ -774,9 +774,26 @@ cp -- "${tmp}/previous.env" "${nonLinux}/.state/vps.env"
 uname() {
     if [[ "${1:-}" == -s ]]; then printf 'Darwin\n'; else builtin command uname "$@"; fi
 }
-export -f uname
-bash "${nonLinux}/deploy.sh" >"${tmp}/output"
-unset -f uname
+node() {
+    if [[ "${1:-}" == -e ]]; then
+        "${DEPLOY_TEST_REAL_NODE}" -e \
+            'Object.defineProperty(process.versions, "node", { value: process.env.DEPLOY_TEST_NODE_VERSION });
+'"$2" "${@:3}"
+    else
+        builtin command node "$@"
+    fi
+}
+export -f uname node
+deployCalls=$(wc -l <"${DEPLOY_TEST_LOG}")
+if DEPLOY_TEST_NODE_VERSION=22.18.99 bash "${nonLinux}/deploy.sh" >"${tmp}/output" 2>"${tmp}/error"; then
+    printf '旧版 Node.js 被错误接受\n' >&2
+    exit 1
+fi
+grep -qF '需要 Node.js 22.19.0 或更新版本' "${tmp}/error"
+[[ "$(wc -l <"${DEPLOY_TEST_LOG}")" == "${deployCalls}" && ! -e "${nonLinux}/.state/api-key" ]]
+cmp "${tmp}/previous.env" "${nonLinux}/.state/vps.env"
+DEPLOY_TEST_NODE_VERSION=22.19.0 bash "${nonLinux}/deploy.sh" >"${tmp}/output"
+unset -f uname node
 [[ "$(stat -c '%a' "${nonLinux}/.state/qr-shortener.json")" == 600 ]]
 [[ "$(jq -r .url "${nonLinux}/.state/qr-shortener.json")" == https://padm-shortlink.example.workers.dev ]]
 [[ "$(jq -r .api_key "${nonLinux}/.state/qr-shortener.json")" == "$(<"${nonLinux}/.state/api-key")" ]]

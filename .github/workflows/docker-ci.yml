@@ -36,8 +36,10 @@ jobs:
     outputs:
       source_sha: ${{ steps.checked.outputs.source_sha }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
       - name: Lint workflows
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash shell/regression/lint-ci-workflows.sh
       - name: Check shell syntax
         id: checked
@@ -54,7 +56,7 @@ jobs:
     env:
       PADM_REGRESSION_CI_PARALLEL_JOBS: ${{ github.event_name == 'workflow_dispatch' && inputs.native_parallel_jobs || '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -87,7 +89,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.static.outputs.source_sha }}
       - name: Install pinned jq
@@ -102,11 +104,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.static.outputs.source_sha }}
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.4
+        with:
+          cosign-release: v3.1.7
       - name: Check signing and tamper rejection
         run: bash shell/regression/check-cosign.sh
 

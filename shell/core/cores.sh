@@ -200,24 +200,31 @@ prepareSingBoxUpgradeBinary() {
 
 ensureSingBoxBuildGo() {
     local sourceDir=$1 cacheDir=$2 arch=$3 outVar=$4
-    local goVersion metadata digest archive toolRoot
-    goVersion=$(awk '$1 == "go" {print $2} $1 == "toolchain" && $2 != "default" {sub(/^go/, "", $2); print $2}' \
-        "${sourceDir}/go.mod" | sort -V | tail -n 1) || return 1
-    [[ ! "${goVersion}" =~ ^[0-9]+\.[0-9]+$ ]] || goVersion+=.0
-    [[ "${goVersion}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    local minimum goVersion metadata selected digest= archive toolRoot cachedPath
+    [[ ! -L "${cacheDir}/toolchains" ]] || return 1
+    minimum=$(singBoxMinimumGoVersion "${sourceDir}") || return 1
+    if metadata=$(fetchUrlToStdout 'https://go.dev/dl/?mode=json&include=all' 3); then
+        selected=$(singBoxGoArchive "${minimum}" "${arch}" <<<"${metadata}") || return 1
+        read -r goVersion digest <<<"${selected}"
+    else
+        # 离线只复用满足源码最低要求的现有工具链。
+        goVersion=$(
+            {
+                printf '%s\n' "${minimum}"
+                for cachedPath in "${cacheDir}/toolchains/go${minimum%.*}."*-"${arch}"; do
+                    cachedPath=${cachedPath##*/go}
+                    cachedPath=${cachedPath%-"${arch}"}
+                    [[ ! "${cachedPath}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || printf '%s\n' "${cachedPath}"
+                done
+            } | sort -V | tail -n 1
+        ) || return 1
+    fi
     toolRoot="${cacheDir}/toolchains/go${goVersion}-${arch}"
-    local cachedPath
-    for cachedPath in "${cacheDir}/toolchains" "${toolRoot}" "${toolRoot}/go" "${toolRoot}/go/bin" "${toolRoot}/go/bin/go"; do
+    for cachedPath in "${toolRoot}" "${toolRoot}/go" "${toolRoot}/go/bin" "${toolRoot}/go/bin/go"; do
         [[ ! -L "${cachedPath}" ]] || return 1
     done
     if [[ ! -x "${toolRoot}/go/bin/go" ]]; then
-        metadata=$(fetchUrlToStdout 'https://go.dev/dl/?mode=json&include=all' 3) || return 1
-        digest=$(jq -ser --arg version "go${goVersion}" --arg arch "${arch}" '
-            select(length == 1 and (.[0] | type) == "array") | .[0] |
-            [.[] | select(.version == $version) | .files[] |
-                select(.os == "linux" and .arch == $arch and .kind == "archive")] |
-            select(length == 1) | .[0].sha256 | select(test("^[0-9a-f]{64}$"))
-        ' <<<"${metadata}") || return 1
+        [[ -n "${digest}" ]] || return 1
         padmCreateTempPath archive "${cacheDir}/.go-download.XXXXXX" || return 1
         downloadUrlToFileBounded "https://go.dev/dl/go${goVersion}.linux-${arch}.tar.gz" "${archive}" 134217728 300 || return 1
         printf '%s  %s\n' "${digest}" "${archive}" | sha256sum --check --strict - || return 1

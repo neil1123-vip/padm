@@ -15,6 +15,29 @@ singBoxBuildVersion() {
     esac
 }
 
+singBoxMinimumGoVersion() {
+    local version
+    version=$(awk '$1 == "go" {print $2} $1 == "toolchain" && $2 != "default" {sub(/^go/, "", $2); print $2}' \
+        "$1/go.mod" | sort -V | tail -n 1) || return 1
+    [[ ! "${version}" =~ ^[0-9]+\.[0-9]+$ ]] || version+=.0
+    [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    printf '%s\n' "${version}"
+}
+
+singBoxGoArchive() {
+    jq -ser --arg series "go${1%.*}." --argjson minimum "${1##*.}" --arg arch "$2" '
+        select(length == 1 and (.[0] | type) == "array") | .[0] |
+        map(select(.stable == true and (.version | startswith($series))) |
+            select(.version | ltrimstr($series) | test("^[0-9]+$")) |
+            .patch = (.version | ltrimstr($series) | tonumber)) |
+        map(select(.patch >= $minimum)) | (max_by(.patch).patch) as $latest |
+        map(select(.patch == $latest)) | select(length == 1) | .[0] as $release |
+        [$release.files[] | select(.os == "linux" and .arch == $arch and .kind == "archive")] |
+        select(length == 1) | .[0].sha256 | select(test("^[0-9a-f]{64}$")) |
+        "\($release.version | ltrimstr("go")) \(.)"
+    '
+}
+
 prepareSingBoxRealitySource() {
     local sourceFile=$1 outputFile=$2 version=${3:-v1.14.4-padm.1} digest
     local patch='33d;149,164d' expected=48f79ad8caa53ace78c54d61e57d1f9e57dfd4bae384081e3ff65654c8fca2de

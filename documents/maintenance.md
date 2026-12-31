@@ -34,6 +34,8 @@ Docker 能力的菜单入口和支持范围记录在功能对照表及 `docker/c
 
 维护者可运行 `Build sing-box Traffic Stats`。默认读取 `versions.lock`，也可指定上游标签，如 `v1.14.0`。推送到 `main` 时，相关构建文件、统计解码器、镜像检查或版本锁变更会触发构建准备。构建逻辑、distroless 运行层或同版本官方摘要有变更时，以及手动运行时，会重新验证已发布版本并保留已发布资产。
 
+CI 和原生编译取上游 `go.mod` 中 `go` 与 `toolchain` 的较高版本作为下限，选择同系列最新正式补丁。原生编译查询官方版本列表失败时，只复用满足下限的同系列本机缓存。统计包的 `BUILD_INFO.json` 记录实际 Go 版本。
+
 发布前，两个架构均须通过原生启动、Naive / Cronet 加载、Hysteria2 / TUIC 实际传输和按用户统计检查。候选二进制还会放入正式 Dockerfile，用锁定的 Debian 依赖和 distroless 底座做镜像冒烟测试。通过后发布二进制、对应源码和 `SHA256SUMS`。二进制包包含 `LICENSE` 和构建信息。统计版有自己的 Release，padm 的 latest 标记仍用于主程序发布。
 
 `Refresh Upstream Versions` 每天北京时间 11:17 检查官方 sing-box 最新稳定版。GitHub 调度可能延迟，也可手动运行。缺少对应统计版时，会触发双架构构建。临时分支上的版本锁通过校验、预检和该提交的 Docker CI 后，如果 `main` 基线一致且只改了 `versions.lock`，脚本会快进合入并派发 Release。派发失败时可补派。
@@ -43,6 +45,10 @@ Docker 能力的菜单入口和支持范围记录在功能对照表及 `docker/c
 <a name="actions-依赖"></a>
 
 ## 🔄 GitHub Actions 依赖维护
+
+修改 `uses:` 后，在仓库根目录用 [GitHub 官方扩展](https://github.com/github/gh-actions-lock) 执行 `gh actions-lock`，将工作流和 `.github/workflows/actions.lock` 一起提交。`gh actions-lock --verify-local` 可离线检查覆盖，Docker CI 和 Release 使用 `--verify` 在线核对来源。升级 Cosign 时同时修改 `docker-ci.yml`、`build-images.yml`、`create_release.yml` 的 `cosign-release`。
+
+自动合入要求锁文件与完整版本标签升级一致，只允许对应的引用和提交摘要变化。新增传递依赖、仓库身份或锁格式变化需人工审核。
 
 Dependabot 每日检查 GitHub Actions 依赖，大版本、次版本和补丁更新合为一组。`Dependabot Automation` 响应同仓库 Dependabot 分支的 Docker CI 成功事件，按事件的分支和提交再次核对。全量巡检在北京时间 12:37 调度，也可手动运行。
 

@@ -9,6 +9,7 @@ Dockerfile text eol=lf
 *.json text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+.github/workflows/actions.lock text eol=lf
 *.md text eol=lf
 *.txt text eol=lf
 docker/runtime/* text eol=lf

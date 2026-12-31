@@ -689,41 +689,47 @@ runSingBoxStatsBuildRegression() (
             "$(<"${sourceDir}/common/tls/reality_client.go")" == 'changed upstream Reality source' ]] || return 1
     ) || return 1
     (
-        # Go 工具链按源码选择并复用；下载内容 SHA 不符时不能写入缓存。
+        # 工具链选择同系列最新补丁，离线复用，且拒绝错误摘要。
         local sourceDir="${root}/local-build-toolchain-source" cache="${root}/local-build-cache"
         local payload="${root}/local-build-toolchain-payload" fixtureArchive="${root}/local-build-toolchain.tar.gz"
         local goPath= fixtureMetadata fixtureDigest downloadCalls="${root}/local-build-toolchain-downloads"
         mkdir -p "${sourceDir}" "${cache}" "${payload}/go/bin"
         printf 'module example.test\n\ngo 1.24.0\n\ntoolchain go1.24.3\n' >"${sourceDir}/go.mod"
-        printf '#!/usr/bin/env bash\nprintf "go version go1.24.3 linux/amd64\\n"\n' >"${payload}/go/bin/go"
+        printf '#!/usr/bin/env bash\nprintf "go version go1.24.12 linux/amd64\\n"\n' >"${payload}/go/bin/go"
         chmod 755 "${payload}/go/bin/go"
         tar -czf "${fixtureArchive}" -C "${payload}" go
         fixtureDigest=$(sha256sum "${fixtureArchive}")
         fixtureDigest=${fixtureDigest%% *}
-        fixtureMetadata=$(jq -cn --arg digest "${fixtureDigest}" \
-            '[{version:"go1.24.3",files:[{os:"linux",arch:"amd64",kind:"archive",sha256:$digest}]}]')
+        fixtureMetadata=$(jq -cn --arg digest "${fixtureDigest}" '
+            ["go1.24.12", "go1.24.9", "go1.24.13", "go1.25.3"] |
+            map({version:., stable:(. != "go1.24.13"), files:[{os:"linux",arch:"amd64",kind:"archive",sha256:$digest}]})')
         fetchUrlToStdout() {
             [[ "$1" == 'https://go.dev/dl/?mode=json&include=all' ]] || return 99
             printf '%s\n' "${fixtureMetadata}"
         }
         downloadUrlToFileBounded() {
-            [[ "$1" == 'https://go.dev/dl/go1.24.3.linux-amd64.tar.gz' ]] || return 99
+            [[ "$1" == 'https://go.dev/dl/go1.24.12.linux-amd64.tar.gz' ]] || return 99
             printf 'download\n' >>"${downloadCalls}"
             cp "${fixtureArchive}" "$2"
         }
         : >"${downloadCalls}"
         ensureSingBoxBuildGo "${sourceDir}" "${cache}" amd64 goPath || return 1
-        [[ "${goPath}" == "${cache}/toolchains/go1.24.3-amd64/go/bin" &&
+        [[ "${goPath}" == "${cache}/toolchains/go1.24.12-amd64/go/bin" &&
             "$(wc -l <"${downloadCalls}")" == 1 ]] || return 1
         fetchUrlToStdout() { return 99; }
         ensureSingBoxBuildGo "${sourceDir}" "${cache}" amd64 goPath || return 1
+        sed -i 's/toolchain go1.24.3/toolchain go1.24.13/' "${sourceDir}/go.mod"
+        regressionExpectFailure ensureSingBoxBuildGo "${sourceDir}" "${cache}" amd64 goPath || return 1
         [[ "$(wc -l <"${downloadCalls}")" == 1 ]] || return 1
+        printf 'module example.test\n\ngo 1.24.0\n\ntoolchain go1.24.3\n' >"${sourceDir}/go.mod"
         cache="${root}/local-build-bad-sha-cache"
         mkdir -p "${cache}"
-        fixtureMetadata=$(jq '.[0].files[0].sha256 = ("0" * 64)' <<<"${fixtureMetadata}")
         fetchUrlToStdout() { printf '%s\n' "${fixtureMetadata}"; }
+        fixtureMetadata=$(jq '. + [.[0]]' <<<"${fixtureMetadata}")
+        regressionExpectFailure ensureSingBoxBuildGo "${sourceDir}" "${cache}" amd64 goPath || return 1
+        fixtureMetadata=$(jq 'del(.[-1]) | .[0].files[0].sha256 = ("0" * 64)' <<<"${fixtureMetadata}")
         regressionExpectFailure ensureSingBoxBuildGo "${sourceDir}" "${cache}" amd64 goPath >/dev/null 2>&1 || return 1
-        [[ ! -e "${cache}/toolchains/go1.24.3-amd64" && "$(wc -l <"${downloadCalls}")" == 2 ]] || return 1
+        [[ ! -e "${cache}/toolchains/go1.24.12-amd64" && "$(wc -l <"${downloadCalls}")" == 2 ]] || return 1
     ) || return 1
     (
         # Go 的三个缓存入口拒绝符号链接，必须在解析源码或下载之前失败。

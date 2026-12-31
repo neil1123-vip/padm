@@ -32,6 +32,8 @@ When adding a Docker feature, update its menu entry and support status in both t
 
 ## 📦 sing-box Stats Builds and Version Refresh
 
+CI and native builds use the higher of the upstream `go` and `toolchain` versions in `go.mod` as a minimum. Both select the latest stable patch in that series. If the official version list is unavailable, a native build can reuse a cached toolchain in the same series that meets the minimum. The stats archive records the actual Go version in `BUILD_INFO.json`.
+
 Run `Build sing-box Traffic Stats` to build the stats-enabled release. Leave `version` empty to use `versions.lock`, or enter an upstream tag such as `v1.14.0`. On `main`, changes to the stats build files, stats decoders, image checks, or relevant lock inputs trigger build preparation. Manual runs and changes to the build logic, distroless runtime, or official digests for the same version revalidate existing releases and preserve published assets.
 
 Both architectures must pass native startup, Naive/Cronet loading, Hysteria2 and TUIC transfers, and per-user stats checks. The actual Dockerfile also runs image smoke tests with the candidate package, pinned Debian dependencies, and distroless base. The release contains binaries, corresponding source, and `SHA256SUMS`. Binary archives include `LICENSE` and build information. The stats build uses a separate release so padm's latest marker points to the main program.
@@ -43,6 +45,10 @@ Automatic refresh uses published stable stats releases from this repository. A s
 <a name="actions-dependencies"></a>
 
 ## 🔄 GitHub Actions Dependency Updates
+
+After editing `uses:`, run `gh actions-lock` at the repository root with [GitHub's official extension](https://github.com/github/gh-actions-lock). Commit the workflows and `.github/workflows/actions.lock` together. Use `gh actions-lock --verify-local` to check coverage offline. Docker CI and Release run `--verify` to check upstream sources. When upgrading Cosign, update `cosign-release` in `docker-ci.yml`, `build-images.yml`, and `create_release.yml` together.
+
+Automatic merging allows only the lockfile references and commit hashes that correspond to the full version tag upgrades. New transitive dependencies and changes to repository identity or lockfile format require manual review.
 
 Dependabot checks GitHub Actions dependencies daily and groups major, minor, and patch updates. `Dependabot Automation` responds to successful Docker CI runs on same-repository Dependabot branches, then checks the event's branch and commit. Reconciliation is scheduled daily at 04:37 UTC (12:37 Beijing time) and can also run manually.
 

@@ -4125,7 +4125,7 @@ runInstallModuleLockSerializesLoadRegression() (
 
     (
         SCRIPT_MODULE_LOCK_DIR="${root}/released-during-check"
-        mkdir -- "${SCRIPT_MODULE_LOCK_DIR}"
+        command mkdir -- "${SCRIPT_MODULE_LOCK_DIR}"
         released=false
         mkdir() {
             if [[ "$*" == "-- ${SCRIPT_MODULE_LOCK_DIR}" && "${released}" == false ]]; then
@@ -5656,7 +5656,7 @@ JSON
 
 runShortlinkWorkerRegression() {
     npm ci --prefix "${PROJECT_ROOT}/tools/shortlink-worker" --ignore-scripts --no-audit --no-fund
-    node --experimental-default-type=module "${PROJECT_ROOT}/tools/shortlink-worker/worker.test.mjs"
+    node "${PROJECT_ROOT}/tools/shortlink-worker/worker.test.mjs"
 }
 
 runShortlinkDeployScriptRegression() {
@@ -7219,7 +7219,7 @@ runAllowPortOptionalProtocolRegression() {
         netfilter-persistent() { return 1; }
         # shellcheck source=/dev/null
         source "${PROJECT_ROOT}/shell/core/network.sh"
-        allowPort 24443
+        regressionExpectStatus 0 allowPort 24443
 
         local tcpAdds=true udpFails=true removed=
         padmFirewallStateAdd "port:firewalld:tcp:24443"

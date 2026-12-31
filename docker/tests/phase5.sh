@@ -261,6 +261,10 @@ inputBase=${inputHead}
 printf '\n# 构建输入变更\n' >>"${INPUT_ROOT}/.github/workflows/build-images.yml"
 inputHead=$(input_commit)
 assert_image_impact "${inputBase}" "${inputHead}" all
+inputBase=${inputHead}
+cp "${PROJECT_ROOT}/.github/workflows/actions.lock" "${INPUT_ROOT}/.github/workflows/actions.lock"
+inputHead=$(input_commit)
+assert_image_impact "${inputBase}" "${inputHead}" all
 
 # 无法证明祖先关系时，不能根据相同文件内容认定已有镜像可复用。
 if bash "${INPUT_ROOT}/docker/release.sh" image-inputs-unchanged missing-ref "${inputHead}" xray ||
@@ -1379,7 +1383,8 @@ done
 if grep -Eq '^  assemble:|jobs[.]assemble|needs[.]images[.]outputs' "${BUILD_WORKFLOW}" "${RELEASE_WORKFLOW}"; then
     fail '发布资产仍经过重复的组装 job 或附件传输'
 fi
-grep -Fq -- '--new-bundle-format=true' "${RELEASE_WORKFLOW}" || fail 'Release does not request the new Cosign bundle format'
+grep -Fq 'cosign sign-blob --yes --bundle "${bundle}" "${manifest}"' "${RELEASE_WORKFLOW}" ||
+    fail 'Release does not sign the manifest into a Sigstore bundle'
 grep -Fq 'application/vnd.dev.sigstore.bundle.v0.3+json' "${RELEASE_WORKFLOW}" ||
     fail 'Release does not validate the Sigstore v0.3 bundle media type'
 grep -Fq 'cosign verify-blob --bundle' "${RELEASE_WORKFLOW}" || fail 'Release does not verify the bundle directly'
@@ -1601,9 +1606,12 @@ for lintContract in \
     '/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz' \
     '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8' \
     'sha256sum --check' \
-    '"${directory}/actionlint" -color'; do
+    '"${directory}/actionlint" -color' \
+    '/gh-actions-lock/releases/download/v0.5.1/linux-amd64' \
+    '94009f287cfcc046ff371824824c203a8a44c981ca2dac344052744897c29c3a' \
+    '"${lock_tool}" --verify'; do
     grep -Fq -- "${lintContract}" "${PROJECT_ROOT}/shell/regression/lint-ci-workflows.sh" ||
-        fail 'Actionlint 没有保留固定版本、归档校验或实际工作流检查'
+        fail '工作流检查缺少固定版本、摘要校验或实际验证'
 done
 grep -Fq 'bash shell/subscription_groups_regression.sh ci' "${RELEASE_WORKFLOW}" || fail 'Release native CI gate is missing'
 grep -Fq 'native_parallel_jobs:' "${PR_WORKFLOW}" || fail 'PR workflow lacks reproducible native concurrency input'
