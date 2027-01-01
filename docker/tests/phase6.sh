@@ -725,6 +725,7 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
         dualNewSpec="$root/.spec-v3-after-update.json"
         dockerConfigureSpecMigrate "$multiNewSpec" "$root/.spec-v3-migrated.json"
         jq ".core.secondary_type = \"sing-box\" |
+          .routing.socks5 = {server:\"192.0.2.1\",port:1080,username:\"user\",password:\"pass\"} |
           .core.protocols += [(.core.protocols[0] | .core = \"sing-box\" |
             .listener_id = \"entry-sing-box\" | .public_port = 26443 | .name = \"sing-box-secondary\")]" \
             "$root/.spec-v3-migrated.json" >"$dualOldSpec"
@@ -742,6 +743,14 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
         dualListeners=$(jq -Sc ".listeners" "$root/deployment.json")
         dualProfiles=$(jq -Sc ".compose.profiles" "$root/deployment.json")
         dualXray=$(jq -Sc . "$root/config/xray/config.json")
+        dualXrayBase=$(jq -Sc . "$root/config/xray/users.base")
+        for xrayFile in "$root/config/xray/"{users.base,config.json}; do
+            jq "(.outbounds[] | select(.tag == \"padm-socks5\").settings) |=
+              {servers:[{address,port,users:[{user,pass}]}]}" "$xrayFile" >"$root/.xray-legacy"
+            cat "$root/.xray-legacy" >"$xrayFile"
+        done
+        dualLegacyXray=$(jq -Sc . "$root/config/xray/config.json")
+        dualLegacyBase=$(jq -Sc . "$root/config/xray/users.base")
         dualSingBox=$(jq -Sc . "$root/config/sing-box/config.json")
         source="$PHASE6_MANIFEST.rollback"
         manifestSha=$(sha256sum "$source" | awk "{print \$1}")
@@ -760,6 +769,7 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
         test "$(jq -Sc ".compose.profiles" "$root/deployment.json")" == "$dualProfiles"
         jq -e ".core.secondary_type == \"sing-box\"" "$root/deployment.json" >/dev/null
         test "$(jq -Sc . "$root/config/xray/config.json")" == "$dualXray"
+        test "$(jq -Sc . "$root/config/xray/users.base")" == "$dualXrayBase"
         test "$(jq -Sc . "$root/config/sing-box/config.json")" == "$dualSingBox"
         test "$(jq -Sc . "$root/data/traffic/state.json")" == "$trafficBefore"
         dualBackup=$DOCKER_CONFIG_BACKUP
@@ -809,7 +819,8 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
         assertCurrent "$newBundle" "$newCommit" new-control "$(printf 2%.0s {1..64})"
         test "$(jq -Sc . "$root/config/spec.json")" == "$(jq -Sc . "$dualOldSpec")"
         test "$(jq -Sc ".listeners" "$root/deployment.json")" == "$dualListeners"
-        test "$(jq -Sc . "$root/config/xray/config.json")" == "$dualXray"
+        test "$(jq -Sc . "$root/config/xray/config.json")" == "$dualLegacyXray"
+        test "$(jq -Sc . "$root/config/xray/users.base")" == "$dualLegacyBase"
         test "$(jq -Sc . "$root/config/sing-box/config.json")" == "$dualSingBox"
         test "$(jq -Sc . "$root/data/traffic/state.json")" == "$trafficBefore"
         dockerLatestUpdateBackup() { printf "%s\n" "$multiBackup"; }

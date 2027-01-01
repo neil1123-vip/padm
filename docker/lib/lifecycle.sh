@@ -865,7 +865,7 @@ dockerComposeRun() {
 }
 
 dockerTunComposeRun() {
-    local root argument status=0 skipTimeout=0 noDeps=0 touched=0
+    local root argument status=0 skipTimeout=0 noDeps=0 touched=0 stopMode=restart
     local DOCKER_TUN_START_TOKEN=
     local -a services=() args=()
     root=$(dockerInstallRoot) || return "${PADM_DOCKER_RC_STATE}"
@@ -896,16 +896,18 @@ dockerTunComposeRun() {
     fi
     [[ "${touched}" == 1 ]] || { dockerComposeExecute "$@"; return $?; }
     # 停止前审计完整归属；异常退出不借重启或恢复覆盖现场。
-    dockerTunDisablePrepare "${root}/config/spec.json" || return "${PADM_DOCKER_RC_STATE}"
+    [[ "$1" != down ]] || stopMode=normal
+    dockerTunDisablePrepare "${root}/config/spec.json" "${stopMode}" || return "${PADM_DOCKER_RC_STATE}"
     [[ "$1" != down ]] || { dockerComposeExecute "$@"; return $?; }
     dockerTunStartPrepare || return "${PADM_DOCKER_RC_STATE}"
     # 旧核心已被精确移除；restart 在这里创建新实例，再绑定本次启动意图。
     dockerComposeExecute up -d --wait --wait-timeout "${PADM_DOCKER_HEALTH_TIMEOUT:-60}" \
         "${args[@]}" || status=$?
     if [[ "${status}" == 0 ]]; then
-        dockerTunStartVerify || return "${PADM_DOCKER_RC_STATE}"
-    else
-        dockerTunStartAbort || {
+        dockerTunStartVerify || status=${PADM_DOCKER_RC_STATE}
+    fi
+    if [[ "${status}" != 0 ]]; then
+        dockerTunStartAbort exited || {
             dockerError 'TUN 启动未完成且内核现场不能证明清净，保留状态待核对'
             return "${PADM_DOCKER_RC_STATE}"
         }
@@ -3046,7 +3048,7 @@ dockerTrafficRollbackCheck() {
 }
 
 dockerRollbackCommand() {
-    local backup currentBackup bundlePath root sshPresent sshInput sshBackupInput
+    local backup currentBackup bundlePath root sshPresent sshInput sshBackupInput restoreStatus=0
     # 回滚与失败恢复共享输入，现场证明每次重新取得。
     # shellcheck disable=SC2034
     local DOCKER_FAIL2BAN_SOURCE_IPV4='' DOCKER_FAIL2BAN_SOURCE_IPV6=''
@@ -3128,7 +3130,15 @@ dockerRollbackCommand() {
     dockerPortHoppingSupervisorChangeCheck || return "${PADM_DOCKER_RC_STATE}"
     DOCKER_CONFIG_BACKUP=${backup}
     DOCKER_CONFIG_SWITCHED=1
-    if dockerRestoreConfiguration && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall &&
+    dockerRestoreConfiguration || restoreStatus=$?
+    if [[ "${restoreStatus}" == "${PADM_DOCKER_RC_STATE}" ]]; then
+        # TUN 目标预检在停服前拒绝，当前部署仍在线，无需执行补偿重建。
+        DOCKER_CONFIG_BACKUP=${currentBackup}
+        DOCKER_CONFIG_SWITCHED=0
+        dockerCleanupConfigurationCandidate || true
+        return "${PADM_DOCKER_RC_COMPOSE}"
+    fi
+    if [[ "${restoreStatus}" == 0 ]] && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall &&
         dockerPortHoppingSupervisorChangeCheck; then
         DOCKER_CONFIG_BACKUP=${currentBackup}
         dockerCleanupConfigurationCandidate || return "${PADM_DOCKER_RC_STATE}"

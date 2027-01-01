@@ -125,7 +125,7 @@ def connect(host, address, destination, http_host="fixture", destination_host=No
             return response.status == 200 and response.read() == b"routing-destination-ok"
 
 
-def udp(host, address, destination, destination_host=None):
+def udp(host, address, destination, destination_host=None, *, receiver=None):
     with socket.create_connection((host, address), timeout=2) as control:
         control.sendall(b"\x05\x01\x00")
         assert exact(control, 2) == b"\x05\x00"
@@ -144,6 +144,12 @@ def udp(host, address, destination, destination_host=None):
             packet = (b"\x00\x00\x00" + socks_address(destination_host or host) +
                       struct.pack("!H", destination) + b"udp-leak")
             conn.sendto(packet, (relay_host, relay))
+            if receiver is not None:
+                # 路由嗅探结束前必须保持 UDP ASSOCIATE 的 TCP 控制连接。
+                try:
+                    return receiver.recv(4096)
+                except socket.timeout:
+                    return None
             conn.settimeout(0.2)
             with contextlib.suppress(socket.timeout):
                 assert not conn.recv(4096), "UDP 被意外转发"
@@ -229,9 +235,10 @@ def runtime_config(root, core, mode, host, local, upstream, resource):
     config = json.loads((root / f"{core}.{mode}.json").read_text())
     outbound = next(item for item in config["outbounds"] if item["tag"] == "padm-socks5")
     if core == "xray":
+        config.setdefault("log", {})["loglevel"] = "debug"
         assert config["routing"]["rules"][0]["outboundTag"] == "padm-traffic-api"
         assert config["outbounds"][0]["tag"] == ("direct" if mode == "selective" else "padm-socks5")
-        outbound["settings"]["servers"][0].update(address=host, port=upstream.server_address[1])
+        outbound["settings"].update(address=host, port=upstream.server_address[1])
         sniffing = copy.deepcopy(next(item["sniffing"] for item in config["inbounds"]
                                       if item["tag"] != "padm-traffic-api"))
         assert sniffing["enabled"] and sniffing["routeOnly"]
@@ -354,8 +361,8 @@ def check_mode(root, core, family, host, mode):
             with socket.socket(socket.AF_INET6 if family == "ipv6" else socket.AF_INET,
                                socket.SOCK_DGRAM) as datagram:
                 datagram.bind((host, 0))
-                # selective sniff 最长 1 秒，漏包观察必须晚于该动作的超时。
-                datagram.settimeout(1.25 if mode == "selective" else 0.25)
+                # 嗅探最长 1 秒，漏包观察必须晚于该动作的超时。
+                datagram.settimeout(1.25)
                 local = port(host)
                 config = runtime_config(root, core, mode, host, local, upstream, resource)
                 command = [f"/routing-cores/{core}", "run", "-c"]
@@ -379,8 +386,8 @@ def check_mode(root, core, family, host, mode):
                     write_config(control, direct)
                     with running(command, control, host, local, root / f"{core}.{family}.direct.log"):
                         for target in [host] + names + [unmatched]:
-                            udp(host, local, datagram.getsockname()[1], target)
-                            assert datagram.recv(4096) == b"udp-leak", f"UDP 正向对照没有到达: {target}"
+                            assert udp(host, local, datagram.getsockname()[1], target,
+                                       receiver=datagram) == b"udp-leak", f"UDP 正向对照未到达: {target}"
                 elif family == "ipv4":
                     missing_assets(root, core, config, command, destination)
                 with running(command, path, host, local, root / f"{core}.{family}.{mode}.log") as process:
@@ -415,13 +422,12 @@ def check_mode(root, core, family, host, mode):
                     assert connect(host, local, upstream.destination, target)
                     auth = upstream.auth
                     for target in names if mode == "selective" else [host]:
-                        udp(host, local, datagram.getsockname()[1], target)
-                        with contextlib.suppress(socket.timeout):
-                            raise AssertionError(f"匹配 UDP 直连泄漏: {datagram.recv(4096)!r}")
+                        leaked = udp(host, local, datagram.getsockname()[1], target, receiver=datagram)
+                        assert leaked is None, f"匹配 UDP 直连泄漏: {leaked!r}"
                     assert upstream.auth == auth, "被阻断的 UDP 不应连接 SOCKS5 上游"
                     if mode == "selective":
-                        udp(host, local, datagram.getsockname()[1], unmatched)
-                        assert datagram.recv(4096) == b"udp-leak", "未匹配 UDP 未直达"
+                        assert udp(host, local, datagram.getsockname()[1], unmatched,
+                                   receiver=datagram) == b"udp-leak", "未匹配 UDP 未直达"
                         assert upstream.auth == auth
                     accepted, received = destination.accepted, len(destination.received)
                     # 停止接受而非延迟响应，验证真实上游连接失败不回退。
@@ -437,8 +443,8 @@ def check_mode(root, core, family, host, mode):
                     assert len(destination.received) == received and destination.accepted == accepted
                     if mode == "selective":
                         assert connect(host, local, destination.server_address[1], unmatched)
-                        udp(host, local, datagram.getsockname()[1], unmatched)
-                        assert datagram.recv(4096) == b"udp-leak", "上游停机影响了未匹配 UDP"
+                        assert udp(host, local, datagram.getsockname()[1], unmatched,
+                                   receiver=datagram) == b"udp-leak", "上游停机影响了未匹配 UDP"
                 print(f"routing-socks5-real-{core}-{family}-{mode}: CONNECT/auth/UDP/upstream checks passed",
                       flush=True)
         finally:

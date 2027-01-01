@@ -804,12 +804,27 @@ for fixture in routed domains dns-only hosts-only routing-all routing-all-global
 done
 jq -en --slurpfile old "${TEST_ROOT}/legacy-v3-xray.json" \
     --slurpfile new "${TEST_ROOT}/routed-xray.json" --slurpfile socks "${INPUT}" '
-  $new[0].outbounds[0] == {protocol:"socks",tag:"padm-socks5",settings:{servers:[{
-    address:$socks[0].server,port:$socks[0].port,
-    users:[{user:$socks[0].username,pass:$socks[0].password}]}]}} and
+  $new[0].outbounds[0] == {protocol:"socks",tag:"padm-socks5",settings:{
+    address:$socks[0].server,port:$socks[0].port,user:$socks[0].username,pass:$socks[0].password}} and
   $new[0].routing.rules == [{type:"field",network:"udp",outboundTag:"blocked"}] and
   ($new[0] | .outbounds |= .[1:] | del(.routing)) == $old[0]
 ' >/dev/null || fail 'Xray SOCKS5 首出站或 UDP 拒绝合同改变其它配置'
+for custom in credentials duplicate-tag; do
+    customRoot="${TEST_ROOT}/${custom}"
+    config="${customRoot}/config/xray/config.json"
+    mkdir -p -- "${customRoot}/config/xray"
+    cp -- "${TEST_ROOT}/routed.json" "${customRoot}/config/spec.json"
+    jq --arg custom "${custom}" '
+      .outbounds[0].settings |= {servers:[{address,port,users:[{user,pass}]}]} |
+      if $custom == "credentials" then .outbounds[0].settings.servers[0].users[0].pass += "-custom"
+      else .outbounds += [.outbounds[0]] end
+    ' "${TEST_ROOT}/routed-xray.json" >"${customRoot}/unmanaged.json"
+    cp -- "${customRoot}/unmanaged.json" "${config}"
+    dockerUpdateMigrateXraySocks5 "${customRoot}"
+    cmp -s -- "${customRoot}/unmanaged.json" "${config}" ||
+        fail "${custom}: 更新候选改写了未经规格确认的 SOCKS5 出站"
+    reject dockerXrayManagedConfigMatches "${customRoot}/config/spec.json" "${TEST_ROOT}/routed-xray.json" "${config}"
+done
 jq -en --slurpfile old "${TEST_ROOT}/legacy-sing-box.json" \
     --slurpfile new "${TEST_ROOT}/routed-sing-box.json" --slurpfile socks "${INPUT}" '
   $new[0].outbounds[0] == {type:"socks",tag:"padm-socks5",server:$socks[0].server,
@@ -1110,6 +1125,22 @@ jq -en --slurpfile selective "${TEST_ROOT}/warp-selective-sing-box.json" \
     .type == "logical" and .rules[1].invert == true) and
   $owner[0].dns.final == "padm-local"
 ' >/dev/null || fail 'sing-box WARP endpoint、同源解析或 OR/Direct/default 优先级错误'
+if [[ "${PADM_DOCKER_ROUTING_SCOPE:-}" == warp ]]; then
+    for row in 'v1.15.0-beta.4 false' 'v1.15.0-beta.5-padm.2 true' 'v1.15.0 true'; do
+        read -r version modern <<<"${row}"
+        dockerGenerateSingBoxConfig "${TEST_ROOT}/warp-ipv6.json" "${TEST_ROOT}/versioned-warp.json" "${version}"
+        jq -e --argjson modern "${modern}" --slurpfile old "${TEST_ROOT}/warp-ipv6-sing-box.json" '
+          . == ($old[0] | if $modern then del(.endpoints[0].peers[0].allowed_ips) else . end)
+        ' "${TEST_ROOT}/versioned-warp.json" >/dev/null || fail "${version}: WARP allowed_ips 兼容失败"
+    done
+    jq -en --slurpfile spec "${TEST_ROOT}/warp-ipv6.json" --slurpfile old "${TEST_ROOT}/warp-ipv6-sing-box.json" \
+        --slurpfile new "${TEST_ROOT}/versioned-warp.json" "${PADM_DOCKER_SING_BOX_COMPAT_JQ}"'
+          ($old[0] | .endpoints[0].peers[0].allowed_ips = ["10.1.0.0/16"]) as $custom |
+          ($old[0] | normalize_sing_box($spec[0]; true; true)) == $new[0] and
+          ($new[0] | normalize_sing_box($spec[0]; false; false)) == $old[0] and
+          ($custom | normalize_sing_box($spec[0]; true; true)) == $custom
+        ' >/dev/null || fail 'WARP 候选应双向转换受管字段并保留自定义路由'
+fi
 # 用核心的匹配语义检查每类独立命中，防止不同 matcher 被错误组合成 AND。
 python3 - "${TEST_ROOT}/domains-sing-box.json" <<'PY'
 import json

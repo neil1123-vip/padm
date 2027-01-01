@@ -1280,6 +1280,9 @@ Candidate checks read the live owner through a read-only mount. Abnormal exits,
 residual resources and drift preserve the scene; they are never adopted or cleaned
 automatically. Bundles without the TUN management capability reject activation
 and recovery. Deleting state does not bypass these checks.
+Before switching TUN cores, PADM checks host mark conflicts against the target version.
+Rule ownership remains unverified for sing-box `1.14.5` and `1.14.6`, so PADM rejects both
+as TUN startup or rollback targets. An older `net` image that cannot check the target mask also blocks the switch.
 Isolated Docker Linux amd64 acceptance passed; native hosts, arm64, public networks,
 whole-host reboot and complete uninstall remain unverified.
 

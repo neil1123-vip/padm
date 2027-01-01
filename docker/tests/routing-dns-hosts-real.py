@@ -222,7 +222,7 @@ def runtime(root, core, family, host, local, dns, upstream, resource, mode="sele
         server.update(address=host, port=dns.server_address[1], timeoutMs=250)
         outbound = next((item for item in config["outbounds"] if item["tag"] == "padm-socks5"), None)
         if outbound is not None:
-            outbound["settings"]["servers"][0].update(address=host, port=upstream.server_address[1])
+            outbound["settings"].update(address=host, port=upstream.server_address[1])
         inbound = dict(listen=host, port=local, tag="fixture-in", protocol="socks",
                        settings=dict(auth="noauth", udp=True))
         if mode in ("selective", "policy", "policy-global") or mode.startswith(("ip-", "bt", "region-")):

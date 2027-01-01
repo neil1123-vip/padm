@@ -19,6 +19,7 @@ fail() { cat "${LOG}" >&2; printf 'tun-management-fail: %s\n' "$*" >&2; exit 1; 
 # shellcheck source=/dev/null
 source "${PROJECT_ROOT}/install-docker.sh"
 TUN_DISABLE_PREPARE=$(declare -f dockerTunDisablePrepare)
+TUN_START_PREPARE=$(declare -f dockerTunStartPrepare)
 CANDIDATE_COMPOSE=$(declare -f dockerCandidateCompose)
 dockerHostPreflight() { :; }
 dockerRequireInstalledBundle() { :; }
@@ -51,6 +52,11 @@ dockerCandidateCompose() {
 }
 docker() {
     [[ "${1:-}" == ps ]] && return 0
+    if [[ "$#" == 5 && "$1 $2 $3" == 'image inspect --format' &&
+        "$5" == "${TUN_FIXTURE_IMAGE:-}" ]]; then
+        printf '%s\n' "${TUN_FIXTURE_VERSION}"
+        return 0
+    fi
     printf 'unexpected docker command: %s\n' "$*" >&2
     return 1
 }
@@ -305,6 +311,37 @@ checkUpdateCandidate() (
     [[ "$(snapshot)" == "${candidateBefore}" ]] || fail 'update assessment changed live state'
 )
 checkUpdateCandidate
+(
+    for row in 'v1.14.11 false' 'v1.15.0-alpha.2 false' 'v1.15.0-alpha.3 true' 'v1.15.0 true'; do
+        read -r version modern <<<"${row}"
+        dockerGenerateSingBoxConfig "${root}/config/spec.json" "${TEST_ROOT}/versioned-tun.json" "${version}"
+        jq -e --argjson modern "${modern}" '
+          [.inbounds[] | select(.tag == "tun-in") | .stack] == [if $modern then null else "system" end]
+        ' "${TEST_ROOT}/versioned-tun.json" >/dev/null || fail "${version}: TUN stack gate failed"
+    done
+    candidateBefore=$(snapshot)
+    TUN_FIXTURE_IMAGE=$(jq -er '.images["sing-box"]' "${root}/config/spec.json")
+    TUN_FIXTURE_VERSION=v1.15.0-beta.7
+    PADM_DOCKER_MANIFEST_FILE="${TEST_ROOT}/update-manifest.json"
+    PADM_DOCKER_MANIFEST_SHA256=$(sha256sum "${PADM_DOCKER_MANIFEST_FILE}" | cut -d ' ' -f 1)
+    PADM_DOCKER_MANIFEST_SIGNATURE_IDENTITY=fixture
+    dockerCreateUpdateCandidate
+    for path in config.json users.base; do
+        jq -e --slurpfile old "${root}/config/sing-box/${path}" '
+          . == ($old[0] | (.inbounds[] | select(.tag == "tun-in")) |= del(.stack))
+        ' "${DOCKER_CONFIG_CANDIDATE}/config/sing-box/${path}" >/dev/null ||
+            fail "TUN migration changed unrelated configuration: ${path}"
+    done
+    TUN_FIXTURE_VERSION=v1.14.11
+    dockerUpdateMigrateSingBox "${DOCKER_CONFIG_CANDIDATE}"
+    for path in config.json users.base; do
+        jq -e --slurpfile old "${root}/config/sing-box/${path}" '. == $old[0]' \
+            "${DOCKER_CONFIG_CANDIDATE}/config/sing-box/${path}" >/dev/null ||
+            fail "TUN downgrade failed to restore stack: ${path}"
+    done
+    dockerCleanupConfigurationCandidate
+    [[ "$(snapshot)" == "${candidateBefore}" ]] || fail 'TUN migration changed live state'
+)
 # 支持范围只保留单 sing-box、单 IPv4 Reality；合同直接命中生产规格校验。
 for mutation in '.core.type="xray" | .core.protocols[0].core="xray"' \
     '.core.protocols[0].address_families=["ipv4","ipv6"]' \
@@ -320,7 +357,7 @@ done
     source "${PROJECT_ROOT}/docker/lib/lifecycle.sh"
     LIFECYCLE_MODE=ok
     dockerTunDisablePrepare() {
-        printf 'stop\n' >>"${CALLS}"
+        printf 'stop %s\n' "$2" >>"${CALLS}"
         [[ "${LIFECYCLE_MODE}" != stop-fail ]]
     }
     dockerTunStartPrepare() {
@@ -331,7 +368,7 @@ done
         printf 'bind\n' >>"${CALLS}"
         [[ "${LIFECYCLE_MODE}" != bind-fail ]]
     }
-    dockerTunStartAbort() { printf 'abort\n' >>"${CALLS}"; }
+    dockerTunStartAbort() { printf 'abort %s\n' "$1" >>"${CALLS}"; }
     dockerComposeExecute() {
         printf 'compose %s\n' "$*" >>"${CALLS}"
         [[ "${LIFECYCLE_MODE}" != up-fail ]]
@@ -343,22 +380,23 @@ done
         dockerComposeRun "$@"
         [[ "$(cat "${CALLS}")" == "${expected}" ]] || fail "unexpected TUN lifecycle order: $*"
     }
-    restart=$(printf 'stop\ncapture\ncompose up -d --wait --wait-timeout 1\nbind')
+    restart=$(printf 'stop restart\ncapture\ncompose up -d --wait --wait-timeout 1\nbind')
     checkLifecycle "${restart}" restart
     checkLifecycle "${restart}" up
-    checkLifecycle "$(printf 'stop\ncompose down')" down
+    checkLifecycle "$(printf 'stop restart\ncapture\ncompose up -d --wait --wait-timeout 1 --force-recreate\nbind')" up --force-recreate
+    checkLifecycle "$(printf 'stop normal\ncompose down')" down
     checkLifecycle 'compose up -d --no-deps acme' up -d --no-deps acme
     LIFECYCLE_MODE=stop-fail
     : >"${CALLS}"
     ! dockerComposeRun restart || fail 'restart ignored failed TUN stop'
-    [[ "$(cat "${CALLS}")" == stop ]] || fail 'Compose ran after failed TUN stop'
+    [[ "$(cat "${CALLS}")" == 'stop restart' ]] || fail 'Compose ran after failed TUN stop'
     for LIFECYCLE_MODE in capture-fail bind-fail up-fail; do
         : >"${CALLS}"
         ! dockerComposeRun restart || fail "restart ignored ${LIFECYCLE_MODE}"
         case "${LIFECYCLE_MODE}" in
-        capture-fail) expected=$(printf 'stop\ncapture') ;;
-        bind-fail) expected=${restart} ;;
-        up-fail) expected=$(printf 'stop\ncapture\ncompose up -d --wait --wait-timeout 1\nabort') ;;
+        capture-fail) expected=$(printf 'stop restart\ncapture') ;;
+        bind-fail) expected=$(printf '%s\nabort exited' "${restart}") ;;
+        up-fail) expected=$(printf 'stop restart\ncapture\ncompose up -d --wait --wait-timeout 1\nabort exited') ;;
         esac
         [[ "$(cat "${CALLS}")" == "${expected}" ]] || fail "${LIFECYCLE_MODE}: wrong TUN lifecycle recovery"
     done
@@ -462,6 +500,7 @@ jq -e 'all(.inbounds[]; .tag != "tun-in")' "${root}/config/sing-box/config.json"
 (
     # 服务边界沿生产门禁；只替换容器信息及内核 helper 调用。
     eval "${TUN_DISABLE_PREPARE}"
+    eval "${TUN_START_PREPARE}"
     SERVICE_ROOT=${TEST_ROOT}/service-state
     mkdir -p "${SERVICE_ROOT}/config" "${SERVICE_ROOT}/data/net/transparent"
     cp -- "${TEST_ROOT}/enabled.json" "${SERVICE_ROOT}/config/spec.json"
@@ -470,8 +509,13 @@ jq -e 'all(.inbounds[]; .tag != "tun-in")' "${root}/config/sing-box/config.json"
     : >"${SERVICE_ROOT}/data/net/transparent/tun.state"
     CID=$(printf 'a%.0s' {1..64})
     TOKEN=$(printf 'b%.0s' {1..32})
+    LEGACY_IMAGE=fixture:legacy@sha256:$(printf 'c%.0s' {1..64})
+    MASKED_IMAGE=fixture:masked@sha256:$(printf 'd%.0s' {1..64})
+    MID_IMAGE=fixture:intermediate@sha256:$(printf 'e%.0s' {1..64})
+    MID_VERSION=v1.14.5
     STARTED=2026-10-14T03:00:00.000000000Z
     CONTAINER_IDS=
+    CONTAINER_RUNNING=false
     INSPECT_STARTED=${STARTED}
     SERVICE_MODE=ok
     dockerInstallRoot() { printf '%s\n' "${SERVICE_ROOT}"; }
@@ -480,26 +524,51 @@ jq -e 'all(.inbounds[]; .tag != "tun-in")' "${root}/config/sing-box/config.json"
     dockerCurrentOwnsHostIntegration() { [[ "$1" == tun ]]; }
     dockerTunContainer() {
         [[ "${SERVICE_MODE}" != metadata-fail && "${SERVICE_MODE}" != running-fail ]] || return 1
+        [[ "$1" != exited || "${CONTAINER_RUNNING}" == false ]] || return 1
         printf '%s\n' "${CID}"
     }
     docker() {
         case "$1" in
-        ps) [[ "${SERVICE_MODE}" != ps-fail ]] && printf '%s\n' "${CONTAINER_IDS}" ;;
+        ps)
+            [[ "${SERVICE_MODE}" != ps-fail ]] || return 1
+            if [[ " $* " == *' label=com.docker.compose.service=sing-box '* ]]; then
+                printf '%s\n' "${CONTAINER_IDS}"
+            fi ;;
+        image)
+            case "$5" in
+            "${LEGACY_IMAGE}") printf 'v1.14.4\n' ;;
+            "${MASKED_IMAGE}") printf 'v1.14.7\n' ;;
+            "${MID_IMAGE}") printf '%s\n' "${MID_VERSION}" ;;
+            *) return 1 ;;
+            esac ;;
         container)
             if [[ "${3:-}" == --format ]]; then
                 printf '%s\n' "${INSPECT_STARTED}"
             else
-                jq -cn --arg started "${STARTED}" '[{State:{Running:false,StartedAt:$started}}]'
+                jq -cn --arg started "${STARTED}" --argjson running "${CONTAINER_RUNNING}" \
+                    '[{State:{Running:$running,StartedAt:$started}}]'
             fi ;;
+        stop) printf 'stop %s\n' "$2" >>"${CALLS}"; CONTAINER_RUNNING=false ;;
         rm) printf 'rm %s\n' "$2" >>"${CALLS}" ;;
         *) return 1 ;;
         esac
     }
     dockerComposeExecute() {
         printf '%s\n' "$*" >>"${CALLS}"
-        [[ "${SERVICE_MODE}" != abort-fail ]]
+        case "$*" in
+        *' tun-resources preflight'|*' tun-resources preflight --masked')
+            [[ "${SERVICE_MODE}" != old-helper || "$*" != *' --masked' ]] &&
+            [[ "${SERVICE_MODE}" != preflight-conflict ]] &&
+                [[ "${SERVICE_MODE}" != layout-conflict || " $* " == *' --env PADM_TUN_LEGACY_MARKS=1 '* ]] ;;
+        *' tun-resources clean '*) [[ "${SERVICE_MODE}" != clean-fail ]] ;;
+        *' tun-resources capture') printf '%s\n' "${TOKEN}" ;;
+        *) [[ "${SERVICE_MODE}" != abort-fail ]] ;;
+        esac
     }
-    dockerCandidateCompose() { printf 'candidate %s\n' "$*" >>"${CALLS}"; }
+    dockerCandidateCompose() {
+        printf 'candidate %s\n' "$*" >>"${CALLS}"
+        [[ "${SERVICE_MODE}" != preflight-conflict ]]
+    }
     for SERVICE_MODE in ok ps-fail; do
         CONTAINER_IDS=${CID}
         DOCKER_TUN_START_TOKEN=${TOKEN}
@@ -539,7 +608,22 @@ jq -e 'all(.inbounds[]; .tag != "tun-in")' "${root}/config/sing-box/config.json"
     done
     SERVICE_MODE=ok
     INSPECT_STARTED=${STARTED}
-    DOCKER_TUN_START_TOKEN=
+    DOCKER_TUN_START_TOKEN=${TOKEN}
+    CONTAINER_RUNNING=true
+    : >"${CALLS}"
+    ! dockerTunStartAbort exited || fail 'startup abort accepted a running core'
+    [[ ! -s "${CALLS}" && "${DOCKER_TUN_START_TOKEN}" == "${TOKEN}" ]] || fail 'startup abort changed a running core'
+    CONTAINER_RUNNING=false
+    SERVICE_MODE=abort-fail
+    ! dockerTunStartAbort exited || fail 'startup abort accepted dirty kernel state'
+    [[ "${DOCKER_TUN_START_TOKEN}" == "${TOKEN}" ]] && ! grep -q '^rm ' "${CALLS}" ||
+        fail 'rejected startup abort changed ownership'
+    SERVICE_MODE=ok
+    : >"${CALLS}"
+    dockerTunStartAbort exited
+    [[ -z "${DOCKER_TUN_START_TOKEN}" &&
+        "$(cat "${CALLS}")" == "$(printf 'run --rm --no-deps net-tun-check tun-resources abort %s\nrm %s' "${TOKEN}" "${CID}")" ]] ||
+        fail 'startup abort did not clean the proven exited core'
     : >"${CALLS}"
     dockerTunDisablePrepare "${TEST_ROOT}/base.json"
     [[ "$(cat "${CALLS}")" == "$(printf 'run --rm --no-deps net-tun-check tun-resources clean %s %s\nrm %s' "${CID}" "${STARTED}" "${CID}")" ]] ||
@@ -549,10 +633,150 @@ jq -e 'all(.inbounds[]; .tag != "tun-in")' "${root}/config/sing-box/config.json"
     ! dockerValidateHostIntegrations "${TEST_ROOT}/enabled.json" "${TEST_ROOT}/candidate" ||
         fail 'candidate accepted owned state without a running core audit'
     [[ ! -s "${CALLS}" ]] || fail 'candidate preflight ran after failed ownership audit'
+    candidatePreflight="candidate ${TEST_ROOT}/candidate run --rm --no-deps --volume ${SERVICE_ROOT}/data/net/transparent:/var/lib/padm/net:ro net-tun-check tun-resources preflight --masked"
+    SERVICE_MODE=preflight-conflict
+    ! dockerValidateHostIntegrations "${TEST_ROOT}/enabled.json" "${TEST_ROOT}/candidate" ||
+        fail 'candidate accepted a mark conflict on the existing owner baseline'
+    [[ "$(cat "${CALLS}")" == "${candidatePreflight}" ]] || fail 'candidate conflict changed live state'
     SERVICE_MODE=ok
+    : >"${CALLS}"
     dockerValidateHostIntegrations "${TEST_ROOT}/enabled.json" "${TEST_ROOT}/candidate"
-    [[ "$(cat "${CALLS}")" == "candidate ${TEST_ROOT}/candidate run --rm --no-deps --volume ${SERVICE_ROOT}/data/net/transparent:/var/lib/padm/net:ro net-tun-check tun-resources preflight" ]] ||
+    [[ "$(cat "${CALLS}")" == "${candidatePreflight}" ]] ||
         fail 'candidate did not audit the existing owner state read-only'
+
+    legacySpec=${TEST_ROOT}/legacy-layout.json
+    maskedSpec=${TEST_ROOT}/masked-layout.json
+    middleSpec=${TEST_ROOT}/intermediate-layout.json
+    jq --arg image "${LEGACY_IMAGE}" '.images["sing-box"] = $image' "${TEST_ROOT}/enabled.json" >"${legacySpec}"
+    jq --arg image "${MASKED_IMAGE}" '.images["sing-box"] = $image' "${TEST_ROOT}/enabled.json" >"${maskedSpec}"
+    jq --arg image "${MID_IMAGE}" '.images["sing-box"] = $image' "${TEST_ROOT}/enabled.json" >"${middleSpec}"
+    layoutPreflight='run --rm --no-deps net-tun-check tun-resources preflight'
+    legacyPreflight='run --rm --no-deps --env PADM_TUN_LEGACY_MARKS=1 net-tun-check tun-resources preflight'
+    stopClean=$(printf 'stop %s\nrun --rm --no-deps net-tun-check tun-resources clean %s %s\nrm %s' \
+        "${CID}" "${CID}" "${STARTED}" "${CID}")
+    SERVICE_MODE=layout-conflict
+    CONTAINER_RUNNING=true
+    cp -- "${legacySpec}" "${SERVICE_ROOT}/config/spec.json"
+    : >"${CALLS}"
+    ! dockerTunDisablePrepare "${maskedSpec}" restore || fail 'restore stopped a core for a conflicting masked target'
+    [[ "$(cat "${CALLS}")" == "${layoutPreflight} --masked" ]] || fail 'masked rollback changed its active core'
+    SERVICE_MODE=old-helper
+    : >"${CALLS}"
+    ! dockerTunDisablePrepare "${maskedSpec}" restore || fail 'legacy helper silently accepted a masked target'
+    [[ "$(cat "${CALLS}")" == "${layoutPreflight} --masked" ]] || fail 'old helper refusal changed its active core'
+    for MID_VERSION in v1.14.5 v1.14.6; do
+        : >"${CALLS}"
+        ! dockerTunDisablePrepare "${middleSpec}" restore || fail "rollback accepted unverified ${MID_VERSION}"
+        ! dockerValidateHostIntegrations "${middleSpec}" "${TEST_ROOT}/candidate" || fail "candidate accepted unverified ${MID_VERSION}"
+        [[ ! -s "${CALLS}" ]] || fail 'unverified layout reached the runtime helper'
+    done
+    cp -- "${maskedSpec}" "${SERVICE_ROOT}/config/spec.json"
+    : >"${CALLS}"
+    dockerTunDisablePrepare "${SERVICE_ROOT}/config/spec.json" restart
+    [[ "$(cat "${CALLS}")" == "$(printf '%s\n%s' "${layoutPreflight}" "${stopClean}")" ]] ||
+        fail 'restarting an audited masked layout unexpectedly required a new helper'
+    SERVICE_MODE=layout-conflict
+    CONTAINER_RUNNING=true
+    : >"${CALLS}"
+    dockerTunDisablePrepare "${legacySpec}" restore
+    [[ "$(cat "${CALLS}")" == "$(printf '%s\n%s' "${legacyPreflight}" "${stopClean}")" ]] ||
+        fail 'rollback skipped target legacy preflight or changed cleanup'
+
+    CONTAINER_RUNNING=true
+    : >"${CALLS}"
+    ! dockerTunDisablePrepare "${SERVICE_ROOT}/config/spec.json" restart || fail 'restart ignored a masked conflict'
+    [[ "$(cat "${CALLS}")" == "${layoutPreflight}" ]] || fail 'rejected restart changed its active core'
+    : >"${CALLS}"
+    dockerTunDisablePrepare "${SERVICE_ROOT}/config/spec.json"
+    [[ "$(cat "${CALLS}")" == "${stopClean}" ]] || fail 'down ran a startup preflight or changed cleanup'
+    cp -- "${legacySpec}" "${SERVICE_ROOT}/config/spec.json"
+    CONTAINER_RUNNING=true
+    : >"${CALLS}"
+    dockerTunDisablePrepare "${SERVICE_ROOT}/config/spec.json" restart
+    [[ "$(cat "${CALLS}")" == "$(printf '%s\n%s' "${legacyPreflight}" "${stopClean}")" ]] ||
+        fail 'restart did not prove the legacy baseline before stopping'
+    CONTAINER_IDS=
+    : >"${CALLS}"
+    dockerTunStartPrepare
+    [[ "${DOCKER_TUN_START_TOKEN}" == "${TOKEN}" &&
+        "$(cat "${CALLS}")" == 'run --rm --no-deps --env PADM_TUN_LEGACY_MARKS=1 net-tun-check tun-resources capture' ]] ||
+        fail 'legacy capture did not use the preflight layout'
+
+    # 切换后尚未创建容器和归属文件时，恢复仍须检查未接管的宿主资源。
+    rm -- "${SERVICE_ROOT}/data/net/transparent/tun.state"
+    CONTAINER_IDS=
+    DOCKER_TUN_START_TOKEN=
+    : >"${CALLS}"
+    dockerTunDisablePrepare "${SERVICE_ROOT}/config/spec.json"
+    [[ "$(cat "${CALLS}")" == "${legacyPreflight}" ]] || fail 'second down did not preserve the legacy baseline'
+    for SERVICE_MODE in ok preflight-conflict; do
+        : >"${CALLS}"
+        if [[ "${SERVICE_MODE}" == ok ]]; then
+            dockerTunDisablePrepare "${TEST_ROOT}/base.json" restore || fail 'restore refused clean unowned state'
+        else
+            ! dockerTunDisablePrepare "${TEST_ROOT}/base.json" restore || fail 'restore accepted an unowned mark conflict'
+        fi
+        [[ "$(cat "${CALLS}")" == "${legacyPreflight}" ]] ||
+            fail 'restore without a core skipped or changed the unowned preflight'
+    done
+    SERVICE_MODE=old-helper
+    : >"${CALLS}"
+    ! dockerTunDisablePrepare "${maskedSpec}" restore || fail 'unowned legacy helper silently accepted a masked target'
+    [[ "$(cat "${CALLS}")" == "${layoutPreflight} --masked" ]] ||
+        fail 'restore without a core omitted the masked target preflight'
+
+    # 通过 rollback CLI 和真实目标恢复函数验证：停服前拒绝不可触发当前版本重建。
+    targetBackup=${TEST_ROOT}/tun-target-backup
+    savedBackup=${TEST_ROOT}/tun-current-backup
+    mkdir -p "${targetBackup}/config"
+    cp -- "${maskedSpec}" "${targetBackup}/config/spec.json"
+    cp -- "${maskedSpec}" "${targetBackup}/deployment.json"
+    dockerGenerateCompose "${maskedSpec}" "${targetBackup}/compose.json" "${SERVICE_ROOT}"
+    : >"${targetBackup}/present"
+    : >"${SERVICE_ROOT}/data/net/transparent/tun.state"
+    dockerLockInstalledDeployment() { :; }
+    dockerComposeFile() { printf '%s\n' "${SERVICE_ROOT}/compose.json"; }
+    dockerLatestUpdateBackup() { printf '%s\n' "${targetBackup}"; }
+    dockerControlSyncRollbackCheck() { :; }
+    dockerRealityMonitorRollbackBundleCheck() { :; }
+    dockerRenewalRegistryValidate() { :; }
+    dockerRenewalEnabled() { return 1; }
+    dockerRenewalScheduleRemove() { :; }
+    dockerTrafficRollbackCheck() { :; }
+    dockerFail2banSourceInputsPrepare() { :; }
+    dockerBackupConfiguration() { DOCKER_CONFIG_BACKUP=${savedBackup}; }
+    dockerPortHoppingSupervisorChangeCheck() { :; }
+    dockerValidateConfigurationBackup() { :; }
+    dockerBundleSupportsSpec() { :; }
+    dockerControlSyncScheduleSpecCheck() { :; }
+    dockerControlRestorePrepare() { :; }
+    dockerRealityMonitorScheduleInstall() { :; }
+    eval "$(declare -f dockerRestoreConfiguration | sed '1s/dockerRestoreConfiguration/restoreTargetConfiguration/')"
+    dockerRestoreConfiguration() {
+        if [[ "${DOCKER_CONFIG_BACKUP}" == "${savedBackup}" ]]; then
+            printf 'recreate current\n' >>"${CALLS}"
+            DOCKER_CONFIG_SWITCHED=0
+        else
+            restoreTargetConfiguration "$@"
+        fi
+    }
+    for SERVICE_MODE in layout-conflict clean-fail; do
+        CONTAINER_IDS=${CID}
+        CONTAINER_RUNNING=true
+        : >"${CALLS}"
+        status=0
+        dockerMain rollback >"${LOG}" 2>&1 || status=$?
+        [[ "${status}" == "${PADM_DOCKER_RC_COMPOSE}" && "${DOCKER_CONFIG_SWITCHED}" == 0 ]] ||
+            fail "rollback failed to close transaction for ${SERVICE_MODE}"
+        if [[ "${SERVICE_MODE}" == layout-conflict ]]; then
+            [[ "$(cat "${CALLS}")" == "${layoutPreflight} --masked" && "${CONTAINER_RUNNING}" == true ]] ||
+                fail 'rollback CLI stopped or recreated the active core after a target preflight refusal'
+        else
+            [[ "$(cat "${CALLS}")" == "$(printf '%s\nstop %s\nrun --rm --no-deps net-tun-check tun-resources clean %s %s\nrecreate current' \
+                "${layoutPreflight} --masked" "${CID}" "${CID}" "${STARTED}")" ]] ||
+                fail 'rollback CLI skipped compensation after stopping the active core'
+        fi
+    done
 )
 (
     eval "${CANDIDATE_COMPOSE}"

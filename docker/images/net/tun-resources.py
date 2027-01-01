@@ -26,6 +26,15 @@ STARTED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}
 TUN_NAME = "padm-tun"
 FIXED_RULE_PRIORITIES = {9000, 9001, 9002, 32768}
 FIXED_TABLE = "2022"
+LOCAL_ADDRESS_SETS = {"inet4_local_address_set": 4, "inet6_local_address_set": 6}
+FULL_MARK_MASK = 0xffffffff
+OUTPUT_MARK, OUTPUT_MARK_MASK = 0x2024, 0x2025
+TUN_FLOW_MARK = 0x2027
+LEGACY_MARKS = (0x2023, OUTPUT_MARK, 0x2025)
+LEGACY_MARK_SELECTORS = tuple((mark, FULL_MARK_MASK) for mark in LEGACY_MARKS)
+PACKET_MARK_SELECTORS = (*LEGACY_MARK_SELECTORS, (OUTPUT_MARK, OUTPUT_MARK_MASK))
+CONNECTION_MARK_SELECTORS = (*LEGACY_MARK_SELECTORS, (0x2023, TUN_FLOW_MARK),
+                             (OUTPUT_MARK, TUN_FLOW_MARK), (TUN_FLOW_MARK, TUN_FLOW_MARK))
 LOCK = None
 STATE_DATA = None
 STATE_IDENTITY = None
@@ -329,12 +338,76 @@ def nft_item_owned(item):
 def nft_without_dynamic(value):
     value = copy.deepcopy(value)
     for item in value.get("nftables", []):
-        if nft_item_owned(item) and "set" in item and item["set"].get("name") == "inet4_local_address_set":
+        if nft_item_owned(item) and item.get("set", {}).get("name") in LOCAL_ADDRESS_SETS:
             item["set"].pop("elem", None)
     return stable(value)
 
 
-def validate_conflicts(base):
+def mark_overlaps(mark, mask, selectors):
+    # 只有双方都使用的位参与比较；完全独立的标记位可以并存。
+    for own_mark, own_mask in selectors:
+        shared = mask & own_mask
+        if shared and mark & shared == own_mark & shared:
+            return True
+    return False
+
+
+def policy_mark_number(value):
+    raw = str(value).lower()
+    number = int(raw, 16 if raw.startswith("0x") else 10)
+    if not 0 <= number <= FULL_MARK_MASK:
+        fail("invalid policy mark or mask")
+    return number
+
+
+def validate_policy_mark(rule, selectors):
+    raw_mark, slash, raw_mask = str(rule.get("fwmark", 0)).partition("/")
+    mask = policy_mark_number(rule.get("fwmask", FULL_MARK_MASK))
+    if slash:
+        inline_mask = policy_mark_number(raw_mask)
+        if "fwmask" in rule and mask != inline_mask:
+            fail("inconsistent policy mark mask")
+        mask = inline_mask
+    if not mask or mark_overlaps(policy_mark_number(raw_mark), mask, selectors):
+        fail("TUN mark intersects an existing policy rule")
+
+
+def validate_nft_marks(expression, legacy_marks, audit_existing):
+    match, mangle = expression.get("match", {}), expression.get("mangle", {})
+    for register, mark in ((match.get("left"), match.get("right")), (mangle.get("key"), mangle.get("value"))):
+        if '"key": "mark"' not in json.dumps(register):
+            continue
+        if type(mark) is not int or not 0 <= mark <= FULL_MARK_MASK:
+            fail("unverified external nft mark value")
+        if legacy_marks and audit_existing:
+            if mark in LEGACY_MARKS:
+                fail("nft mark layout conflicts with TUN")
+            continue
+        if match and match.get("op") != "==":
+            fail("unverified external nft mark comparison")
+        mask = FULL_MARK_MASK
+        if "&" in register:
+            operands = register["&"]
+            if not isinstance(operands, list) or len(operands) != 2:
+                fail("unverified external nft mark mask")
+            register, mask = operands
+            if type(register) is int:
+                register, mask = mask, register
+            if type(mask) is not int or not 0 <= mask <= FULL_MARK_MASK:
+                fail("unverified external nft mark mask")
+        if register == {"meta": {"key": "mark"}}:
+            selectors = PACKET_MARK_SELECTORS
+        elif register == {"ct": {"key": "mark"}}:
+            selectors = CONNECTION_MARK_SELECTORS
+        else:
+            fail("unverified external nft mark register")
+        if legacy_marks:
+            selectors = LEGACY_MARK_SELECTORS
+        if mask and not mark & ~mask and mark_overlaps(mark, mask, selectors):
+            fail("nft mark layout conflicts with TUN")
+
+
+def validate_conflicts(base, *, legacy_marks=False, audit_existing=False):
     validate_snapshot(base)
     if any(link.get("ifname") == TUN_NAME for link in base["links"]):
         fail("TUN interface name is already in use")
@@ -355,15 +428,14 @@ def validate_conflicts(base):
     for routes in (base["routes4"], base["routes6"]):
         if any(table_value(route.get("table", "254")) == FIXED_TABLE for route in routes):
             fail("TUN route table is already in use")
+    selectors = LEGACY_MARK_SELECTORS if legacy_marks else PACKET_MARK_SELECTORS
     for rules in (base["rules4"], base["rules6"]):
         for rule in rules:
-            if "fwmark" not in rule:
-                continue
-            raw = str(rule["fwmark"]).split("/")
-            mark = int(raw[0], 0) if raw[0].startswith("0x") else int(raw[0])
-            mask = int(raw[1], 0) if len(raw) == 2 else int(str(rule.get("fwmask", "0xffffffff")), 0)
-            if any((own & mask) == (mark & mask) for own in (8227, 8228, 8229)):
-                fail("TUN mark intersects an existing policy rule")
+            if "fwmark" in rule or "fwmask" in rule:
+                # 取反选择器可能命中其余受管标记，不能按等值规则证明互不干扰。
+                if not (legacy_marks and audit_existing) and "not" in rule:
+                    fail("unverified inverted policy mark")
+                validate_policy_mark(rule, selectors)
     for item in base["nft"]["nftables"]:
         for expression in item.get("rule", {}).get("expr", []):
             if "queue" in expression:
@@ -385,13 +457,7 @@ def validate_conflicts(base):
                     fail("invalid external NFQUEUE selector")
                 if first <= 100 <= last:
                     fail("external NFQUEUE selector intersects TUN queue 100")
-            selected = expression.get("match", {})
-            target = expression.get("mangle", {})
-            if '"key": "mark"' in json.dumps(selected.get("left", {})) or (
-                    '"key": "mark"' in json.dumps(target.get("key", {}))):
-                mark = selected.get("right", target.get("value"))
-                if type(mark) is not int or mark in {8227, 8228, 8229}:
-                    fail("nft mark layout conflicts with TUN")
+            validate_nft_marks(expression, legacy_marks, audit_existing)
 
 
 def added(before, after, key):
@@ -469,6 +535,97 @@ def expected_nft(redirect_port):
              mangle(ct("mark"), meta("mark")), counter],
         ],
     }
+    return nft_layout(expressions, (4,))
+
+
+def expected_masked_nft(redirect_port, beta):
+    # 1.14.11 与 1.15.0-beta.7 共享标记和路由形状，只有两处链间差异。
+    meta = lambda key: {"meta": {"key": key}}
+    ct = lambda key: {"ct": {"key": key}}
+    payload = lambda protocol, field: {"payload": {"protocol": protocol, "field": field}}
+    match = lambda left, right, op="==": {"match": {"left": left, "op": op, "right": right}}
+    mangle = lambda key, value: {"mangle": {"key": key, "value": value}}
+    masked = lambda value, mask: {"&": [value, mask]}
+    set_bits = lambda value, mask, bits: mangle(value, {"|": [masked(value, mask), bits]})
+    ret = {"return": None}
+    counter = {"counter": {"packets": 0, "bytes": 0}}
+    counted_return = lambda *expr: [*expr, counter, ret]
+    queue = lambda *expr: [*expr, counter, {"queue": {"num": 100, "flags": ["bypass"]}}]
+
+    inbound, output, reset, from_tun = 0x2023, OUTPUT_MARK, 0x2025, TUN_FLOW_MARK
+    packet_mark, connection_mark = meta("mark"), ct("mark")
+    no_packet_low_bit = 0xfffffffe
+    no_connection_low_bits = 0xfffffffc
+    no_output_bit = 0xfffffffb
+    packet_output = match(masked(packet_mark, OUTPUT_MARK_MASK), output)
+    connection_is = lambda mark, op="==": match(masked(connection_mark, from_tun), mark, op)
+    protocol = lambda name, op="==": match(meta("l4proto"), name, op)
+    tun_traffic = lambda op="==": match(meta("iifname"), TUN_NAME, op)
+    reply, original = match(ct("direction"), "reply"), match(ct("direction"), "original")
+    ipv6 = match(meta("nfproto"), "ipv6")
+    mark_tun = [tun_traffic(), original, counter,
+                mangle(connection_mark, {"|": [connection_mark, from_tun]})]
+    mark_inbound = [set_bits(packet_mark, inbound, inbound), counter,
+                    connection_is(from_tun, "!="), set_bits(connection_mark, no_output_bit, inbound)]
+    mark_reply_in_output = [protocol("icmp", "!="), protocol("ipv6-icmp", "!="), reply,
+                            connection_is(from_tun), set_bits(packet_mark, inbound, inbound), counter]
+    tcp_reset = {"reject": {"type": "tcp reset"}}
+    local_return = [
+        counted_return(match(payload("ip", "daddr"), {"set": [{"prefix": {"addr": "169.254.0.0", "len": 16}}]})),
+        counted_return(match(payload("ip6", "daddr"), {"set": [{"prefix": {"addr": "fe80::", "len": 10}}]})),
+        counted_return(match(payload("ip", "daddr"), "@inet4_local_address_set")),
+        counted_return(match(payload("ip6", "daddr"), "@inet6_local_address_set")),
+        counted_return(match({"fib": {"flags": ["daddr"], "result": "type"}},
+                             {"set": ["local", "broadcast", "multicast"]})),
+    ]
+    prematch = [
+        [reply, ret],
+        [packet_output, set_bits(connection_mark, no_connection_low_bits, output)],
+        counted_return(packet_output),
+        counted_return(connection_is(output), set_bits(packet_mark, no_packet_low_bit, output)),
+        [match(packet_mark, inbound), set_bits(connection_mark, no_output_bit, inbound)],
+        counted_return(match(packet_mark, inbound)),
+        counted_return(connection_is(inbound), set_bits(packet_mark, inbound, inbound)),
+        [ipv6, ret],
+        [protocol({"set": ["icmp", "tcp", "udp", "ipv6-icmp"]}, "!="), ret],
+        [protocol("tcp"), match(ct("state"), ["related", "new"], "!"), ret],
+        [protocol("tcp"), match(packet_mark, reset), counter, tcp_reset],
+    ]
+    queued = [queue(protocol("tcp")), queue(protocol("udp")),
+              queue(match(payload("icmp", "type"), "echo-request"), match(payload("icmp", "code"), 0)),
+              queue(match(payload("icmpv6", "type"), "echo-request"), match(payload("icmpv6", "code"), 0))]
+    nat_skip = [counted_return(connection_is(output)), counted_return(protocol("tcp"), connection_is(inbound)),
+                counted_return(protocol("tcp"), connection_is(from_tun))]
+    nat_redirect = [
+        [match({"tcp option": {"name": "mptcp"}}, True), counter, {"drop": None}],
+        [ipv6, counter, {"reject": {"type": "icmpv6", "expr": "no-route"}}],
+        [match(meta("nfproto"), "ipv4"), protocol("tcp"), counter, {"redirect": {"port": redirect_port}}, ret],
+    ]
+    non_udp_icmp = [protocol({"set": ["icmp", "udp", "ipv6-icmp"]}, "!="), ret]
+    expressions = {
+        "prerouting_prematch": [*([mark_tun] if beta else []), [tun_traffic(), ret], *prematch,
+                                counted_return(tun_traffic()), *local_return, *queued],
+        "output_prematch": [*([mark_reply_in_output] if beta else []), *prematch, *local_return, *queued],
+        "output": [counted_return(packet_output), *nat_skip, *local_return, *nat_redirect],
+        "output_udp_icmp": [non_udp_icmp, counted_return(packet_output), counted_return(connection_is(output)),
+                            counted_return(reply, connection_is(from_tun, "!=")), *local_return,
+                            counted_return(ipv6), mark_inbound],
+        "input": [[match(payload("tcp", "dport"), redirect_port), match(ct("status"), "dnat", "!"),
+                   counter, tcp_reset]],
+        "prerouting": [*nat_skip, counted_return(tun_traffic()), *local_return, *nat_redirect, mark_inbound],
+        "prerouting_udp_icmp": [
+            non_udp_icmp, counted_return(ipv6), *([] if beta else [mark_tun]), counted_return(tun_traffic()),
+            [tun_traffic("!="), original, connection_is(inbound), set_bits(packet_mark, inbound, inbound), counter],
+            counted_return(reply, connection_is(from_tun), set_bits(packet_mark, inbound, inbound)),
+            [connection_is(inbound, "!="), connection_is(from_tun, "!="),
+             set_bits(packet_mark, no_packet_low_bit, output), counter,
+             set_bits(connection_mark, no_connection_low_bits, output)],
+        ],
+    }
+    return nft_layout(expressions, (4, 6))
+
+
+def nft_layout(expressions, address_families):
     definitions = [
         ("prerouting_prematch", "filter", "prerouting", -101),
         ("output_prematch", "route", "output", -149),
@@ -483,8 +640,8 @@ def expected_nft(redirect_port):
     items.extend({"chain": {**base, "name": name, "type": kind, "hook": hook,
                             "prio": priority, "policy": "accept"}}
                  for name, kind, hook, priority in definitions)
-    items.append({"set": {**base, "name": "inet4_local_address_set",
-                           "type": "ipv4_addr", "flags": ["interval"]}})
+    items.extend({"set": {**base, "name": f"inet{family}_local_address_set",
+                           "type": f"ipv{family}_addr", "flags": ["interval"]}} for family in address_families)
     items.extend({"rule": {**base, "chain": name, "expr": expression}}
                  for name, _, _, _ in definitions for expression in expressions[name])
     return items
@@ -499,7 +656,7 @@ def expected_docker_nft():
     }} for key, direction in [("iifname", "input from tun"), ("oifname", "output to tun")]]
 
 
-def validate_nft(before, after):
+def validate_nft(before, after, masked_rules):
     old = [item for item in before["nft"]["nftables"] if not nft_item_owned(item)]
     external = [item for item in after["nft"]["nftables"] if not nft_item_owned(item)]
     if any(item.get("chain", {}).get("family") == "ip"
@@ -541,6 +698,9 @@ def validate_nft(before, after):
             fail("unverified TUN nft handle")
         seen_handles.add((kind, handle))
         if kind == "set":
+            family = LOCAL_ADDRESS_SETS.get(value.get("name"))
+            if family is None:
+                fail("unverified TUN local address set")
             for element in value.get("elem", []):
                 if isinstance(element, dict) and set(element) == {"range"}:
                     endpoints = element["range"]
@@ -548,13 +708,13 @@ def validate_nft(before, after):
                             or any(not isinstance(endpoint, str) for endpoint in endpoints)):
                         fail("invalid TUN local address range")
                     first, last = map(ipaddress.ip_address, endpoints)
-                    # nft 可把相邻网段合并为 interval；只接受有序的 IPv4 闭区间。
-                    if first.version != 4 or last.version != 4 or first > last:
+                    # nft 可把相邻网段合并为 interval，范围须有序并匹配集合地址族。
+                    if first.version != family or last.version != family or first > last:
                         fail("unexpected TUN local address range")
                     continue
                 prefix = element.get("prefix") if isinstance(element, dict) else None
                 address = f"{prefix['addr']}/{prefix['len']}" if isinstance(prefix, dict) else element
-                if ipaddress.ip_network(address, strict=False).version != 4:
+                if ipaddress.ip_network(address, strict=False).version != family:
                     fail("unexpected TUN local address element")
     normalized = copy.deepcopy(items)
     for item in normalized:
@@ -565,9 +725,13 @@ def validate_nft(before, after):
             # nft 可把单个队列标志输出为字符串；不接受其它标志或字段。
             if isinstance(queue, dict) and queue.get("flags") == "bypass":
                 queue["flags"] = ["bypass"]
-    if stable(normalized, handles=False) != stable(expected_nft(redirect_ports[0]), handles=False):
+    port = redirect_ports[0]
+    expected = ((expected_masked_nft(port, False), expected_masked_nft(port, True))
+                if masked_rules else (expected_nft(port),))
+    observed = stable(normalized, handles=False)
+    if not any(observed == stable(model, handles=False) for model in expected):
         fail("sing-box nft resource closure is unverified")
-    return redirect_ports[0]
+    return port
 
 
 def tun_linklocal(item):
@@ -583,7 +747,6 @@ def tun_linklocal(item):
 def owned_resources(before, after):
     validate_snapshot(before)
     validate_snapshot(after)
-    validate_conflicts(before)
     if after["netns"] != before["netns"] or after["boot_id"] != before["boot_id"]:
         fail("TUN network namespace changed during bind")
     if len(added(before, after, "links")) != 1:
@@ -634,8 +797,15 @@ def owned_resources(before, after):
         {"nop": None, "priority": 9002, "src": "all"},
         {"fwmark": "0x2024", "not": None, "priority": 32768, "src": "all", "table": FIXED_TABLE},
     ]
-    if multiset(rules4) != multiset(expected_rules) or added(before, after, "rules6"):
+    # 新版 sing-box 同时为两条旁路规则设置掩码，仍要求整套规则精确匹配。
+    masked_rules = [{**rule, "fwmask": hex(OUTPUT_MARK_MASK)} if rule["priority"] in {9000, 32768} else rule
+                    for rule in expected_rules]
+    observed_rules = multiset(rules4)
+    uses_mask = observed_rules == multiset(masked_rules)
+    if (not uses_mask and observed_rules != multiset(expected_rules)) or added(before, after, "rules6"):
         fail("TUN policy rule closure is unverified")
+    # 按实际布局核验已绑定资源，兼容仍在运行的旧核心。
+    validate_conflicts(before, legacy_marks=not uses_mask, audit_existing=True)
     if any(table_value(route.get("table", "254")) == dynamic_table
            for key in ("routes4", "routes6") for route in before[key]):
         fail("TUN dynamic route table collides with baseline")
@@ -668,7 +838,7 @@ def owned_resources(before, after):
             {**common, "dst": route.get("dst"), "metric": 0, "table": "255", "type": "2"},
         ] or not (route["dst"] in {"fe80::/64", "ff00::/8"} or tun_linklocal(route)):
             fail("unverified TUN IPv6 local route")
-    port = validate_nft(before, after)
+    port = validate_nft(before, after, uses_mask)
     return {"ifindex": tun_links[0]["ifindex"], "route_table": dynamic_table,
             "redirect_port": port, "snapshot": after}
 
@@ -713,23 +883,25 @@ def load_active(cid=None, started_at=None):
     return state
 
 
-def preflight():
+def preflight(*, legacy_marks=False):
     state = read_state()
     current = snapshot()
     if state is None:
-        validate_conflicts(current)
+        validate_conflicts(current, legacy_marks=legacy_marks)
         return
     if state["phase"] != "active":
         fail("unfinished TUN intent requires abort")
     owned_resources(state["before"], current)
     compare_active(state["owned"], current)
+    # 旧核心清理后将恢复这个基线，候选预检须与新实例 capture 使用相同的冲突规则。
+    validate_conflicts(state["before"], legacy_marks=legacy_marks)
 
 
-def capture():
+def capture(*, legacy_marks=False):
     if read_state() is not None:
         fail("TUN ownership state already exists")
     current = snapshot()
-    validate_conflicts(current)
+    validate_conflicts(current, legacy_marks=legacy_marks)
     token = secrets.token_hex(16)
     write_state({
         "schema_version": 1, "token": token, "phase": "intent",
@@ -777,7 +949,7 @@ def abort(token):
 
 
 def usage():
-    raise ValueError("usage: tun-resources preflight|capture|bind|audit|clean|abort")
+    raise ValueError("usage: tun-resources preflight [--masked]|capture|bind|audit|clean|abort")
 
 
 def main(argv):
@@ -787,10 +959,13 @@ def main(argv):
     operation = argv[0]
     lock()
     try:
+        legacy_marks = os.environ.get("PADM_TUN_LEGACY_MARKS") == "1"
         if operation == "preflight" and len(argv) == 1:
+            preflight(legacy_marks=legacy_marks)
+        elif operation == "preflight" and argv[1:] == ["--masked"]:
             preflight()
         elif operation == "capture" and len(argv) == 1:
-            capture()
+            capture(legacy_marks=legacy_marks)
         elif operation == "bind" and len(argv) == 4:
             bind(argv[1], argv[2], argv[3])
         elif operation == "audit" and len(argv) == 3:

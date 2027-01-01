@@ -29,6 +29,48 @@ readonly PADM_DOCKER_CONTAINER_GID=10001
 readonly PADM_DOCKER_SUBSCRIPTION_PORT=8081
 readonly PADM_DOCKER_REGION_DEFAULT_DOMAINS='["domain:dl.google.com","domain:apple.com","domain:bing.com","domain:microsoft.com","domain:gstatic.com","domain:xn--ngstr-lra8j.com","domain:googleapis.com","domain:googleapis.cn"]'
 
+readonly PADM_DOCKER_XRAY_SOCKS5_JQ='
+  def xray_socks5($socks):
+    {protocol:"socks", tag:"padm-socks5", settings:{
+      address:$socks.server, port:$socks.port, user:$socks.username, pass:$socks.password}};
+  def normalize_xray_socks5($socks):
+    if $socks == null or (.outbounds | type) != "array" then .
+    else
+      {protocol:"socks", tag:"padm-socks5", settings:{servers:[{
+        address:$socks.server, port:$socks.port,
+        users:[{user:$socks.username, pass:$socks.password}]}]}} as $legacy |
+      if [.outbounds[] | objects | select(.tag == $legacy.tag)] == [$legacy] then
+        .outbounds |= map(if . == $legacy then xray_socks5($socks) else . end)
+      else . end
+    end;
+'
+
+readonly PADM_DOCKER_SING_BOX_COMPAT_JQ='
+  def sing_box_warp($warp; $modern):
+    {type:"wireguard", tag:"padm-warp", system:false, mtu:1280,
+      address:[if $warp.family == "ipv4" then "172.16.0.2/32" else $warp.ipv6_address + "/128" end],
+      private_key:$warp.private_key,
+      peers:[{address:"162.159.192.1", port:2408, public_key:$warp.peer_public_key, reserved:$warp.reserved} +
+        (if $modern then {} else {allowed_ips:["0.0.0.0/0", "::/0"]} end)]};
+  def sing_box_tun($settings; $modern):
+    {type:"tun", tag:"tun-in", interface_name:$settings.interface, address:[$settings.address],
+      dns_mode:"disabled", auto_route:true, auto_redirect:true, strict_route:true} +
+      (if $modern then {} else {stack:"system"} end);
+  def replace_managed($before; $after):
+    if type == "array" and ([.[] | objects | select(.tag == $before.tag)] == [$before]) then
+      map(if . == $before then $after else . end)
+    else . end;
+  def normalize_sing_box($spec; $tun; $warp):
+    (if $spec.routing.warp != null and has("endpoints") then
+      .endpoints |= replace_managed(sing_box_warp($spec.routing.warp; ($warp | not));
+        sing_box_warp($spec.routing.warp; $warp))
+    else . end) |
+    [$spec.host_integrations[]? | select(.type == "tun") | .settings] as $settings |
+    if ($settings | length) == 1 and has("inbounds") then
+      .inbounds |= replace_managed(sing_box_tun($settings[0]; ($tun | not)); sing_box_tun($settings[0]; $tun))
+    else . end;
+'
+
 DOCKER_SPEC_VALIDATED_JSON=
 DOCKER_SPEC_VALIDATED_MATRIX=
 DOCKER_SPEC_VALIDATED_FLAGS=
@@ -1643,11 +1685,15 @@ dockerEditBaselineValidate() {
                 [[ -f "${root}/${directory}/${token}" ]] &&
                     jq -e -n --arg alpn "${alpnListener}" --arg directory "${directory}" \
                         --arg integrations "${integrationTypes}" \
+                        --slurpfile spec "${specFile}" \
                         --slurpfile expected "${baseline}/${directory}/${token}" \
                         --slurpfile actual "${root}/${directory}/${token}" \
-                        '
+                        "${PADM_DOCKER_XRAY_SOCKS5_JQ}${PADM_DOCKER_SING_BOX_COMPAT_JQ}"'
                           # ALPN 专项仅忽略选中入站字段，完整账号输入与运行配置都要核对。
                           def comparable:
+                            if $directory == "config/xray" then
+                              normalize_xray_socks5($spec[0].routing.socks5)
+                            else normalize_sing_box($spec[0]; false; false) end |
                             if $alpn != "" and $directory == "config/xray" then
                               .inbounds |= map(if .tag == $alpn then
                                 del(.streamSettings.tlsSettings.alpn) else . end)
@@ -2601,9 +2647,17 @@ EOF
     : >"${candidate}/logs/nginx/access.log"
 }
 
+dockerXrayManagedConfigMatches() {
+    jq -en --slurpfile spec "$1" --slurpfile want "$2" --slurpfile have "$3" \
+      "${PADM_DOCKER_XRAY_SOCKS5_JQ}"'
+        $want == ($have | map(normalize_xray_socks5($spec[0].routing.socks5)))
+      ' >/dev/null
+}
+
 dockerGenerateXrayConfig() {
     local specFile=$1 target=$2
-    jq -n --slurpfile request "${specFile}" --argjson region_defaults "${PADM_DOCKER_REGION_DEFAULT_DOMAINS}" '
+    jq -n --slurpfile request "${specFile}" --argjson region_defaults "${PADM_DOCKER_REGION_DEFAULT_DOMAINS}" \
+      "${PADM_DOCKER_XRAY_SOCKS5_JQ}"'
       # 区域预设只在生成时展开，关闭不会删除用户手工配置的相同规则。
       ($request[0] | if .routing.region != null then
         .routing.region as $region |
@@ -2768,14 +2822,7 @@ dockerGenerateXrayConfig() {
           (if $ipv6_global then $ipv6_outbound else empty end),
           (if $warp_global then $warp_outbound else empty end),
           (if $selective then $direct else empty end),
-          (if $r.routing.socks5 != null then {
-            protocol: "socks", tag: "padm-socks5",
-            settings: {servers: [{
-              address: $r.routing.socks5.server,
-              port: $r.routing.socks5.port,
-              users: [{user: $r.routing.socks5.username, pass: $r.routing.socks5.password}]
-            }]}
-          } else empty end),
+          (if $r.routing.socks5 != null then xray_socks5($r.routing.socks5) else empty end),
           (if $selective then empty else $direct end),
           (if $ipv6 and ($ipv6_global | not) then $ipv6_outbound else empty end),
           (if $warp and ($warp_global | not) then $warp_outbound else empty end),
@@ -2849,9 +2896,50 @@ dockerGenerateXrayConfig() {
     ' >"${target}"
 }
 
+dockerSingBoxCompatVersion() {
+    local reference version
+    reference=$(jq -r '
+      if ([.core.type, .core.secondary_type] | index("sing-box")) != null and
+        (.routing.warp != null or any(.host_integrations[]?; .type == "tun"))
+      then .images["sing-box"] // empty else empty end
+    ' "$1") || return 1
+    [[ "${reference}" =~ @sha256:[a-f0-9]{64}$ ]] || return 0
+    version=$(docker image inspect --format '{{index .Config.Labels "io.padm.upstream.version"}}' "${reference}" 2>/dev/null) ||
+        return 0
+    printf '%s\n' "${version}"
+}
+
+dockerSingBoxCompatFlags() {
+    local version=${1#v} tun=false warp=false major minor patch stage serial
+    if [[ "${version}" =~ ^(.+)-padm\.[0-9]+$ ]]; then
+        version=${BASH_REMATCH[1]}
+    fi
+    [[ "${version}" =~ ^(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})\.(0|[1-9][0-9]{0,5})(-(alpha|beta|rc)\.(0|[1-9][0-9]{0,5}))?$ ]] ||
+        return 1
+    major=${BASH_REMATCH[1]} minor=${BASH_REMATCH[2]} patch=${BASH_REMATCH[3]}
+    stage=${BASH_REMATCH[5]} serial=${BASH_REMATCH[6]:-0}
+    if ((major > 1 || (major == 1 && (minor > 15 || (minor == 15 && patch > 0))))) ||
+        [[ "${major}.${minor}.${patch}" == 1.15.0 && ( -z "${stage}" || "${stage}" == rc ) ]]; then
+        tun=true warp=true
+    elif [[ "${major}.${minor}.${patch}" == 1.15.0 ]]; then
+        if [[ "${stage}" == beta ]]; then
+            tun=true
+            if ((serial >= 5)); then warp=true; fi
+        elif ((serial >= 3)); then
+            tun=true
+        fi
+    fi
+    printf '{"tun":%s,"warp":%s}\n' "${tun}" "${warp}"
+}
+
 dockerGenerateSingBoxConfig() {
-    local specFile=$1 target=$2
-    jq -n --slurpfile request "${specFile}" --argjson region_defaults "${PADM_DOCKER_REGION_DEFAULT_DOMAINS}" '
+    local specFile=$1 target=$2 version=${3-} compat
+    if [[ "$#" -lt 3 ]]; then
+        version=$(dockerSingBoxCompatVersion "${specFile}") || return 1
+    fi
+    compat=$(dockerSingBoxCompatFlags "${version}") || compat='{"tun":false,"warp":false}'
+    jq -n --slurpfile request "${specFile}" --argjson region_defaults "${PADM_DOCKER_REGION_DEFAULT_DOMAINS}" \
+      --argjson compat "${compat}" "${PADM_DOCKER_SING_BOX_COMPAT_JQ}"'
       def domain_matches($rules):
         {
           domain: [$rules[] | select(startswith("full:")) | ltrimstr("full:")],
@@ -3061,17 +3149,8 @@ dockerGenerateSingBoxConfig() {
           } + (if .id == 26 then {transport: {type: "grpc", service_name: .grpc.service_name}} else {} end) end
         ] + [
           $r.host_integrations[] |
-          if .type == "tun" then {
-            type: "tun",
-            tag: "tun-in",
-            interface_name: .settings.interface,
-            address: [.settings.address],
-            dns_mode: "disabled",
-            auto_route: true,
-            auto_redirect: true,
-            strict_route: true,
-            stack: "system"
-          } elif .type == "tproxy" or .type == "redirect" then {
+          if .type == "tun" then sing_box_tun(.settings; $compat.tun)
+          elif .type == "tproxy" or .type == "redirect" then {
             type: .type,
             tag: (.type + "-in"),
             listen: (if (.settings.family // "ipv4") == "ipv4" then "0.0.0.0" else "::" end),
@@ -3163,13 +3242,7 @@ dockerGenerateSingBoxConfig() {
                 }] else [] end)}
           else {} end)
       } + (if $warp then {
-        endpoints: [{type: "wireguard", tag: "padm-warp", system: false, mtu: 1280,
-          address: [(if $r.routing.warp.family == "ipv4" then "172.16.0.2/32"
-            else $r.routing.warp.ipv6_address + "/128" end)],
-          private_key: $r.routing.warp.private_key,
-          peers: [{address: "162.159.192.1", port: 2408,
-            public_key: $r.routing.warp.peer_public_key, reserved: $r.routing.warp.reserved,
-            allowed_ips: ["0.0.0.0/0", "::/0"]}]}]
+        endpoints: [sing_box_warp($r.routing.warp; $compat.warp)]
       } else {} end) + (if $dns_enabled then {
         dns: ({servers: [{type: "local", tag: "padm-local"},
           (if $r.routing.hosts != null then
@@ -5112,7 +5185,7 @@ dockerPortHoppingTargetFileSnapshot() {
 
 dockerPortHoppingTargetInspect() (
     local mode=${1:-} listener=${2:-} ipv4=${3:-} ipv6=${4:-} stage=${5:-} root spec entry domain before after
-    local baseline state rendered count expectedCompose expectedEnv image ids container imageInfo
+    local baseline actualBase state rendered count expectedCompose expectedEnv image ids container imageInfo
     local networks networkInfo hostAddresses fixed previous= round sourcePath startedAt=
     local checkpoint=arguments
     local -a networkIds=()
@@ -5162,17 +5235,22 @@ dockerPortHoppingTargetInspect() (
         sourcePath=${sourcePath/'${PADM_DOCKER_ROOT}'/${root}}
         dockerTrafficSafePath "${root}" "${sourcePath}" && [[ -d "${sourcePath}" ]] || return 1
     done < <(jq -r '.services["sing-box"].volumes[].source' "${root}/compose.json")
+    actualBase=$(cat -- "${root}/config/sing-box/users.base") || return 1
     if [[ "${mode}" == start-after ]]; then
         baseline=$(cat -- "${stage}/users.base.expected") &&
             rendered=$(cat -- "${stage}/config.safe.expected") || return 1
     else
         baseline=$(dockerGenerateSingBoxConfig "${spec}" /dev/stdout) &&
             state=$(dockerTrafficReadState) &&
-            rendered=$(dockerTrafficRender sing-box "${root}/config/sing-box/users.base" "${state}") || return 1
+            rendered=$(dockerTrafficRender sing-box /dev/stdin "${state}" <<<"${actualBase}") || return 1
     fi
-    jq -es --slurpfile expected <(printf '%s\n' "${baseline}") \
-            'length == 1 and ($expected | length) == 1 and .[0] == $expected[0]' \
-            "${root}/config/sing-box/users.base" >/dev/null &&
+    jq -es --slurpfile expected <(printf '%s\n' "${baseline}") --slurpfile spec "${spec}" --arg mode "${mode}" \
+            "${PADM_DOCKER_SING_BOX_COMPAT_JQ}"'
+              def comparable:
+                if $mode == "start-after" then . else normalize_sing_box($spec[0]; false; false) end;
+              length == 1 and ($expected | length) == 1 and
+                (.[0] | comparable) == ($expected[0] | comparable)
+            ' <<<"${actualBase}" >/dev/null &&
         jq -es --slurpfile expected <(printf '%s\n' "${rendered}") \
             'length == 1 and ($expected | length) == 1 and .[0] == $expected[0]' \
             "${root}/config/sing-box/config.json" >/dev/null || return 1
@@ -5321,7 +5399,7 @@ PY
     [[ "${after}" == "${before}" ]] || return 1
     if [[ "${mode}" == start-before ]]; then
         checkpoint=materials
-        printf '%s\n' "${baseline}" >"${stage}/users.base.expected" &&
+        printf '%s\n' "${actualBase}" >"${stage}/users.base.expected" &&
             printf '%s\n' "${state}" >"${stage}/state.initial.json" &&
             printf '%s\n' "${rendered}" >"${stage}/config.initial.expected" || {
                 dockerError '启动事务初始材料写入失败'
@@ -6432,9 +6510,31 @@ dockerTunTransitionPrepare() {
     docker rm "${cid}" >/dev/null
 }
 
+dockerTunMarkLayout() {
+    local version
+    version=$(dockerSingBoxCompatVersion "$1") || return 1
+    # 1.14.5/6 使用 0x2027；1.14.7 起的受支持布局使用 0x2025。
+    version=${version#v}
+    case "${version%-padm.*}" in
+    1.14.[2-4]) printf '%s\n' legacy ;;
+    1.14.[56])
+        [[ "${2:-}" != cleanup ]] || { printf '%s\n' unknown; return; }
+        dockerError 'sing-box 1.14.5/1.14.6 的 TUN 标记布局尚未验证，拒绝启动目标'
+        return 1 ;;
+    1.14.[7-9]|1.14.1[0-2]|1.15.0-beta.7) printf '%s\n' masked ;;
+    *)
+        if [[ -z "${version}" && "${2:-}" == restore ]]; then
+            dockerError '无法从本地 sing-box 目标镜像确认 TUN 布局，按严格掩码规则预检'
+        fi
+        printf '%s\n' unknown ;;
+    esac
+}
+
 dockerTunStartPrepare() {
-    local token ids
+    local root token ids layout
+    local -a layoutArgs=()
     DOCKER_TUN_START_TOKEN=
+    root=$(dockerInstallRoot) || return 1
     dockerTunConfigurationCheck || return 1
     ids=$(docker ps -aq --filter "label=com.docker.compose.project=${PADM_DOCKER_PROJECT}" \
         --filter label=com.docker.compose.service=sing-box \
@@ -6443,7 +6543,11 @@ dockerTunStartPrepare() {
         dockerError 'TUN 启动前仍有核心容器，未覆盖归属证据'
         return 1
     }
-    token=$(dockerComposeExecute run --rm --no-deps net-tun-check tun-resources capture) &&
+    layout=$(dockerTunMarkLayout "${root}/config/spec.json") || return 1
+    if [[ "${layout}" == legacy ]]; then
+        layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
+    fi
+    token=$(dockerComposeExecute run --rm --no-deps "${layoutArgs[@]}" net-tun-check tun-resources capture) &&
         [[ "${token}" =~ ^[a-f0-9]{32}$ ]] || return 1
     DOCKER_TUN_START_TOKEN=${token}
 }
@@ -6469,25 +6573,40 @@ dockerTunStartVerify() {
 }
 
 dockerTunStartAbort() {
-    local ids
+    local ids cid started
     [[ -n "${DOCKER_TUN_START_TOKEN:-}" ]] || return 0
     ids=$(docker ps -aq --filter "label=com.docker.compose.project=${PADM_DOCKER_PROJECT}" \
         --filter label=com.docker.compose.service=sing-box \
         --filter label=com.docker.compose.oneoff=False) || return 1
-    [[ -z "${ids}" ]] || {
-        dockerError '本次 TUN 启动仍有核心容器，保留 intent 与现场'
-        return 1
-    }
-    [[ "${DOCKER_TUN_START_TOKEN}" =~ ^[a-f0-9]{32}$ ]] &&
+    [[ "${DOCKER_TUN_START_TOKEN}" =~ ^[a-f0-9]{32}$ ]] || return 1
+    if [[ -n "${ids}" ]]; then
+        [[ "${1:-}" == exited && "${ids}" =~ ^[a-f0-9]{12,64}$ ]] &&
+            started=$(docker container inspect --format '{{.State.StartedAt}}' "${ids}") &&
+            cid=$(dockerTunContainer exited metadata) && [[ "${cid}" == "${ids}"* ]] &&
+            dockerTunStartAbortExited "${cid}" "${started}" || {
+            dockerError 'TUN 启动失败后无法安全回收剩余容器，保留现场'
+            return 1
+        }
+    else
         dockerComposeExecute run --rm --no-deps net-tun-check \
             tun-resources abort "${DOCKER_TUN_START_TOKEN}" >/dev/null || return 1
+    fi
     DOCKER_TUN_START_TOKEN=
+}
+
+dockerTunStartAbortExited() {
+    local cid=$1 started=$2
+    [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] &&
+        dockerComposeExecute run --rm --no-deps net-tun-check \
+            tun-resources abort "${DOCKER_TUN_START_TOKEN}" >/dev/null &&
+        docker rm "${cid}" >/dev/null
 }
 
 dockerTunDisablePrepare() {
     local nextSpec=$1 restoreMode=${2:-normal} root path enabled=false deployed=false composed=false
-    local ids before mode cid started after
-    case "${restoreMode}" in normal|restore) ;; *) return 1 ;; esac
+    local ids before mode cid started after targetLayout=${3:-} intentAborted=false
+    local -a layoutArgs=() preflightArgs=()
+    case "${restoreMode}" in normal|restart|restore) ;; *) return 1 ;; esac
     jq -e 'type == "object" and (.host_integrations | type == "array")' "${nextSpec}" >/dev/null || return 1
     root=$(dockerInstallRoot) || return 1
     for path in config/spec.json deployment.json compose.json data/net/transparent/tun.state; do
@@ -6528,15 +6647,34 @@ dockerTunDisablePrepare() {
         return 0
     fi
     dockerTunConfigurationCheck || return 1
+    if [[ -z "${targetLayout}" && "${restoreMode}" != normal ]] &&
+        jq -e 'any(.host_integrations[]; .type == "tun")' "${nextSpec}" >/dev/null; then
+        targetLayout=$(dockerTunMarkLayout "${nextSpec}" "${restoreMode}") || return "${PADM_DOCKER_RC_STATE}"
+    fi
+    if [[ "${targetLayout}" == legacy ]]; then
+        layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
+    elif [[ "${targetLayout}" == unknown ||
+        ( "${targetLayout}" == masked && "$(dockerTunMarkLayout "${root}/config/spec.json" cleanup)" != masked ) ]]; then
+        # 已审计的同布局核心继续兼容旧 helper。切换到掩码时必须明确使用新检查。
+        preflightArgs=(--masked)
+    fi
     ids=$(docker ps -aq --filter "label=com.docker.compose.project=${PADM_DOCKER_PROJECT}" \
         --filter label=com.docker.compose.service=sing-box \
         --filter label=com.docker.compose.oneoff=False) || return 1
     if [[ -z "${ids}" ]]; then
         if [[ -e "${root}/data/net/transparent/tun.state" ]]; then
             [[ -n "${DOCKER_TUN_START_TOKEN:-}" ]] && dockerTunStartAbort || return 1
+            intentAborted=true
         fi
-        dockerComposeExecute run --rm --no-deps net-tun-check tun-resources preflight >/dev/null
-        return
+        if [[ -z "${targetLayout}" && "$(dockerTunMarkLayout "${root}/config/spec.json" cleanup)" == legacy ]]; then
+            layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
+        fi
+        if dockerComposeExecute run --rm --no-deps "${layoutArgs[@]}" net-tun-check \
+            tun-resources preflight "${preflightArgs[@]}" >/dev/null; then
+            return 0
+        fi
+        [[ "${restoreMode}" != restore || "${intentAborted}" == true ]] || return "${PADM_DOCKER_RC_STATE}"
+        return 1
     fi
     [[ "${ids}" =~ ^[a-f0-9]{12,64}$ ]] || return 1
     before=$(docker container inspect "${ids}") || return 1
@@ -6546,17 +6684,19 @@ dockerTunDisablePrepare() {
       else error("nonunique container") end' <<<"${before}") || return 1
     started=$(jq -er '.[0].State.StartedAt' <<<"${before}") || return 1
     if [[ "${mode}" == running ]]; then
-        cid=$(dockerTunContainer running) && [[ "${cid}" == "${ids}"* ]] &&
-            [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] || return 1
+        cid=$(dockerTunContainer running) && [[ "${cid}" == "${ids}"* ]] || return 1
+        # 重启和恢复继续启用 TUN 时，停服前核验目标核心能否使用清理后的基线。
+        if [[ -n "${targetLayout}" ]]; then
+            dockerComposeExecute run --rm --no-deps "${layoutArgs[@]}" net-tun-check \
+                tun-resources preflight "${preflightArgs[@]}" >/dev/null || return "${PADM_DOCKER_RC_STATE}"
+        fi
+        [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] || return 1
         # 资源证明仍有效时仅停止该 CID；漂移或异常退出不借恢复清除现场。
         docker stop "${cid}" >/dev/null || return 1
     else
         cid=$(dockerTunContainer exited metadata) && [[ "${cid}" == "${ids}"* ]] || return 1
         if [[ "${restoreMode}" == restore && -n "${DOCKER_TUN_START_TOKEN:-}" ]]; then
-            [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] &&
-                dockerComposeExecute run --rm --no-deps net-tun-check \
-                    tun-resources abort "${DOCKER_TUN_START_TOKEN}" >/dev/null &&
-                docker rm "${cid}" >/dev/null || return 1
+            dockerTunStartAbortExited "${cid}" "${started}" || return 1
             DOCKER_TUN_START_TOKEN=
             return 0
         fi
@@ -6896,13 +7036,19 @@ dockerValidateHostIntegrations() {
         }
     fi
     if [[ ",${integrationTypes}," == *,tun,* ]]; then
-        local -a ownershipMount=()
+        local -a ownershipMount=() layoutArgs=() preflightArgs=()
+        local tunLayout currentTunLayout
         root=$(dockerInstallRoot) || return 1
+        tunLayout=$(dockerTunMarkLayout "${specFile}") || return 1
         if dockerCurrentOwnsHostIntegration tun; then
             dockerTunConfigurationCheck || return 1
             if [[ -e "${root}/data/net/transparent/tun.state" ||
                 -L "${root}/data/net/transparent/tun.state" ]]; then
                 dockerTunContainer running >/dev/null || return 1
+                currentTunLayout=$(dockerTunMarkLayout "${root}/config/spec.json" cleanup) || return 1
+                if [[ "${tunLayout}" == unknown || ( "${tunLayout}" == masked && "${currentTunLayout}" != masked ) ]]; then
+                    preflightArgs=(--masked)
+                fi
             fi
         fi
         if [[ -e "${root}/data/net/transparent/tun.state" ||
@@ -6913,8 +7059,11 @@ dockerValidateHostIntegrations() {
             # 归属证明留在在线目录；候选只读审计，不能复制 state 接管旧实例。
             ownershipMount=(--volume "${root}/data/net/transparent:/var/lib/padm/net:ro")
         fi
-        dockerCandidateCompose "${candidate}" run --rm --no-deps "${ownershipMount[@]}" net-tun-check \
-            tun-resources preflight >/dev/null || {
+        if [[ "${tunLayout}" == legacy ]]; then
+            layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
+        fi
+        dockerCandidateCompose "${candidate}" run --rm --no-deps "${ownershipMount[@]}" "${layoutArgs[@]}" net-tun-check \
+            tun-resources preflight "${preflightArgs[@]}" >/dev/null || {
             dockerError 'TUN 设备、内核资源或当前归属前置检查失败'
             return 1
         }
@@ -7346,6 +7495,45 @@ dockerUpdateRenderImagesEnv() {
     ' "${source}" >"${target}"
 }
 
+dockerUpdateMigrateCoreConfig() {
+    local candidate=$1 core=$2 filter=$3 path temporary unchanged
+    shift 3
+    for path in "${candidate}/config/${core}/"{users.base,config.json}; do
+        dockerTrafficSafePath "${candidate}" "${path}" || return 1
+        [[ -e "${path}" ]] || continue
+        [[ -f "${path}" ]] || return 1
+        temporary=$(mktemp "${candidate}/.core-migrate.XXXXXX") || return 1
+        jq -es --slurpfile spec "${candidate}/config/spec.json" "$@" \
+          "${PADM_DOCKER_XRAY_SOCKS5_JQ}${PADM_DOCKER_SING_BOX_COMPAT_JQ}"'
+          if length != 1 or (.[0] | type) != "object" then error("无效的核心配置") else .[0] end |
+        '"${filter}" "${path}" >"${temporary}" || return 1
+        # 保留未变更的文件，候选目录会统一设定权限。
+        unchanged=$(jq -n --slurpfile old "${path}" --slurpfile new "${temporary}" '$old == $new') || return 1
+        if [[ "${unchanged}" == true ]]; then
+            rm -- "${temporary}" || return 1
+        else
+            mv -- "${temporary}" "${path}" || return 1
+        fi
+    done
+}
+
+dockerUpdateMigrateXraySocks5() {
+    local candidate=$1 wanted
+    wanted=$(jq -r '(.routing.socks5 != null) and
+      (.core.type == "xray" or .core.secondary_type == "xray")' "${candidate}/config/spec.json") || return 1
+    [[ "${wanted}" == true ]] || return 0
+    dockerUpdateMigrateCoreConfig "${candidate}" xray 'normalize_xray_socks5($spec[0].routing.socks5)'
+}
+
+dockerUpdateMigrateSingBox() {
+    local candidate=$1 version compat
+    version=$(dockerSingBoxCompatVersion "${candidate}/config/spec.json") || return 1
+    # 无法确认目标版本时保留候选原样，交由目标核心校验。
+    compat=$(dockerSingBoxCompatFlags "${version}") || return 0
+    dockerUpdateMigrateCoreConfig "${candidate}" sing-box \
+        'normalize_sing_box($spec[0]; $compat.tun; $compat.warp)' --argjson compat "${compat}"
+}
+
 dockerCreateUpdateCandidate() {
     local root candidate relative source target version manifestSha previous expected
     root=$(dockerInstallRoot) || return 1
@@ -7454,6 +7642,8 @@ dockerCreateUpdateCandidate() {
             dockerControlStateCheck "${candidate}" || return 1
         dockerControlPrepareCandidate "${candidate}/config/spec.json" "${candidate}" \
             "${root}/config/spec.json" || return 1
+        dockerUpdateMigrateXraySocks5 "${candidate}" &&
+            dockerUpdateMigrateSingBox "${candidate}" || return 1
         if jq -e '.tls.http01 == true' "${candidate}/config/spec.json" >/dev/null; then
             dockerAcmeWebrootTreeValidate "${root}" "${root}/data/acme-webroot" &&
                 mkdir -p -- "${candidate}/data/acme-webroot" || return 1
@@ -7897,6 +8087,7 @@ dockerRestoreConfiguration() {
             legacyCompose=1
         fi
         if jq -e 'any(.host_integrations[]; .type == "tun")' "${backup}/config/spec.json" >/dev/null; then
+            tunTargetLayout=$(dockerTunMarkLayout "${backup}/config/spec.json" restore) || return "${PADM_DOCKER_RC_STATE}"
             cmp -s -- "${backup}/compose.json" <(printf '%s\n' "${expectedCompose}") || {
                 dockerError 'TUN 恢复编排不受管，尚未停止或修改服务'
                 return 1
@@ -7921,7 +8112,7 @@ dockerRestoreConfiguration() {
     dockerRealityStreamDeploymentCheck "${backup}/config/spec.json" || return 1
     if [[ -f "${backup}/config/spec.json" ]]; then
         dockerTProxyDisablePrepare "${backup}/config/spec.json" restore || return 1
-        dockerTunDisablePrepare "${backup}/config/spec.json" restore || return 1
+        dockerTunDisablePrepare "${backup}/config/spec.json" restore "${tunTargetLayout}" || return "$?"
         dockerFail2banDisablePrepare "${backup}/config/spec.json" restore || return 1
         dockerControlFail2banDisablePrepare "${backup}/config/spec.json" restore || return 1
         dockerSshFail2banDisablePrepare "${backup}/config/spec.json" restore || return 1
@@ -8201,6 +8392,39 @@ dockerRealityStreamTransitionPrepare() {
     dockerRealityStreamHostProbe "${sourceSpec}" ports
 }
 
+dockerClientEditXrayMatches() (
+    local spec=$1 expected=$2 actual=$3 path name
+    diff -qr -- "${expected}" "${actual}" >/dev/null && return 0
+    [[ -d "${expected}" && ! -L "${expected}" && -d "${actual}" && ! -L "${actual}" ]] || return 1
+    shopt -s dotglob nullglob
+    for path in "${actual}"/*; do
+        name=${path##*/}
+        [[ -e "${expected}/${name}" || -L "${expected}/${name}" ]] || return 1
+    done
+    for path in "${expected}"/*; do
+        name=${path##*/}
+        case "${name}" in
+        config.json|users.base)
+            # 仅比较受管旧 SOCKS5 的等价字段，保留在线配置的原始文件。
+            [[ -f "${path}" && ! -L "${path}" &&
+                -f "${actual}/${name}" && ! -L "${actual}/${name}" ]] || return 1
+            cmp -s -- "${path}" "${actual}/${name}" ||
+                dockerXrayManagedConfigMatches "${spec}" "${path}" "${actual}/${name}" || return 1
+            ;;
+        *)
+            [[ ! -L "${path}" && ! -L "${actual}/${name}" ]] || return 1
+            if [[ -d "${path}" && -d "${actual}/${name}" ]]; then
+                diff -qr --no-dereference -- "${path}" "${actual}/${name}" >/dev/null || return 1
+            else
+                [[ -f "${path}" && -f "${actual}/${name}" ]] &&
+                    cmp -s -- "${path}" "${actual}/${name}" || return 1
+            fi
+            ;;
+        esac
+    done
+    return 0
+)
+
 dockerClientEditMatches() {
     local root=$1 candidate=$2 directory groups
     # 只接受订阅字段的差异。流量采集可能改变可用账号，仍要比较最终渲染的运行文件。
@@ -8214,7 +8438,9 @@ dockerClientEditMatches() {
         cmp -s -- "${root}/images.env" "${candidate}/images.runtime.env" &&
         jq -es 'length == 2 and (map(del(.previous_manifest_sha256)) | .[0] == .[1])' \
             "${root}/deployment.json" "${candidate}/deployment.json" >/dev/null || return 1
-    for directory in config/{xray,sing-box,nginx,net,control} secrets/tls data/{static,acme}; do
+    dockerClientEditXrayMatches "${candidate}/config/spec.json" \
+        "${candidate}/config/xray" "${root}/config/xray" || return 1
+    for directory in config/{sing-box,nginx,net,control} secrets/tls data/{static,acme}; do
         diff -qr -- "${root}/${directory}" "${candidate}/${directory}" >/dev/null || return 1
     done
     groups=$(dockerSubscriptionReadState) &&

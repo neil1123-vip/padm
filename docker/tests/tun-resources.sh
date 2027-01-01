@@ -76,6 +76,42 @@ assert {key: owned[key] for key in ("ifindex", "route_table", "redirect_port")} 
 tun.compare_active(owned, active)
 tun.compare_clean(before, before)
 
+# 新版掩码必须同时出现在两条规则，已有归属不能在运行时换用另一套。
+masked = copy.deepcopy(active)
+masked_indices = [i for i, rule in enumerate(masked["rules4"]) if rule["priority"] in {9000, 32768}]
+for index in masked_indices:
+    masked["rules4"][index]["fwmask"] = "0x2025"
+refused(lambda: tun.owned_resources(before, masked), "masked rules with legacy nft layout")
+for beta in (False, True):
+    masked["nft"] = copy.deepcopy(before["nft"])
+    for handle, item in enumerate(copy.deepcopy(tun.expected_masked_nft(33341, beta)), start=10):
+        next(iter(item.values()))["handle"] = handle
+        masked["nft"]["nftables"].append(item)
+    masked_owned = tun.owned_resources(before, masked)
+    tun.compare_active(masked_owned, masked)
+    refused(lambda: tun.compare_active(owned, masked), "active rule mask changed")
+    drift = copy.deepcopy(masked)
+    del drift["nft"]["nftables"][-1]
+    refused(lambda: tun.owned_resources(before, drift), "incomplete masked nft layout")
+    drift = copy.deepcopy(masked)
+    local_v6 = next(item["set"] for item in drift["nft"]["nftables"]
+                    if item.get("set", {}).get("name") == "inet6_local_address_set")
+    local_v6["elem"] = [{"range": ["fe80::1", "fe80::3"]}]
+    tun.owned_resources(before, drift)
+    tun.compare_active(masked_owned, drift)
+    local_v6["elem"] = ["192.0.2.1"]
+    refused(lambda: tun.owned_resources(before, drift), "IPv4 in IPv6 local set")
+for index in masked_indices:
+    drift = copy.deepcopy(masked)
+    del drift["rules4"][index]["fwmask"]
+    refused(lambda: tun.owned_resources(before, drift), "mixed rule masks")
+    drift["rules4"][index]["fwmask"] = "0x2024"
+    refused(lambda: tun.owned_resources(before, drift), "unexpected rule mask")
+for key in ("rules4", "rules6"):
+    drift = copy.deepcopy(masked)
+    drift[key].append({"priority": 30000, "src": "all", "table": "243"})
+    refused(lambda: tun.owned_resources(before, drift), f"additional {key} rule")
+
 # Debian 13 的 nft 1.1.3 将单个队列标志输出为字符串。
 scalar_queue = copy.deepcopy(active)
 queue_count = 0
@@ -323,10 +359,57 @@ for kind in ("handle", "expression", "foreign"):
     else:
         drift["nft"]["nftables"][0]["table"]["name"] = "replacement"
         refused(lambda: tun.owned_resources(before, drift), "changed foreign nft table")
-for mark in ("0x2023", 8227, "0x2000/0xff00"):
-    conflict = copy.deepcopy(before)
-    conflict["rules4"].append({"priority": 30222, "src": "all", "fwmark": mark, "table": "243"})
-    refused(lambda: tun.validate_conflicts(conflict), f"existing mark {mark}")
+# 分别覆盖 iproute2 JSON 的 fwmask 字段、组合写法，以及独立标记位的共存。
+for selector, accepted in [
+    ({"fwmark": "0x2023"}, False), ({"fwmark": 8227}, False),
+    ({"fwmark": "0x2000/0xff00"}, False),
+    ({"fwmark": "0x2034"}, False), ({"fwmark": "0x2034", "fwmask": "0xff"}, False),
+    ({"fwmark": "0x80000/0xff0000"}, True), ({"fwmark": 0x80000, "fwmask": 0xff0000}, True),
+    ({"fwmark": "0x2035"}, True), ({"fwmark": "0x2027"}, True),
+    ({"fwmark": "0x2035", "not": None}, False),
+]:
+    for family in ("rules4", "rules6"):
+        candidate = copy.deepcopy(before)
+        candidate[family].append({"priority": 30222, "src": "all", "table": "243", **selector})
+        if accepted:
+            tun.validate_conflicts(candidate)
+        else:
+            refused(lambda: tun.validate_conflicts(candidate), f"existing {family} mark {selector}")
+
+packet_mark, connection_mark = {"meta": {"key": "mark"}}, {"ct": {"key": "mark"}}
+for left, right, accepted in [
+    (packet_mark, 0x2034, False), (packet_mark, 0x2035, True), (packet_mark, 0x2027, True),
+    (connection_mark, 0x2027, False), (connection_mark, 0x2037, False),
+    ({"&": [packet_mark, 0xff]}, 0x34, False),
+    ({"&": [packet_mark, 0xff0000]}, 0x80000, True),
+    ({"&": [connection_mark, 0x2027]}, 0x2027, False),
+]:
+    candidate = copy.deepcopy(before)
+    candidate["nft"]["nftables"].append({"rule": {
+        "family": "inet", "table": "foreign", "chain": "forward",
+        "expr": [{"match": {"left": left, "op": "==", "right": right}}],
+    }})
+    if accepted:
+        tun.validate_conflicts(candidate)
+        candidate["nft"]["nftables"][-1]["rule"]["expr"][0]["match"]["op"] = "!="
+        refused(lambda: tun.validate_conflicts(candidate), "inverted nft mark")
+        refused(lambda: tun.validate_conflicts(candidate, legacy_marks=True), "inverted legacy nft mark on startup")
+    else:
+        refused(lambda: tun.validate_conflicts(candidate), f"existing nft mark {left}/{right}")
+conflict = copy.deepcopy(before)
+conflict["nft"]["nftables"].append({"rule": {
+    "family": "inet", "table": "foreign", "chain": "forward",
+    "expr": [{"mangle": {"key": connection_mark, "value": 0x2027}}],
+}})
+refused(lambda: tun.validate_conflicts(conflict), "external conntrack mark assignment")
+
+new_packet_rule = {"priority": 30222, "src": "all", "table": "243", "fwmark": "0x2034", "fwmask": "0xff"}
+legacy_before, legacy_current, masked_current = map(copy.deepcopy, (before, active, masked))
+for candidate in (legacy_before, legacy_current, masked_current):
+    candidate["rules4"].append(new_packet_rule)
+tun.owned_resources(legacy_before, legacy_current)
+refused(lambda: tun.owned_resources(legacy_before, masked_current), "masked layout cannot bind foreign mark")
+
 # NFQUEUE 在同一网络命名空间共享；只拒绝覆盖队列 100 或无法静态证明的选择器。
 for number, accepted in [
     (99, True), ({"range": [0, 99]}, True), ({"range": [101, 65535]}, True),
@@ -341,6 +424,7 @@ for number, accepted in [
         tun.validate_conflicts(conflict)
     else:
         refused(lambda: tun.validate_conflicts(conflict), f"external NFQUEUE {number}")
+        refused(lambda: tun.validate_conflicts(conflict, legacy_marks=True), f"external legacy NFQUEUE {number}")
 conflict = copy.deepcopy(before)
 conflict["links"].append(copy.deepcopy(active["links"][-1]))
 refused(lambda: tun.validate_conflicts(conflict), "existing interface name")
@@ -354,6 +438,11 @@ with tempfile.TemporaryDirectory(prefix="padm-tun-contract.", dir="/var/lib") as
     tun.snapshot = lambda: copy.deepcopy(current)
     tun.lock()
     try:
+        current["rules4"].append(new_packet_rule)
+        refused(tun.preflight, "preflight with conflicting packet mark")
+        refused(tun.capture, "capture with conflicting packet mark")
+        assert not os.path.exists(tun.STATE_PATH)
+        current = copy.deepcopy(before)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             tun.capture()
@@ -364,7 +453,9 @@ with tempfile.TemporaryDirectory(prefix="padm-tun-contract.", dir="/var/lib") as
         assert pathlib.Path(tun.STATE_PATH).read_bytes() == state_before
         current = copy.deepcopy(active)
         tun.bind(cid, started, token)
-        assert tun.read_state()["phase"] == "active"
+        active_state = tun.read_state()
+        assert active_state["phase"] == "active"
+        tun.preflight()
         tun.audit(cid, started)
         for other_cid, other_started in [
             ("c" * 64, started), (cid, "2026-10-14T03:00:01Z"),
@@ -386,6 +477,34 @@ with tempfile.TemporaryDirectory(prefix="padm-tun-contract.", dir="/var/lib") as
         assert tun.read_state()["phase"] == "intent"
         current = copy.deepcopy(before)
         tun.abort(token)
+        assert tun.read_state() is None
+
+        # 旧核心可与外部标记共存，候选必须在停止旧核心前发现不兼容的基线。
+        active_state.update(before=legacy_before, owned=tun.owned_resources(legacy_before, legacy_current))
+        tun.write_state(active_state)
+        current = copy.deepcopy(legacy_current)
+        state_before = pathlib.Path(tun.STATE_PATH).read_bytes()
+        tun.audit(cid, started)
+        refused(tun.preflight, "candidate with packet mark conflicting on the active legacy baseline")
+        tun.preflight(legacy_marks=True)
+        assert pathlib.Path(tun.STATE_PATH).read_bytes() == state_before
+        current = copy.deepcopy(legacy_before)
+        tun.clean(cid, started)
+        assert not os.path.exists(tun.STATE_PATH)
+        refused(tun.preflight, "restore preflight with no owner and a conflicting packet mark")
+        # 恢复旧核心通过同一标记门禁重新取得归属，捕获时仍拒绝可能重叠的取反规则。
+        tun.preflight(legacy_marks=True)
+        current["rules4"][-1]["not"] = None
+        refused(lambda: tun.capture(legacy_marks=True), "inverted legacy policy mark on startup")
+        current = copy.deepcopy(legacy_before)
+        with contextlib.redirect_stdout(output):
+            tun.capture(legacy_marks=True)
+        token = tun.read_state()["token"]
+        current = copy.deepcopy(legacy_current)
+        tun.bind(cid, started, token)
+        tun.audit(cid, started)
+        current = copy.deepcopy(legacy_before)
+        tun.clean(cid, started)
         assert not os.path.exists(tun.STATE_PATH)
     finally:
         os.close(tun.LOCK)

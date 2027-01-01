@@ -18,6 +18,7 @@ jq --arg id "${LISTENER}" --arg account "${ACCOUNT_ID}" --arg uuid "${ACCOUNT_UU
     --slurpfile release "${CONFIGURE_MANIFEST}" '
   .release = {version:"3.1.8",manifest_sha256:$manifest,signature_identity:$identity} |
   .images = ($release[0].images | with_entries(.value = .value.reference)) | .site = {mode:"default"} |
+  .routing.socks5 = {server:"192.0.2.1",port:1080,username:"fixture-user",password:"fixture-password"} |
   .core.protocols |= map(select(.id == 21) |
     .id = 32 | .listener_id = $id | .server = "origin.example.com" | .name = "TLS-XHTTP" |
     .xhttp_front = {domain:.websocket.domain,backend_port:31307,tls_port:8443} |
@@ -180,6 +181,18 @@ xhttpFrontEdit 0 --xhttp-download "${LISTENER}" 34444 --confirm PADM-DOCKER-EDIT
 jq -e 'any(.services.nginx.ports[]; . == "0.0.0.0:34444:8443/tcp") and .services.xray.ports == []' \
     "${root}/compose.json" >/dev/null || fail 'TLS 下行端口未复用 Nginx'
 
+# 模拟旧部署中仍在运行的 SOCKS5 格式，两个受管文件均须原样保留。
+xray="${root}/config/xray"
+expectedXray="${TEST_ROOT}/flat-xray"
+cp -a -- "${xray}" "${expectedXray}"
+for file in users.base config.json; do
+    jq -e '
+      if any(.outbounds[]; .tag == "padm-socks5" and .settings.address == "192.0.2.1") then
+        (.outbounds[] | select(.tag == "padm-socks5").settings) |= {servers:[{address,port,users:[{user,pass}]}]}
+      else error("缺少扁平 SOCKS5 出站") end
+    ' "${expectedXray}/${file}" >"${xray}/${file}"
+done
+
 # 模拟运行态容器边界，实际执行生产挂载校验、规格替换与主/分享订阅发布。
 jq -c --arg root "${root}" --slurpfile spec "${spec}" '
   .services as $services | ["xray","nginx","subscription"] | to_entries | map(
@@ -191,7 +204,7 @@ jq -c --arg root "${root}" --slurpfile spec "${spec}" '
       Mounts:[$services[$name].volumes[] | {Type:"bind",Destination:.target,RW:(.read_only | not),
         Source:($root + (.source | ltrimstr("${PADM_DOCKER_ROOT}")))}]})
 ' "${root}/compose.json" >"${TEST_ROOT}/running-front"
-runtimeBefore=$(sha256sum "${root}/"{config/xray/config.json,config/nginx/default.conf,compose.json})
+runtimeBefore=$(sha256sum "${root}/"{config/xray/users.base,config/xray/config.json,config/nginx/default.conf,compose.json})
 inodeBefore=$(stat -c '%d:%i' "${root}/data/subscription")
 xmux='{"maxConnections":"2-4","hMaxRequestTimes":0,"hMaxReusableSecs":17}'
 FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running-front" xhttpFrontEdit 0 \
@@ -204,9 +217,35 @@ FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running-front" xhttpFrontEdit 0 \
 ! grep -Eq '^compose .* (up|down|restart|stop) ' "${EVENTS}" && grep -q '容器未重建' "${STDOUT}" ||
     fail '协议 32 的 CDN 地址修改重建了容器'
 xhttpFrontAssertLinks /new-xhttp auto "${xmux}" 34444 edge.example.com 2001:0db8:0:0:0:0:0:32
-[[ "$(sha256sum "${root}/"{config/xray/config.json,config/nginx/default.conf,compose.json})" == "${runtimeBefore}" &&
+[[ "$(sha256sum "${root}/"{config/xray/users.base,config/xray/config.json,config/nginx/default.conf,compose.json})" == "${runtimeBefore}" &&
     "$(stat -c '%d:%i' "${root}/data/subscription")" == "${inodeBefore}" ]] ||
     fail '客户端修改改变运行配置或替换订阅目录'
+
+# 文件名例外仅适用于 Xray 受管文件，不能忽略同名子目录文件的差异。
+legacyXray="${TEST_ROOT}/legacy-xray"
+cp -a -- "${xray}" "${legacyXray}"
+mkdir -p -- "${expectedXray}/geo" "${legacyXray}/geo"
+printf '%s\n' before >"${expectedXray}/geo/config.json"
+printf '%s\n' after >"${legacyXray}/geo/config.json"
+if dockerClientEditXrayMatches "${spec}" "${expectedXray}" "${legacyXray}"; then
+    fail '原位编辑忽略了 Xray 子目录中的配置漂移'
+fi
+cp -- "${expectedXray}/geo/config.json" "${legacyXray}/geo/config.json"
+dockerClientEditXrayMatches "${spec}" "${expectedXray}" "${legacyXray}" ||
+    fail '原位编辑误拒一致的 Xray 子目录'
+cp -- "${legacyXray}/config.json" "${TEST_ROOT}/legacy-xray.json"
+jq '.log.loglevel = "debug"' "${TEST_ROOT}/legacy-xray.json" >"${legacyXray}/config.json"
+if dockerClientEditXrayMatches "${spec}" "${expectedXray}" "${legacyXray}"; then
+    fail '原位编辑忽略了旧 SOCKS5 之外的核心配置漂移'
+fi
+cat "${legacyXray}/config.json" >"${xray}/config.json"
+drifted=$(liveSnapshot)
+FAKE_XHTTP_RUNTIME="${TEST_ROOT}/running-front" xhttpFrontEdit 15 \
+    --cdn-entry-clear "${LISTENER}" --confirm PADM-DOCKER-EDIT
+grep -qF '核心账号或参数与完整规格不一致' "${STDERR}" || fail '未命中 Xray 配置漂移检查'
+[[ "$(liveSnapshot)" == "${drifted}" ]] && ! grep -Eq '^compose .* (up|down|restart|stop) ' "${EVENTS}" ||
+    fail '拒绝漂移时修改了运行配置、订阅或容器'
+cat "${TEST_ROOT}/legacy-xray.json" >"${xray}/config.json"
 
 diagnosticBaseline=$(snapshot)
 diagnosticLog='2026/12/22 01:02:03.123456 [Info] [4040404040] transport/internet/splithttp: XHTTP is dialing to tcp:[2001:db8::32]:24444, mode packet-up, HTTP version 2, host ws.example.com'

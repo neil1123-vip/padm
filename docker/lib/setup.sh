@@ -1627,14 +1627,14 @@ dockerXhttpConfigMatches() {
             ! -path "${xray}/geo" ! -path "${xray}/geo/*" -print -quit) && [[ -z "${unsafe}" ]] &&
         dockerGenerateXrayConfig "${spec}" "${expected}" || return 1
     if [[ -f "${xray}/users.base" ]]; then
-        jq -en --slurpfile want "${expected}" --slurpfile have "${xray}/users.base" '$want == $have' >/dev/null &&
+        dockerXrayManagedConfigMatches "${spec}" "${expected}" "${xray}/users.base" &&
             state=$(dockerTrafficReadState) &&
             dockerTrafficRender xray "${expected}" "${state}" >"${workspace}/xray-runtime.json" || return 1
         expected="${workspace}/xray-runtime.json"
     else
         [[ ! -e "${root}/data/traffic/state.json" && ! -L "${root}/data/traffic/state.json" ]] || return 1
     fi
-    jq -en --slurpfile want "${expected}" --slurpfile have "${xray}/config.json" '$want == $have' >/dev/null || return 1
+    dockerXrayManagedConfigMatches "${spec}" "${expected}" "${xray}/config.json" || return 1
 
     # 只重新生成并核对链路相关服务；编辑基线还会运行主控规划容器。
     dockerGenerateCompose "${spec}" "${workspace}/compose.expected.json" "${root}" "${root}/compose.json" &&

@@ -83,7 +83,10 @@ class Dns(socketserver.BaseRequestHandler):
             offset += size
         end = offset + 5
         name, kind = ".".join(parts), struct.unpack("!HH", data[offset + 1:end])[0]
-        event("dns", name=name, qtype=kind, server_port=self.server.server_address[1])
+        port = self.server.server_address[1]
+        # REALITY 入站会异步解析其固定伪装目标，分流断言只记录测试流量。
+        if (name, port) != ("www.debian.org", 53):
+            event("dns", name=name, qtype=kind, server_port=port)
         family = int((PROOF / "family").read_text())
         if name in ("direct.warp.invalid", "unmatched.test", "proxy.test",
                     "split.proxy.test", "blocked-ip.proxy.test"):
@@ -96,8 +99,7 @@ class Dns(socketserver.BaseRequestHandler):
                                     name == "direct.warp.invalid")
         address = (BLOCK4 if family == 4 else BLOCK6) if blocked else (
             ORIGIN4 if family == 4 else ORIGIN6)
-        status = 2 if RESOLVED_SCOPE and name == "error.warp.invalid" and (
-            self.server.server_address[1] == 5353) else 0
+        status = 2 if RESOLVED_SCOPE and name == "error.warp.invalid" and port == 5353 else 0
         value = socket.inet_pton(socket.AF_INET if family == 4 else socket.AF_INET6, address)
         answer = (b"\xc0\x0c" + struct.pack("!HHIH", kind, 1, 1, len(value)) + value
                   if not status and kind == (1 if family == 4 else 28) else b"")
@@ -193,7 +195,8 @@ def fixture(path):
 
 
 def rows(path):
-    return [json.loads(line) for line in (path / "events.jsonl").read_text().splitlines()]
+    # 读取可能与另一个进程写入同一行重叠，只解析已经写完的记录。
+    return [json.loads(line) for line in (path / "events.jsonl").read_text().split("\n")[:-1]]
 
 
 def settled(path):
@@ -312,6 +315,17 @@ def udp(target, accepted=True):
 
 
 def runtime(root, core, mode, private, public):
+    if mode.startswith("native"):
+        fragment = root / "native-warp" / f"wireguard_endpoints_IPv{mode[-1]}.json"
+        value = json.loads(fragment.read_text())
+        endpoint, = value["endpoints"]
+        peer, = endpoint["peers"]
+        # 仅替换账户密钥和目标地址，保留原生生成的路由前缀及其余参数。
+        endpoint["private_key"] = private
+        peer.update(public_key=public, address="192.0.2.2")
+        value["inbounds"] = [dict(type="socks", tag="fixture-in", listen="127.0.0.1", listen_port=LOCAL)]
+        value["route"] = dict(final=endpoint["tag"])
+        return value
     value = json.loads((root / f"{core}.{mode}.json").read_text())
     address = ORIGIN6 if mode.endswith("6") or mode.startswith("ipv6-") else ORIGIN4
     if core == "xray":
@@ -429,6 +443,16 @@ def resolved_checks(root, mode, family):
           "literal-bound/hosts/DNS/local/Direct/TCP/UDP/no-fallback passed", flush=True)
 
 
+def wireguard_checks(root, before, peer):
+    packets = [row for row in rows(root)[before:]
+               if row["kind"] == "wireguard" and row["direction"] == "client-to-peer"]
+    assert packets and all(row["reserved"] == [1, 2, 255] for row in packets)
+    counters = run(["wg", "show", "wg-padm", "transfer"], peer).split()
+    assert len(counters) == 3 and all(int(value) > 0 for value in counters[1:])
+    handshake = run(["wg", "show", "wg-padm", "latest-handshakes"], peer).split()
+    assert len(handshake) == 2 and int(handshake[1]) > 0
+
+
 def main(root):
     assert os.getuid() == 0 and sys.platform == "linux" and Path("/.dockerenv").is_file()
     assert links() == {"lo"}, "必须使用 network none，不操作已有网络"
@@ -495,11 +519,13 @@ def main(root):
             modes = (("selective4", "selective6", "global4", "global6", "ipv6-selective", "ipv6-global")
                      if RESOLVED_SCOPE else ("control", "selective4", "selective6", "global4", "global6", "off"))
             for core in cores:
-                for mode in modes:
+                core_modes = modes + ("native4", "native6") if core == "sing-box" and not RESOLVED_SCOPE else modes
+                for mode in core_modes:
                     family = 6 if mode.endswith("6") or mode.startswith("ipv6-") else 4
                     (root / "family").write_text(str(family))
                     config = root / f"{core}.{mode}.runtime.json"
-                    config.write_text(json.dumps(runtime(root, core, mode, private.decode().strip(), peer_public)))
+                    value = runtime(root, core, mode, private.decode().strip(), peer_public)
+                    config.write_text(json.dumps(value))
                     config.chmod(0o640)
                     os.chown(config, 0, 10001)
                     validate = ["-test", "-config", str(config)] if core == "xray" else ["check", "-c", str(config)]
@@ -516,6 +542,19 @@ def main(root):
                                 resolved_checks(root, mode, family)
                                 assert process.poll() is None and links() == expected_links
                                 continue
+                            if mode.startswith("native"):
+                                before = len(rows(root))
+                                source, target = (TUNNEL4, ORIGIN4) if family == 4 else (TUNNEL6, ORIGIN6)
+                                accepted(target, root, source, core)
+                                udp(target)
+                                assert [row["source"] for row in rows(root)[before:]
+                                        if row["kind"] == "udp"] == [source]
+                                wireguard_checks(root, before, peer)
+                                assert process.poll() is None and links() == expected_links
+                                allowed_ips = "allowed_ips" in value["endpoints"][0]["peers"][0]
+                                print(f"routing-warp-{core}-{mode}: native endpoint TCP/UDP passed; "
+                                      f"allowed_ips={'explicit' if allowed_ips else 'implicit'}", flush=True)
+                                continue
                             if mode in ("control", "off"):
                                 delta = accepted("hosts.warp.invalid", root, DIRECT4, core)
                                 assert not any(row["kind"] == "dns" for row in delta), delta
@@ -526,7 +565,7 @@ def main(root):
                             else:
                                 target = ("default.warp.invalid" if mode.startswith("global")
                                           else "matched.warp.invalid")
-                                before = rows(root)
+                                before = len(rows(root))
                                 source = TUNNEL4 if family == 4 else TUNNEL6
                                 delta = accepted(target, root, source, core)
                                 assert not any(row["kind"] == "proxy" for row in delta)
@@ -562,14 +601,7 @@ def main(root):
                                             ORIGIN4 if family == 4 else ORIGIN6]
                                     assert all(row["server_port"] == 5353 for row in delta
                                                if row["kind"] == "dns"), delta
-                                packets = [row for row in rows(root)[len(before):]
-                                           if row["kind"] == "wireguard" and
-                                           row["direction"] == "client-to-peer"]
-                                assert packets and all(row["reserved"] == [1, 2, 255] for row in packets)
-                                counters = run(["wg", "show", "wg-padm", "transfer"], peer).split()
-                                assert len(counters) == 3 and all(int(value) > 0 for value in counters[1:])
-                                handshake = run(["wg", "show", "wg-padm", "latest-handshakes"], peer).split()
-                                assert len(handshake) == 2 and int(handshake[1]) > 0
+                                wireguard_checks(root, before, peer)
                             if not mode.startswith("global"):
                                 accepted("unmatched.test", root, DIRECT4, core)
                             if mode == "selective4":

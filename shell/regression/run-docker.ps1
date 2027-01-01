@@ -5,11 +5,34 @@ param(
     [string]$Selector = 'fast',
     [ValidateRange(1, 8)]
     [int]$Jobs,
+    [string]$XrayImage,
+    [string]$SingBoxImage,
+    [ValidateSet('rollback-repeat', 'natural-renewal', 'xhttp-samples')]
+    [string]$Scenario,
     [switch]$Rebuild,
     [switch]$ForceRun
 )
 
 $ErrorActionPreference = 'Stop'
+$scenarioEnvironment = @()
+if ($Scenario) {
+    $scenarioKey = switch ("$Selector/$Scenario") {
+        'docker-reality-stream-cli-real/rollback-repeat' { 'PADM_TEST_REALITY_REPEAT' }
+        'docker-webroot-recovery-real/natural-renewal' { 'PADM_TEST_ACME_NATURAL' }
+        'docker-xhttp-benchmark/xhttp-samples' { 'PADM_TEST_XHTTP_SAMPLES' }
+        default { throw "Scenario $Scenario is not supported for $Selector." }
+    }
+    $scenarioEnvironment = @('--env', "$scenarioKey=1")
+}
+if ($SingBoxImage -and $Selector -notin @('docker-routing-warp-real', 'docker-tun-real')) {
+    throw "sing-box image override is not supported for $Selector."
+}
+if ($XrayImage -and $Selector -notin @('docker-cdn-entries-real', 'docker-http-relay-real', 'docker-routing-socks5-real',
+    'docker-entry-port-alias-real', 'docker-reality-monitor-handshake-real', 'docker-vless-encryption-real',
+    'docker-xhttp-real', 'docker-xhttp-front-real', 'docker-xhttp-benchmark',
+    'docker-reality-stream-cli-real', 'docker-reality-stream-xhttp-cli-real')) {
+    throw "Xray image override is not supported for $Selector."
+}
 $contractRegression = $Selector -in @('docker-contracts', 'docker-contracts-full')
 $fullRegression = $contractRegression -or $Selector -in @('all', 'ci', 'ci-pr')
 $memoryWorkspace = $contractRegression
@@ -310,6 +333,7 @@ try {
         cache_hit = $false
         workspace_storage = if ($memoryWorkspace) { 'tmpfs' } else { 'overlay' }
     }
+    if ($Scenario) { $result.scenario = $Scenario }
     $cachePath = $null
     if ($fullRegression) {
         $result.source_content_sha256 = Get-SnapshotContentHash
@@ -401,7 +425,7 @@ try {
         @('--tmpfs', '/work:rw,exec,mode=0755', '--tmpfs', '/tmp:rw,exec,mode=1777')
     } else { @() }
     $container = & $docker create --name "padm-regression-$runId" --platform $platform @slotLabels @networkCapabilities @workspaceMounts `
-        --network $networkMode --init @networkEnvironment `
+        --network $networkMode --init @networkEnvironment @scenarioEnvironment `
         --env "PADM_REGRESSION_PARALLEL_JOBS=$Jobs" `
         --env "PADM_REGRESSION_ALL_PARALLEL_JOBS=$Jobs" `
         --env "PADM_REGRESSION_CI_PARALLEL_JOBS=$Jobs" `
@@ -453,13 +477,15 @@ try {
             @{ name = 'xray'; reference = 'padm-local/padm-xray:control-4c4b' },
             @{ name = 'sing-box'; reference = 'padm-local/padm-sing-box:tls-3b4' }
         )) {
+            if ($entry.name -eq 'sing-box' -and $SingBoxImage) { $entry.reference = $SingBoxImage }
+            if ($entry.name -eq 'xray' -and $XrayImage) { $entry.reference = $XrayImage }
             if ($Selector -in @('routing-socks5-source-real', 'docker-routing-block-ips-resolved-real',
                 'docker-routing-block-ips-resolved-egress-real') -and
                 $entry.name -eq 'xray') { continue }
             if ($Selector -in @('docker-http-relay-real', 'docker-vless-encryption-real',
                 'docker-vless-encryption-focused', 'docker-reality-hybrid-only-real', 'docker-reality-monitor-handshake-real') -and
                 $entry.name -eq 'sing-box') { continue }
-            if ($Selector -in @('docker-reality-hybrid-only-real', 'docker-reality-monitor-handshake-real')) {
+            if (-not $XrayImage -and $Selector -in @('docker-reality-hybrid-only-real', 'docker-reality-monitor-handshake-real')) {
                 $entry.reference = 'ghcr.io/neil1123-vip/padm-xray@sha256:0f768569d91783b640b911da2956c7db5f3d4607852a8489968c3a571cd45bf7'
             }
             $info = & $docker image inspect $entry.reference
@@ -544,17 +570,12 @@ try {
         } elseif ($Selector -eq 'docker-fail2ban-real') {
             $references = [ordered]@{ net = 'padm-local/padm-net:control-4c4b' }
         } elseif ($Selector -eq 'docker-tun-real') {
-            # 固定摘要导入时需保留普通标签，否则嵌套 daemon 无法解析 tag@digest。
-            $tunCoreDigest = @{
-                'linux/amd64' = 'sha256:a3c43fdb8eeed373921e7b62d8bdff640e60d1182cf53f497de748110a275aeb'
-                'linux/arm64' = 'sha256:369ecd7d4ba7cd3cd1ad71d4730a7d3a4a39528c4ce3cbf1beec45e022139ec9'
-            }[$platform]
-            $tunCoreTag = 'padm-local/padm-sing-box:tun-1.14.4-padm.2'
-            & $docker image tag "ghcr.io/neil1123-vip/padm-sing-box@$tunCoreDigest" $tunCoreTag
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot tag the pinned TUN core image.' }
             $references = [ordered]@{
-                'sing-box' = $tunCoreTag
+                'sing-box' = $SingBoxImage ? $SingBoxImage : 'padm-local/padm-sing-box:tls-3b4'
                 net = 'padm-local/padm-net:control-4c4b'
+            }
+            if ($SingBoxImage) {
+                $references['sing-box-stable'] = 'padm-local/padm-sing-box:tls-3b4'
             }
         } elseif ($Selector -in @('docker-tproxy-real', 'docker-redirect-real')) {
             $references = [ordered]@{
@@ -604,8 +625,9 @@ try {
                 net = 'padm-local/padm-net:control-4c4b'
             }
         }
+        if ($XrayImage) { $references['xray'] = $XrayImage }
         $nodeInputs = [ordered]@{}
-        foreach ($name in $references.Keys) {
+        foreach ($name in @($references.Keys)) {
             $info = & $docker image inspect $references[$name]
             if ($LASTEXITCODE -ne 0) { throw "Required node image is missing: $($references[$name])" }
             $info = $info | ConvertFrom-Json | Select-Object -First 1
@@ -615,8 +637,19 @@ try {
             if ($info.Descriptor.digest -notmatch '^sha256:[a-f0-9]{64}$') {
                 throw "Node image has no real manifest digest: $name"
             }
-            $reference = "$(($references[$name] -split '@', 2)[0])@$($info.Descriptor.digest)"
+            $tag = ($references[$name] -split '@', 2)[0]
+            $reference = "$tag@$($info.Descriptor.digest)"
             $nodeInputs[$name] = [ordered]@{ reference = $reference; image_id = $info.Id }
+            if (($name -eq 'sing-box' -and $SingBoxImage) -or ($name -eq 'xray' -and $XrayImage)) {
+                # 直接导出 tag@digest 会丢失标签。仅导出同一摘要的标签，内层仍按摘要验收。
+                if ($info.RepoTags -cnotcontains $tag) { throw "Candidate image needs a matching local tag: $reference" }
+                $references[$name] = $tag
+                $nodeInputs[$name].export_tag = $tag
+            }
+            if ($name -eq 'sing-box' -and $SingBoxImage) {
+                $nodeInputs[$name].candidate_version = $info.Config.Labels.'io.padm.upstream.version'
+                if (-not $nodeInputs[$name].candidate_version) { throw 'Candidate sing-box version label is missing.' }
+            }
         }
         $nodeManifest = Join-Path $runDir 'node-images.json'
         $nodeInputs | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $nodeManifest -Encoding utf8
@@ -627,9 +660,19 @@ try {
         try {
             if (-not (Test-Path -LiteralPath $nodeImages)) {
                 $temporary = "$nodeImages.$runId.tmp"
-                & $docker image save --output $temporary @($references.Values)
-                if ($LASTEXITCODE -ne 0) { throw 'Nested daemon image export failed.' }
-                [IO.File]::Move($temporary, $nodeImages)
+                try {
+                    & $docker image save --output $temporary @($references.Values | Select-Object -Unique)
+                    if ($LASTEXITCODE -ne 0) { throw 'Nested daemon image export failed.' }
+                    foreach ($entry in $nodeInputs.Values) {
+                        if (-not $entry.export_tag) { continue }
+                        $digest = & $docker image inspect --format '{{.Descriptor.digest}}' $entry.export_tag
+                        if ($LASTEXITCODE -ne 0 -or "$($entry.export_tag)@$digest" -cne $entry.reference) {
+                            throw "Candidate tag changed during export: $($entry.export_tag)"
+                        }
+                    }
+                    [IO.File]::Move($temporary, $nodeImages)
+                }
+                finally { [IO.File]::Delete($temporary) }
             }
         }
         finally {

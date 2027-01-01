@@ -9,8 +9,13 @@ TEST_ROOT=$(mktemp -d /n/.tmp-tun-real.XXXXXX)
 export PADM_DOCKER_INSTALL_DIR="${TEST_ROOT}/state" PADM_DOCKER_HEALTH_TIMEOUT=30
 export PYTHONDONTWRITEBYTECODE=1
 root=${PADM_DOCKER_INSTALL_DIR}
+cronPid=
 cleanup() {
     local status=$? ids defaultNamespace
+    if [[ -n "${cronPid}" ]]; then
+        kill "${cronPid}" || status=1
+        wait "${cronPid}" || true
+    fi
     ids=$(docker ps -aq --filter label=com.docker.compose.project=padm-docker) || status=1
     if [[ -n "${ids}" ]]; then
         if [[ "${status}" -ne 0 ]]; then
@@ -60,17 +65,40 @@ docker build --pull=false --network none --tag padm-tun-real-net:fixture \
 netImage="padm-tun-real-net:fixture@$(docker image inspect \
     --format '{{.Descriptor.digest}}' padm-tun-real-net:fixture)"
 singImage=$(jq -er '."sing-box".reference' /node-images.json)
-[[ "$(docker image inspect --format '{{.Id}}' "${singImage}")" == "$(jq -er '."sing-box".image_id' /node-images.json)" ]] ||
+candidateImageId=$(jq -er '."sing-box".image_id' /node-images.json)
+[[ "$(docker image inspect --format '{{.Id}}' "${singImage}")" == "${candidateImageId}" ]] ||
     fail 'wrong offline sing-box image'
 docker run --rm --network none "${singImage}" version >"${TEST_ROOT}/sing-box-version.log"
 cat -- "${TEST_ROOT}/sing-box-version.log"
-expectedVersion=$(sed -n 's/^PADM_LOCK_SING_BOX_VERSION=v//p' "${PROJECT_ROOT}/versions.lock")
-grep -Fxq "sing-box version ${expectedVersion}" "${TEST_ROOT}/sing-box-version.log" ||
-    fail 'TUN test core does not match versions.lock'
+stableVersion=$(sed -n 's/^PADM_LOCK_SING_BOX_VERSION=v//p' "${PROJECT_ROOT}/versions.lock")
+expectedVersion=$(jq -er --arg lock "${stableVersion}" '."sing-box".candidate_version // $lock' /node-images.json)
+grep -Fxq "sing-box version ${expectedVersion#v}" "${TEST_ROOT}/sing-box-version.log" ||
+    fail 'TUN test core does not match the selected version'
+stableImage=
+if jq -e 'has("sing-box-stable")' /node-images.json >/dev/null; then
+    stableImage=$(jq -er '."sing-box-stable".reference' /node-images.json)
+    stableImageId=$(jq -er '."sing-box-stable".image_id' /node-images.json)
+    [[ "$(docker image inspect --format '{{.Id}}' "${stableImage}")" == "${stableImageId}" ]] ||
+        fail 'wrong offline stable sing-box image'
+    if [[ "${stableImageId}" == "${candidateImageId}" ]]; then stableImage=; fi
+fi
+if [[ -n "${stableImage}" ]]; then
+    docker run --rm --network none "${stableImage}" version >"${TEST_ROOT}/sing-box-stable-version.log"
+    grep -Fxq "sing-box version ${stableVersion}" "${TEST_ROOT}/sing-box-stable-version.log" ||
+        fail 'TUN transition did not load the locked starting version'
+    for versionLog in "${TEST_ROOT}/sing-box-version.log" "${TEST_ROOT}/sing-box-stable-version.log"; do
+        grep -Eq '(^|[^[:alnum:]_])with_v2ray_api([^[:alnum:]_]|$)' "${versionLog}" ||
+            fail 'TUN transition image lacks v2ray statistics support'
+    done
+fi
 docker run --rm --network none --entrypoint sh "${netImage}" \
     -c 'python3 --version; nft --version; ip -V; ls -ld /usr/local/lib/padm; ls -l /usr/local/lib/padm/tun-resources.py'
 # shellcheck source=/dev/null
 source "${PROJECT_ROOT}/install-docker.sh"
+if [[ -n "${stableImage}" ]]; then
+    targetCompat=$(dockerSingBoxCompatFlags "${expectedVersion}") || fail 'unsupported TUN transition version'
+    targetOmitsStack=$(jq -c '.tun' <<<"${targetCompat}")
+fi
 # 核心仅在 trace 记录 ICMP 发包缺权；夹具与基线统一开启，生产模板仍为 warn。
 eval "$(declare -f dockerGenerateSingBoxConfig |
     sed '1s/dockerGenerateSingBoxConfig/tunRealGenerateSingBoxConfig/')"
@@ -80,12 +108,26 @@ dockerGenerateSingBoxConfig() {
     rendered=$(jq '.log.level = "trace"' "$2") || return 1
     printf '%s\n' "${rendered}" >"$2"
 }
-printf '%040d\n' 1 >"${TEST_ROOT}/bundle/${PADM_DOCKER_BUNDLE_REF}"
-dockerCurrentBundlePath() { printf '%s\n' "${TEST_ROOT}/bundle"; }
 dockerInitializeStateRoot
+if [[ -n "${stableImage}" ]]; then
+    export PADM_DOCKER_BIN_DIR="${TEST_ROOT}/bin" PADM_DOCKER_SYSTEMD_DIR="${TEST_ROOT}/systemd"
+    dockerInstallBundle "${PROJECT_ROOT}" "$(printf '%040d' 1)"
+    dockerInstallCli
+    cron -f >"${TEST_ROOT}/cron.log" 2>&1 &
+    cronPid=$!
+    for attempt in {1..20}; do
+        if dockerTrafficScheduleCheck 2>/dev/null; then break; fi
+        kill -0 "${cronPid}"
+        sleep 0.1
+    done
+    dockerTrafficScheduleCheck
+else
+    printf '%040d\n' 1 >"${TEST_ROOT}/bundle/${PADM_DOCKER_BUNDLE_REF}"
+    dockerCurrentBundlePath() { printf '%s\n' "${TEST_ROOT}/bundle"; }
+fi
 mkdir -p "${root}/config/sing-box" "${root}/data/sing-box" "${root}/data/net/transparent"
 chmod 0750 "${root}/data/net/transparent"
-jq -n --arg sing "${singImage}" --arg net "${netImage}" '
+jq -n --arg sing "${stableImage:-${singImage}}" --arg net "${netImage}" '
   {schema_version:3,release:{version:"3.1.8",manifest_sha256:("a"*64),signature_identity:"fixture"},
    core:{type:"sing-box",secondary_type:null,protocols:[{
      id:1,core:"sing-box",listener_id:"entry-reality",server:"proxy.example.com",public_port:35441,
@@ -102,11 +144,19 @@ jq -n --arg sing "${singImage}" --arg net "${netImage}" '
 ' >"${root}/config/spec.json"
 dockerConfigureSpecValidate "${root}/config/spec.json"
 dockerGenerateSingBoxConfig "${root}/config/spec.json" "${TEST_ROOT}/base.json"
+if [[ -n "${stableImage}" ]]; then
+    cp -- "${TEST_ROOT}/base.json" "${root}/config/sing-box/users.base"
+fi
 dockerTrafficRender sing-box "${TEST_ROOT}/base.json" '{"schema_version":1,"accounts":{}}' \
     >"${root}/config/sing-box/config.json"
 dockerGenerateCompose "${root}/config/spec.json" "${root}/compose.json" "${root}"
 dockerGenerateImagesEnv "${root}/config/spec.json" "${root}/images.env" "${root}"
 dockerGenerateDeployment "${root}/config/spec.json" "${root}/deployment.json"
+if [[ -n "${stableImage}" ]]; then
+    # 受管首配即使禁用订阅也会创建空目录，更新备份和回滚应保留该运行布局。
+    mkdir -p "${root}/data/subscription"
+    dockerEnsureRuntimeDataPermissions
+fi
 dockerTunConfigurationCheck
 
 nft add table inet outside_tun
@@ -161,7 +211,14 @@ handle=$(nft -j -a list chain inet outside_tun keep |
     jq -er '.nftables[] | .rule? // empty | select(any(.expr[]; has("queue"))) | .handle')
 nft delete rule inet outside_tun keep handle "${handle}"
 [[ "$(snapshot)" == "${baseline}" ]] || fail 'queue fixture did not restore the baseline'
-dockerComposeRun up --no-deps sing-box >"${TEST_ROOT}/up.log" 2>&1
+if dockerComposeRun up --no-deps sing-box >"${TEST_ROOT}/up.log" 2>&1; then
+    :
+else
+    status=$?
+    printf '%s\n' "${baseline}" >"${TEST_ROOT}/bind-before.log"
+    snapshot >"${TEST_ROOT}/bind-failed.log" || true
+    exit "${status}"
+fi
 cid=$(dockerTunContainer running)
 stateFile="${root}/data/net/transparent/tun.state"
 jq -e --arg cid "${cid}" '.phase == "active" and .cid == $cid' "${stateFile}" >/dev/null
@@ -221,6 +278,93 @@ dockerComposeRun down >"${TEST_ROOT}/down.log" 2>&1
     fail 'normal down did not restore the baseline or preserve outside resources'
 printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner off=clean outside=preserved\n'
 
+tunTransitionProbe() {
+    local stage=$1 expectedImageId=$2 previousCid=$3 previousToken=$4 activeId activeStarted pid ownerHash
+    activeId=$(dockerTunContainer running) || return 1
+    activeStarted=$(docker inspect --format '{{.State.StartedAt}}' "${activeId}") || return 1
+    [[ "$(docker inspect --format '{{.Image}}' "${activeId}")" == "${expectedImageId}" &&
+        "${activeId}" != "${previousCid}" ]] || return 1
+    if [[ -n "${previousCid}" ]] && docker container inspect "${previousCid}" >/dev/null 2>&1; then
+        return 1
+    fi
+    jq -e --arg cid "${activeId}" --arg started "${activeStarted}" --arg previous "${previousToken}" '
+        .phase == "active" and .cid == $cid and .started_at == $started and .token != $previous
+    ' "${stateFile}" >/dev/null || return 1
+    ownerHash=$(sha256sum "${stateFile}") || return 1
+    dockerValidateHostIntegrations "${root}/config/spec.json" "${root}" &&
+        [[ "$(sha256sum "${stateFile}")" == "${ownerHash}" ]] || return 1
+    pid=$(docker inspect --format '{{.State.Pid}}' "${activeId}") &&
+        dockerTrafficQuery sing-box "${pid}" >"${TEST_ROOT}/transition-${stage}-stats.log" || return 1
+    python3 "${icmpProbe}" direct && python3 "${icmpProbe}" ipv6-reject || return 1
+    printf 'docker-tun-transition-stage-ok: %s image=%s owner=verified stats=ok ipv4=TCP/UDP/ICMP ipv6=rejected\n' \
+        "${stage}" "${expectedImageId}"
+}
+
+tunTransition() (
+    local oldCid oldToken oldBundle baseFile oldConfig updateCid updateToken name original
+    local manifestFixture controlFixture signatureFixture controlSha
+    oldCid=$(dockerTunContainer running)
+    oldToken=$(jq -er '.token' "${stateFile}")
+    oldBundle=$(readlink "${root}/bundle")
+    baseFile="${TEST_ROOT}/transition-users.base"
+    oldConfig="${TEST_ROOT}/transition-config.json"
+    cp -- "${root}/config/sing-box/users.base" "${baseFile}"
+    cp -- "${root}/config/sing-box/config.json" "${oldConfig}"
+    cp -- "${root}/config/spec.json" "${TEST_ROOT}/transition-spec.json"
+    jq -e 'any(.inbounds[]; .tag == "tun-in" and .stack == "system")' "${baseFile}" >/dev/null
+    tunTransitionProbe stable "${stableImageId}" '' '' || fail 'stable TUN transition baseline failed'
+
+    manifestFixture="${TEST_ROOT}/transition-manifest.json"
+    controlFixture="${TEST_ROOT}/transition-control.tar.gz"
+    signatureFixture="${TEST_ROOT}/transition-signature"
+    dockerBundlePayloadPaths "${PROJECT_ROOT}" >"${TEST_ROOT}/transition-payload.list"
+    tar -czf "${controlFixture}" -C "${PROJECT_ROOT}" -T "${TEST_ROOT}/transition-payload.list"
+    controlSha=$(sha256sum "${controlFixture}")
+    printf '%s\n' 'isolated TUN release fixture' >"${signatureFixture}"
+    jq --arg ref "${singImage}" --arg sha "${controlSha%% *}" '
+        .images["sing-box"] = $ref |
+        {schema_version:1, release:{version:"3.1.9",commit:("0"*39+"2"),created_at:"2026-01-01T00:00:00Z"},
+         control:{bundle_url:"https://example.invalid/control.tar.gz",sha256:$sha,min_version:"3.1.8"},
+         images:(.images | with_entries(.value |= (split("@") as $ref | {reference:.,index_digest:$ref[1],
+             platforms:{"linux/amd64":$ref[1],"linux/arm64":$ref[1]}}))),
+         upstream:{alpine:"fixture",xray:"fixture",sing_box:"fixture",nginx:"fixture",acme_sh:"fixture"},
+         formats:{compose:1,config:1,data:1}, migrations:[],
+         compatibility:{host:["linux","rootful-docker","compose-v2"],architectures:["amd64","arm64"],
+             profiles:["net-transparent"],features_version:1}}
+    ' "${root}/config/spec.json" >"${manifestFixture}"
+    # 仅替换隔离夹具的外部信任和拉取入口；事务、候选、归属和回退均走生产代码。
+    dockerManifestVerifierCheck() { :; }
+    dockerManifestVerifySignature() { cmp -s -- "$1" "${manifestFixture}" && cmp -s -- "$2" "${signatureFixture}"; }
+    dockerPullManifestImages() {
+        [[ "$(dockerManifestImageReference sing-box)" == "${singImage}" &&
+            "$(dockerManifestImageReference net)" == "${netImage}" &&
+            "$(docker image inspect --format '{{.Id}}' "${singImage}")" == "${candidateImageId}" ]] &&
+            docker image inspect "${netImage}" >/dev/null
+    }
+    (dockerMain update --manifest "${manifestFixture}" --bundle "${signatureFixture}" \
+        --control-bundle "${controlFixture}") >"${TEST_ROOT}/transition-update.log" 2>&1 || fail 'TUN update failed'
+    [[ "$(readlink "${root}/bundle")" != "${oldBundle}" ]] || fail 'TUN update did not switch the control bundle'
+    updateCid=$(dockerTunContainer running)
+    updateToken=$(jq -er '.token' "${stateFile}")
+    for name in users.base config.json; do
+        original=${oldConfig}
+        [[ "${name}" != users.base ]] || original=${baseFile}
+        jq -e --slurpfile old "${original}" --argjson omitStack "${targetOmitsStack}" '
+            . == ($old[0] | if $omitStack then (.inbounds[] | select(.tag == "tun-in")) |= del(.stack) else . end)
+        ' "${root}/config/sing-box/${name}" >/dev/null || fail "TUN update did not migrate ${name} exactly"
+    done
+    tunTransitionProbe candidate "${candidateImageId}" "${oldCid}" "${oldToken}" || fail 'candidate TUN traffic failed'
+
+    (dockerMain rollback) >"${TEST_ROOT}/transition-rollback.log" 2>&1 || fail 'TUN rollback failed'
+    [[ "$(readlink "${root}/bundle")" == "${oldBundle}" ]] &&
+        cmp -s -- "${TEST_ROOT}/transition-spec.json" "${root}/config/spec.json" &&
+        cmp -s -- "${baseFile}" "${root}/config/sing-box/users.base" &&
+        cmp -s -- "${oldConfig}" "${root}/config/sing-box/config.json" ||
+        fail 'TUN rollback did not restore the original bundle, spec and configurations'
+    tunTransitionProbe rollback "${stableImageId}" "${updateCid}" "${updateToken}" || fail 'rollback TUN traffic failed'
+    printf 'docker-tun-transition-ok: %s -> %s -> %s\n' "${stableVersion}" "${expectedVersion#v}" "${stableVersion}"
+)
+
 (
     # 只在外层隔离命名空间构造真实远端，不挂宿主网络或修改生产 sysctl。
     targetServer=
@@ -269,6 +413,15 @@ printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner of
     ip netns exec padm-icmp-target ip -6 neigh replace 2001:db8:1::1 lladdr "${uplinkMac}" nud permanent dev icmp-peer
     printf '0 2147483647\n' >/proc/sys/net/ipv4/ping_group_range
     icmpProbe="${PROJECT_ROOT}/docker/tests/tun-icmp-real.py"
+    ip netns exec padm-icmp-target python3 "${icmpProbe}" \
+        serve "${TEST_ROOT}/icmp-ready" >"${TEST_ROOT}/icmp-target.log" 2>&1 &
+    targetServer=$!
+    for attempt in {1..50}; do
+        [[ ! -f "${TEST_ROOT}/icmp-ready" ]] || break
+        kill -0 "${targetServer}"
+        sleep 0.1
+    done
+    [[ -f "${TEST_ROOT}/icmp-ready" ]] || fail 'ICMP target did not become ready'
     ip -j -6 route get 2001:db8:2::200 >"${TEST_ROOT}/icmp-v6-route-baseline.log"
     python3 "${icmpProbe}" ipv6-baseline
     dockerComposeRun up --no-deps sing-box >"${TEST_ROOT}/icmp-v6-up.log" 2>&1
@@ -277,14 +430,17 @@ printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner of
     snapshot >"${TEST_ROOT}/icmp-v6-after.log"
     compareSnapshots "${TEST_ROOT}/icmp-v6-before.log" "${TEST_ROOT}/icmp-v6-after.log"
     ipv6RejectPackets() {
-        tail -n 1 "$1" | jq -er '[.nftables[] | .rule? | select(.chain == "output_udp_icmp") |
+        # 新旧布局分别从 output 和 output_udp_icmp 拒绝本机 IPv6 Echo。
+        tail -n 1 "$1" | jq -er '[.nftables[] | .rule? | select(.family == "inet" and .table == "sing-box" and
+          (.chain == "output_udp_icmp" or .chain == "output")) |
           .expr | select(any(.[]; .reject?.type == "icmpv6" and .reject?.expr == "no-route")) |
-          .[] | .counter?.packets // empty] | select(length == 1) | .[0]'
+          .[] | .counter?.packets // empty] | select(length > 0) | add'
     }
     rejectBefore=$(ipv6RejectPackets "${TEST_ROOT}/icmp-v6-before.log")
     rejectAfter=$(ipv6RejectPackets "${TEST_ROOT}/icmp-v6-after.log")
     ((rejectAfter > rejectBefore)) || fail 'IPv6 Echo did not hit the managed reject rule'
     printf 'docker-tun-ipv6-reject-ok: counter=%s→%s\n' "${rejectBefore}" "${rejectAfter}"
+    if [[ -n "${stableImage}" ]]; then tunTransition; fi
     dockerComposeRun down >"${TEST_ROOT}/icmp-v6-down.log" 2>&1
     [[ ! -e "${stateFile}" ]] || fail 'IPv6 scenario left TUN ownership'
     ip -j -6 route get 2001:db8:2::200 >"${TEST_ROOT}/icmp-v6-route-restored.log"
@@ -301,15 +457,6 @@ printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner of
     printf 'docker-tun-ipv6-neighbor-recovery-ok\n'
     ip -6 route del 2001:db8:2::200/128 via 2001:db8:1::2 dev icmp-uplink
     ip -6 addr del 2001:db8:1::1/64 dev icmp-uplink
-    ip netns exec padm-icmp-target python3 "${PROJECT_ROOT}/docker/tests/tun-icmp-real.py" \
-        serve "${TEST_ROOT}/icmp-ready" >"${TEST_ROOT}/icmp-target.log" 2>&1 &
-    targetServer=$!
-    for attempt in {1..50}; do
-        [[ ! -f "${TEST_ROOT}/icmp-ready" ]] || break
-        kill -0 "${targetServer}"
-        sleep 0.1
-    done
-    [[ -f "${TEST_ROOT}/icmp-ready" ]] || fail 'ICMP target did not become ready'
     for mode in direct filtered denied; do
         if [[ "${mode}" != denied ]]; then
             printf '0 2147483647\n' >/proc/sys/net/ipv4/ping_group_range

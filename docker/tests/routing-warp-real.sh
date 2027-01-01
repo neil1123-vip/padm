@@ -19,6 +19,9 @@ for core in "${cores[@]}"; do
     }
     chmod 0755 "/routing-cores/${core}"
 done
+singVersion=$(/routing-cores/sing-box version | awk '/^sing-box version / {print $3}')
+[[ -n "${singVersion}" ]]
+printf 'routing-warp-real: sing-box %s\n' "${singVersion}"
 export PADM_DOCKER_INSTALL_DIR="${TEST_ROOT}/state" PYTHONDONTWRITEBYTECODE=1
 # shellcheck source=/dev/null
 source "${PROJECT_ROOT}/install-docker.sh"
@@ -69,12 +72,32 @@ for mode in "${modes[@]}"; do
         if [[ "${core}" == xray ]]; then
             dockerGenerateXrayConfig "${TEST_ROOT}/${mode}.spec.json" "${TEST_ROOT}/${core}.${mode}.base"
         else
-            dockerGenerateSingBoxConfig "${TEST_ROOT}/${mode}.spec.json" "${TEST_ROOT}/${core}.${mode}.base"
+            dockerGenerateSingBoxConfig "${TEST_ROOT}/${mode}.spec.json" "${TEST_ROOT}/${core}.${mode}.base" "${singVersion}"
         fi
         dockerTrafficRender "${core}" "${TEST_ROOT}/${core}.${mode}.base" \
             '{"schema_version":1,"accounts":{}}' >"${TEST_ROOT}/${core}.${mode}.json"
     done
 done
+if [[ "${PADM_ROUTING_REAL_SCOPE:-}" != ips-resolved ]]; then
+    (
+        # 只读取夹具账户，确保失败路径也不会安装工具或注册 WARP。
+        # shellcheck source=/dev/null
+        source "${PROJECT_ROOT}/shell/core/bootstrap.sh"
+        export PADM_SINGBOX_BINARY=/routing-cores/sing-box PADM_WARP_DIR="${TEST_ROOT}/native-warp"
+        singBoxConfigPath="${PADM_WARP_DIR}/"
+        mkdir -p "${PADM_WARP_DIR}"
+        cat >"${PADM_WARP_DIR}/config" <<'EOF'
+private_key: AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=
+public_key: ISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A=
+reserved: [1,2,255]
+v6: 2606:4700:110:8a10::2/128
+EOF
+        installWarpReg() { return 1; }
+        unset address
+        addSingBoxWireGuardEndpoints IPv4
+        addSingBoxWireGuardEndpoints IPv6
+    )
+fi
 # 本地真实 WireGuard Peer 验证 userspace 加密链路，不注册或访问 Cloudflare。
 python3 "${PROJECT_ROOT}/docker/tests/routing-warp-real.py" "${TEST_ROOT}"
 printf 'docker-routing-warp-real-ok\n'
