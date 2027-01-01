@@ -802,6 +802,10 @@ xrayBinaryVersion() {
     awk 'NR == 1 && $1 == "Xray" { print "v"$2; exit }' <<<"${versionOutput}"
 }
 
+xraySocksFlatSettingsSupported() {
+    [[ "$1" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-].+)?$ ]] && xrayVersionAtLeast "$1" 25.10.15
+}
+
 getSingBoxCurrentVersion() {
     if singBoxInstalled; then
         singBoxBinaryVersion "$(coreSingBoxBinaryPath)"
@@ -836,8 +840,7 @@ runXrayConfigValidation() {
     local binary=$1
     local mode=$2
     local logFile=$3
-    local configDir
-    configDir=$(coreXrayConfigDir)
+    local configDir=${4:-$(coreXrayConfigDir)}
 
     : >"${logFile}" || return 1
     printf '核心: Xray\n二进制: %s\n配置目录: %s\n阶段: %s\n' "${binary}" "${configDir}" "${mode}" >>"${logFile}" || return 1
@@ -864,11 +867,11 @@ runXrayConfigValidation() {
 }
 
 validateXrayConfigWithBinary() {
-    runXrayConfigValidation "${1:-/etc/padm/xray/xray}" normal "${2:-$(coreTmpFilePath padm-core-xray-test.log)}"
+    runXrayConfigValidation "${1:-/etc/padm/xray/xray}" normal "${2:-$(coreTmpFilePath padm-core-xray-test.log)}" "${3:-}"
 }
 
 validateXrayConfigStrictWithBinary() {
-    runXrayConfigValidation "${1:-/etc/padm/xray/xray}" strict "${2:-$(coreTmpFilePath padm-core-xray-strict-test.log)}"
+    runXrayConfigValidation "${1:-/etc/padm/xray/xray}" strict "${2:-$(coreTmpFilePath padm-core-xray-strict-test.log)}" "${3:-}"
 }
 
 coreTmpFilePath() {
@@ -1105,13 +1108,51 @@ rollbackSingBoxMigrationOnExit() {
     singBoxUpgradeMigrationRollback "${PADM_SINGBOX_MIGRATION[backup]}"
 }
 
+singBoxHasWarpShards() {
+    local shardDir
+    shardDir=$(singBoxConfigShardDir) || return 1
+    [[ -f "${shardDir}wireguard_endpoints_IPv4.json" || -f "${shardDir}wireguard_endpoints_IPv6.json" ]]
+}
+
+singBoxWarpShardNeedsAllowedIpsChange() {
+    local file=$1 tag=${1##*/} implicit=$2
+    case "${tag}" in
+        wireguard_endpoints_IPv4.json | wireguard_endpoints_IPv6.json) ;;
+        *) return 1 ;;
+    esac
+    [[ ! -L "${file}" ]] || return 1
+    jq -es --arg tag "${tag%.json}" --argjson implicit "${implicit}" '
+        def nonempty: type == "string" and length > 0;
+        select(length == 1) | .[0] |
+        type == "object" and keys == ["endpoints"] and
+        (.endpoints | type == "array" and length == 1) and
+        (.endpoints[0] |
+            type == "object" and keys == ["address","peers","private_key","tag","type"] and
+            .tag == $tag and .type == "wireguard" and (.private_key | nonempty) and
+            (if $tag == "wireguard_endpoints_IPv4" then .address == ["172.16.0.2/32"]
+             else (.address | type == "array" and length == 1 and
+                    (.[0] | strings | contains(":") and endswith("/128"))) end) and
+            (.peers | type == "array" and length == 1) and
+            (.peers[0] |
+                type == "object" and .address == "162.159.192.1" and .port == 2408 and
+                (.public_key | nonempty) and
+                (.reserved | type == "array" and length == 3 and
+                    all(.[]; type == "number" and floor == . and . >= 0 and . <= 255)) and
+                (if $implicit then
+                    keys == ["address","allowed_ips","port","public_key","reserved"] and
+                    .allowed_ips == ["0.0.0.0/0","::/0"]
+                 else keys == ["address","port","public_key","reserved"] end)))
+    ' "${file}" >/dev/null
+}
+
 migrateSingBox116DeprecatedConfig() {
     local resultVar=$1
     local logFile=${2:-$(coreTmpFilePath padm-sing-box-116-migration.log)}
-    local mergedFile shardDir file facts backupDir tmpFile needsMigration
-    local hasShard=false
+    local targetVersion=${3:-} originalWarpDir=${4:-}
+    local mergedFile shardDir file facts='{}' backupDir tmpFile needsMigration mode
+    local hasShard=false migrateLegacy=true implicitWarpAllowedIps=false
     local carrierFile= defaultOutbound generatedHttpTag
-    local -a targets=() backupTargets=()
+    local -a targets=() backupTargets=() warpTargets=() backupFlags=()
 
     printf -v "${resultVar}" '%s' ''
     : >"${logFile}" || return 1
@@ -1122,9 +1163,17 @@ migrateSingBox116DeprecatedConfig() {
 
     mergedFile=$(singBoxMergedConfigFile)
     shardDir=$(singBoxConfigShardDir)
+    if [[ -n "${targetVersion}" ]]; then
+        if ! singBoxVersionAtLeast "${targetVersion}" 1.14.0; then migrateLegacy=false; fi
+        if singBoxWarpImplicitAllowedIps "${targetVersion}"; then implicitWarpAllowedIps=true; fi
+    fi
     for file in "${shardDir}"*.json; do
         [[ -f "${file}" ]] || continue
         targets+=("${file}")
+        if [[ -n "${targetVersion}" && ( -z "${originalWarpDir}" || ! -L "${originalWarpDir%/}/${file##*/}" ) ]] &&
+            singBoxWarpShardNeedsAllowedIpsChange "${file}" "${implicitWarpAllowedIps}" 2>>"${logFile}"; then
+            warpTargets+=("${file}")
+        fi
         hasShard=true
     done
     if [[ "${hasShard}" != "true" && -f "${mergedFile}" ]]; then
@@ -1134,12 +1183,7 @@ migrateSingBox116DeprecatedConfig() {
         printf '无法检查: 未找到 sing-box JSON 配置文件\n' >>"${logFile}"
         return 2
     fi
-    backupTargets=("${targets[@]}")
-    if [[ "${hasShard}" == "true" && -f "${mergedFile}" ]]; then
-        backupTargets+=("${mergedFile}")
-    fi
-
-    if ! facts=$(jq -s '
+    if [[ "${migrateLegacy}" == true ]] && ! facts=$(jq -s '
         def nonempty: type == "string" and length > 0;
         def dns_rules: .[] | .dns.rules[]? | recurse(.rules[]?);
         def dns_configs: .[] | .. | objects | .dns? | select(type == "object");
@@ -1209,8 +1253,15 @@ migrateSingBox116DeprecatedConfig() {
         printf '失败: padm-local DNS resolver 已存在但不是 local 类型，无法迁移 domain_strategy\n' >>"${logFile}"
         return 1
     fi
-    needsMigration=$(jq -r '.needs_migration' <<<"${facts}")
-    [[ "${needsMigration}" == "true" ]] || return 0
+    needsMigration=$(jq -r '.needs_migration // false' <<<"${facts}") || return 1
+    if [[ "${needsMigration}" != "true" ]]; then
+        [[ "${#warpTargets[@]}" -gt 0 ]] || return 0
+        targets=("${warpTargets[@]}")
+    fi
+    backupTargets=("${targets[@]}")
+    if [[ "${hasShard}" == "true" && -f "${mergedFile}" ]]; then
+        backupTargets+=("${mergedFile}")
+    fi
 
     if [[ "$(jq -r '.needs_http_default' <<<"${facts}")" == "true" ]]; then
         defaultOutbound=$(jq -r 'if .route_final != "" then .route_final else .first_outbound end' <<<"${facts}")
@@ -1242,7 +1293,9 @@ migrateSingBox116DeprecatedConfig() {
         done
     fi
 
-    checkLogBackupCreate backupDir "${backupTargets[@]}" || {
+    # WARP 分片含私钥，保留本机已有的访问权限。
+    if [[ "${#warpTargets[@]}" -gt 0 ]]; then backupFlags=(--preserve-mode); fi
+    checkLogBackupCreate backupDir "${backupFlags[@]}" "${backupTargets[@]}" || {
         printf '失败: 迁移前配置备份失败\n' >>"${logFile}"
         return 1
     }
@@ -1252,12 +1305,20 @@ migrateSingBox116DeprecatedConfig() {
     padmRegisterExitRollback rollbackSingBoxMigrationOnExit
 
     for file in "${targets[@]}"; do
+        mode=644
+        if [[ "${#backupFlags[@]}" -gt 0 ]] && ! mode=$(stat -Lc %a -- "${file}"); then
+            printf '失败: 无法读取配置权限：%s\n' "${file}" >>"${logFile}"
+            padmRunRollback rollbackSingBoxMigrationOnExit || true
+            return 1
+        fi
         padmCreateTempFileForTarget tmpFile "${file}" migrate || {
             printf '失败: 无法创建迁移临时文件：%s\n' "${file}" >>"${logFile}"
             padmRunRollback rollbackSingBoxMigrationOnExit || true
             return 1
         }
-        if ! jq --argjson facts "${facts}" --arg carrierFile "${carrierFile}" --arg currentFile "${file}" '
+        if ! jq --argjson facts "${facts}" --arg carrierFile "${carrierFile}" --arg currentFile "${file}" \
+            --argjson implicitWarpAllowedIps "${implicitWarpAllowedIps}" \
+            --args '
             def nonempty: type == "string" and length > 0;
             def response_enabled: .match_response? == true;
             def rule_set_tags:
@@ -1317,7 +1378,7 @@ migrateSingBox116DeprecatedConfig() {
                          end
                      else .rules += [$rule]
                      end) | .rules);
-            walk(
+            def migrate_deprecated: walk(
                 if type == "object" and has("domain_strategy") then
                     if has("domain_resolver") then error("domain_strategy 与 domain_resolver 冲突")
                     elif (.domain_strategy | type) != "string" then error("domain_strategy 不是字符串")
@@ -1367,14 +1428,19 @@ migrateSingBox116DeprecatedConfig() {
                 .route = (.route // {})
                 | .http_clients = ((.http_clients // []) + [{tag: $facts.generated_http_tag, detour: $facts.default_outbound}])
                 | .route.default_http_client = $facts.generated_http_tag
+              else . end;
+            (if $facts.needs_migration then migrate_deprecated else . end)
+            | if ($ARGS.positional | index($currentFile)) != null then
+                if $implicitWarpAllowedIps then del(.endpoints[0].peers[0].allowed_ips)
+                else .endpoints[0].peers[0].allowed_ips = ["0.0.0.0/0","::/0"] end
               else . end
-        ' "${file}" >"${tmpFile}" 2>>"${logFile}"; then
+        ' "${warpTargets[@]}" <"${file}" >"${tmpFile}" 2>>"${logFile}"; then
             padmRemoveCleanupPath "${tmpFile}"
             printf '失败: 迁移配置失败：%s\n' "${file}" >>"${logFile}"
             padmRunRollback rollbackSingBoxMigrationOnExit || true
             return 1
         fi
-        if ! commitGeneratedJsonFile "${tmpFile}" "${file}" 644; then
+        if ! commitGeneratedJsonFile "${tmpFile}" "${file}" "${mode}"; then
             padmRemoveCleanupPath "${tmpFile}"
             printf '失败: 写入迁移配置失败：%s\n' "${file}" >>"${logFile}"
             padmRunRollback rollbackSingBoxMigrationOnExit || true
@@ -1383,7 +1449,7 @@ migrateSingBox116DeprecatedConfig() {
         printf '已迁移: %s\n' "${file}" >>"${logFile}"
     done
 
-    if ! jq -s -e '
+    if [[ "${needsMigration}" == true ]] && ! jq -s -e '
         def nonempty: type == "string" and length > 0;
         def dns_rules: .[] | .dns.rules[]? | recurse(.rules[]?);
         def rule_sets: .[] | .route.rule_set[]? | select(type == "object");
@@ -1556,11 +1622,14 @@ validateSingBoxPrereleaseConfigWithMigration() {
     local version=$2
     local logFile=$3
     local originalConfDir originalShardDir shardName stagingRoot stagingConfDir migrationLog file
-    local migrationBackup= validationRc=0
+    local migrationBackup= validationRc=0 auditLegacy=true
 
     if ! singBoxVersionAtLeast "${version}" 1.14.0; then
-        validateSingBoxConfigWithBinary "${binary}" "${logFile}"
-        return $?
+        if ! singBoxHasWarpShards; then
+            validateSingBoxConfigWithBinary "${binary}" "${logFile}"
+            return $?
+        fi
+        auditLegacy=false
     fi
     originalConfDir=$(singBoxConfigConfDir) || return 1
     originalShardDir=$(singBoxConfigShardDir) || return 1
@@ -1579,12 +1648,14 @@ validateSingBoxPrereleaseConfigWithMigration() {
             removeManagedFileIfPresent "${stagingConfDir}/config.json" || exit 1
             break
         done
-        if ! migrateSingBox116DeprecatedConfig migrationBackup "${migrationLog}"; then
+        if ! migrateSingBox116DeprecatedConfig migrationBackup "${migrationLog}" "${version}" "${originalShardDir}"; then
             [[ -n "${migrationBackup}" ]] && padmRemoveCleanupPath "${migrationBackup}"
             exit 1
         fi
-        collectSingBoxCompatibilityFindings "${stagingRoot}/risk.status" "${stagingRoot}/risk.log" "${stagingRoot}/risk.warn" || validationRc=$?
-        cat "${stagingRoot}/risk.log" >>"${migrationLog}" || validationRc=1
+        if [[ "${auditLegacy}" == true ]]; then
+            collectSingBoxCompatibilityFindings "${stagingRoot}/risk.status" "${stagingRoot}/risk.log" "${stagingRoot}/risk.warn" || validationRc=$?
+            cat "${stagingRoot}/risk.log" >>"${migrationLog}" || validationRc=1
+        fi
         if [[ "${validationRc}" -eq 0 ]]; then
             validateSingBoxConfigWithBinary "${binary}" "${logFile}" || validationRc=$?
         fi
@@ -1677,6 +1748,64 @@ appendXrayCompatibilityHints() {
             printf -- '- XHTTP / WS / HTTPUpgrade 如前置 CDN 或反代，建议显式复核 sockopt.trustedXForwardedFor。\n'
             printf -- '- Xray 26.5.9 起 echForceQuery 不再控制 ECH 行为；legacy reverse 会被拒绝，请迁移到 VLESS Reverse Proxy。\n'
         } >>"${logFile}"
+    fi
+    if grep -Fq 'SOCKS outbound "settings.servers"' "${logFile}"; then
+        printf '\n[padm 兼容性提示]\n- 请将自定义 SOCKS 出站的 address、port、user、pass 移到 settings 下。\n' >>"${logFile}"
+    fi
+}
+
+stageXrayManagedSocksConfig() {
+    local version=$1 stageDir=$2 socksSource=${3:-}
+    local configDir configFile file converted flatSettings=false
+    configDir=$(coreXrayConfigDir) || return 1
+    configFile=$(padmManagedFilePath "${configDir}" socks5_outbound.json) || return 1
+    [[ -f "${configFile}" && ! -L "${configFile}" ]] || return 0
+    if [[ -n "${socksSource}" ]]; then
+        cat -- "${configFile}" >"${socksSource}" || return 1
+        configFile=${socksSource}
+    fi
+    if xraySocksFlatSettingsSupported "${version}"; then flatSettings=true; fi
+
+    # 仅转换与菜单生成结构完全一致的文件，避免丢失自定义字段。
+    # 含注释等格式由候选 Xray 校验，迁移不改写原分片。
+    converted=$(jq -Rsc --argjson flat "${flatSettings}" '
+        def legacy: {servers:[{address, port, users:[{user, pass}]}]};
+        def managed:
+            keys == ["address","pass","port","user"] and
+            all(.address, .user, .pass; type == "string" and length > 0) and
+            (.port | type == "number" and . >= 1 and . <= 65535 and floor == .);
+        (try fromjson catch empty) as $config
+        | $config.outbounds[0].settings? | objects | . as $settings
+        | select($config == {outbounds:[{tag:"socks5_outbound", protocol:"socks", settings:$settings}]})
+        | if $flat then
+            .servers[0]? | objects | {address, port} + (.users[0]? | objects)
+            | select(managed and legacy == $settings)
+          else select(managed) | legacy end
+        | {outbounds:[{protocol:"socks", tag:"socks5_outbound", settings:.}]}
+    ' "${configFile}") || return 1
+    [[ -n "${converted}" ]] || return 0
+
+    mkdir -m 0700 -- "${stageDir}" || return 1
+    # 其余分片沿用原路径的内容及符号链接解析。
+    for file in "${configDir}"/* "${configDir}"/.[!.]* "${configDir}"/..?*; do
+        [[ -e "${file}" || -L "${file}" ]] || continue
+        [[ "${file##*/}" != socks5_outbound.json && ( ! -d "${file}" || -L "${file}" ) ]] || continue
+        ln -s -- "${file}" "${stageDir}/${file##*/}" || return 1
+    done
+    (umask 077; set -C; printf '%s\n' "${converted}" >"${stageDir}/socks5_outbound.json") || return 1
+    printf '%s\n' "${stageDir}"
+}
+
+xraySocksConfigState() {
+    local file=$1
+    if [[ ! -e "${file}" && ! -L "${file}" ]]; then
+        printf 'absent\n'
+        return 0
+    fi
+    # 核对分片及链接目标的类型、权限、文件身份和内容。
+    stat -c '%f %d:%i' -- "${file}" || return 1
+    if [[ -f "${file}" ]]; then
+        stat -Lc '%f %d:%i' -- "${file}" && sha256sum <"${file}"
     fi
 }
 
@@ -1835,7 +1964,7 @@ checkXrayPrereleaseCompatibility() {
     local version=${1:-}
     local logFile=${2:-$(coreTmpFilePath padm-core-xray-prerelease-audit.log)}
     local retainedTmpDirVar=${3:-}
-    local downloadedBinary= downloadTmpDir= resolvedVersion= actualVersion=
+    local downloadedBinary= downloadTmpDir= resolvedVersion= actualVersion= validationDir=
     local riskStatus="${logFile}.risk.status"
     local riskLog="${logFile}.risk.log"
     local riskWarn="${logFile}.risk.warn"
@@ -1885,7 +2014,12 @@ checkXrayPrereleaseCompatibility() {
         return 1
     fi
 
-    validateXrayConfigWithBinary "${downloadedBinary}" "${validateLog}" || validateRc=$?
+    if ! validationDir=$(stageXrayManagedSocksConfig "${actualVersion}" "${downloadTmpDir}/config" 2>>"${logFile}"); then
+        padmRemoveCleanupPath "${downloadTmpDir}"
+        xrayPrereleaseCompatibilityCard "失败" "无法准备目标 SOCKS 配置" "排查日志: ${logFile}"
+        return 1
+    fi
+    validateXrayConfigWithBinary "${downloadedBinary}" "${validateLog}" "${validationDir}" || validateRc=$?
     {
         printf '\n[运行校验]\n'
         cat "${validateLog}" 2>/dev/null || true
@@ -1901,7 +2035,7 @@ checkXrayPrereleaseCompatibility() {
         xrayPrereleaseCompatibilityCard "失败" "运行校验失败" "目标版本: ${resolvedVersion}" "排查日志: ${logFile}"
         return 1
     fi
-    validateXrayConfigStrictWithBinary "${downloadedBinary}" "${strictLog}" || strictRc=$?
+    validateXrayConfigStrictWithBinary "${downloadedBinary}" "${strictLog}" "${validationDir}" || strictRc=$?
     {
         printf '\n[严格校验]\n'
         cat "${strictLog}" 2>/dev/null || true
@@ -1918,6 +2052,7 @@ checkXrayPrereleaseCompatibility() {
         return 1
     fi
     if [[ -n "${retainedTmpDirVar}" ]]; then
+        [[ -z "${validationDir}" ]] || padmRemoveCleanupPath "${validationDir}" || return 1
         printf -v "${retainedTmpDirVar}" '%s' "${downloadTmpDir}"
         completionMessage="预检通过，确认后安装本次已校验文件"
     else
@@ -2031,7 +2166,7 @@ restoreCoreOptionalFileBackup() {
 rollbackDownloadedCoreBinaryInstallOnExit() {
     [[ "${PADM_CORE_BINARY_INSTALL[active]:-false}" == true ]] || return 0
     PADM_CORE_BINARY_INSTALL[active]=false
-    local status=0 backup
+    local status=0 backup socksStage=${PADM_CORE_BINARY_INSTALL[socksStage]:-}
 
     # 未替换核心时只恢复配置和原运行态，不触碰运行中的旧文件。
     if [[ "${PADM_CORE_BINARY_INSTALL[prepared]:-true}" != true ]]; then
@@ -2044,6 +2179,23 @@ rollbackDownloadedCoreBinaryInstallOnExit() {
         fi
     elif runCoreServiceActionAllowFailure "${PADM_CORE_BINARY_INSTALL[action]}" stop; then
         # 新服务含待启动任务必须先停止，之后才允许恢复旧文件。
+        # 同目录重命名成功后暂存文件才会消失，包含重命名后命令中断的情况。
+        if [[ -n "${socksStage}" && ! -e "${socksStage}" && ! -L "${socksStage}" ]]; then
+            local socksConfig=${PADM_CORE_BINARY_INSTALL[socksConfig]}
+            local socksBackup=${PADM_CORE_BINARY_INSTALL[socksBackup]} socksRestore=
+            if [[ ! -f "${socksBackup}" || -L "${socksBackup}" ]] ||
+                ! padmCreateTempFileForTarget socksRestore "${socksConfig}" restore ||
+                ! cp -p -- "${socksBackup}" "${socksRestore}" ||
+                ! chmod "${PADM_CORE_BINARY_INSTALL[socksMode]}" "${socksRestore}"; then
+                status=1
+            elif [[ "$(xraySocksConfigState "${socksConfig}")" != "${PADM_CORE_BINARY_INSTALL[socksStageState]}" ]]; then
+                errorCard "SOCKS 配置在替换后发生变化，已保留现场分片和备份"
+                status=1
+            elif ! mv -fT -- "${socksRestore}" "${socksConfig}"; then
+                status=1
+            fi
+            [[ -z "${socksRestore}" ]] || padmRemoveCleanupPath "${socksRestore}" || status=1
+        fi
         if [[ -n "${PADM_CORE_BINARY_INSTALL[migrationBackup]:-}" ]]; then
             if ! checkLogBackupRestore "${PADM_CORE_BINARY_INSTALL[migrationBackup]}"; then
                 status=1
@@ -2074,6 +2226,7 @@ rollbackDownloadedCoreBinaryInstallOnExit() {
     fi
     for backup in "${PADM_CORE_BINARY_INSTALL[binaryBackup]:-}" \
         "${PADM_CORE_BINARY_INSTALL[cronetBackup]:-}" "${PADM_CORE_BINARY_INSTALL[migrationBackup]:-}" \
+        "${PADM_CORE_BINARY_INSTALL[socksBackup]:-}" \
         "${PADM_CORE_BINARY_INSTALL[backupRoot]:-}"; do
         [[ -n "${backup}" ]] || continue
         if [[ "${status}" == 0 ]]; then
@@ -2082,7 +2235,7 @@ rollbackDownloadedCoreBinaryInstallOnExit() {
             padmForgetCleanupPath "${backup}"
         fi
     done
-    [[ "${status}" == 0 ]] || errorCard "${PADM_CORE_BINARY_INSTALL[name]} 安装失败或取消后恢复失败，请手动检查服务和备份: ${PADM_CORE_BINARY_INSTALL[binaryBackup]:-} ${PADM_CORE_BINARY_INSTALL[cronetBackup]:-} ${PADM_CORE_BINARY_INSTALL[migrationBackup]:-}"
+    [[ "${status}" == 0 ]] || errorCard "${PADM_CORE_BINARY_INSTALL[name]} 安装失败或取消后恢复失败，请手动检查服务和备份: ${PADM_CORE_BINARY_INSTALL[binaryBackup]:-} ${PADM_CORE_BINARY_INSTALL[cronetBackup]:-} ${PADM_CORE_BINARY_INSTALL[migrationBackup]:-} ${PADM_CORE_BINARY_INSTALL[socksBackup]:-}"
     return "${status}"
 }
 
@@ -2090,8 +2243,9 @@ installDownloadedXrayBinary() {
     local version=$1
     local tmpDir=${2:-}
     local oldBinary backupBinary= newBinary logFile installedVersion actualVersion
+    local validationDir= socksConfig socksSource socksState socksBackup= socksMode= socksStage= socksStageState=
     local reusedPreparedDir=false
-    local rc
+    local rc commitError=
     logFile=$(coreTmpFilePath padm-core-xray-upgrade-test.log)
     [[ -n "${tmpDir}" ]] && reusedPreparedDir=true
     if [[ -z "${tmpDir}" ]]; then
@@ -2121,15 +2275,30 @@ installDownloadedXrayBinary() {
             return 1
         fi
     fi
-    if xrayConfigInstalled && ! validateXrayConfigWithBinary "${newBinary}" "${logFile}"; then
+    if ! socksConfig=$(padmManagedFilePath "$(coreXrayConfigDir)" socks5_outbound.json) ||
+        ! socksState=$(xraySocksConfigState "${socksConfig}") ||
+        ! socksSource=$(mktemp -- "${tmpDir}/socks5-source.XXXXXX") ||
+        ! validationDir=$(stageXrayManagedSocksConfig "${version}" "${tmpDir}/config" "${socksSource}" 2>"${logFile}"); then
         padmRemoveCleanupPath "${tmpDir}"
+        xrayConfigValidationFailureCard "无法准备目标 SOCKS 配置" "排查日志: ${logFile}"
+        return 1
+    fi
+    if xrayConfigInstalled && ! validateXrayConfigWithBinary "${newBinary}" "${logFile}" "${validationDir}"; then
+        padmRemoveCleanupPath "${tmpDir}"
+        appendXrayCompatibilityHints "${logFile}"
         xrayConfigValidationFailureCard "已取消升级" "排查日志: ${logFile}"
         return 1
     fi
-    if [[ "${reusedPreparedDir}" == "true" ]] && xrayConfigInstalled && ! validateXrayConfigStrictWithBinary "${newBinary}" "${logFile}"; then
+    if [[ "${reusedPreparedDir}" == "true" ]] && xrayConfigInstalled &&
+        ! validateXrayConfigStrictWithBinary "${newBinary}" "${logFile}" "${validationDir}"; then
         padmRemoveCleanupPath "${tmpDir}"
         appendXrayCompatibilityHints "${logFile}"
         xrayConfigValidationFailureCard "已取消升级" "严格校验失败，排查日志: ${logFile}"
+        return 1
+    fi
+    if [[ "$(xraySocksConfigState "${socksConfig}")" != "${socksState}" ]]; then
+        padmRemoveCleanupPath "${tmpDir}"
+        statusCard "Xray-core 更新失败" "SOCKS 配置在校验期间发生变化，请重试"
         return 1
     fi
 
@@ -2149,7 +2318,20 @@ installDownloadedXrayBinary() {
             return 1
         fi
     fi
+    if [[ -n "${validationDir}" ]]; then
+        if [[ -L "${socksConfig}" ]] || ! socksMode=$(stat -c %a -- "${socksConfig}") ||
+            ! padmCreateTempFileForTarget socksBackup "${socksConfig}" bak ||
+            ! backupManagedFileToPath "${socksConfig}" "${socksBackup}" "${socksMode}" ||
+            ! cmp -s -- "${socksSource}" "${socksBackup}"; then
+            [[ -z "${socksBackup}" ]] || padmRemoveCleanupPath "${socksBackup}" || true
+            [[ -z "${backupBinary}" ]] || padmRemoveCleanupPath "${backupBinary}" || true
+            padmRemoveCleanupPath "${tmpDir}"
+            errorCard "Xray-core SOCKS 配置已变化或无法备份，请重试"
+            return 1
+        fi
+    fi
     local -A PADM_CORE_BINARY_INSTALL=([active]=true [prepared]=false [name]=Xray-core [binary]="${oldBinary}" [binaryBackup]="${backupBinary}" \
+        [socksConfig]="${socksConfig}" [socksBackup]="${socksBackup}" [socksMode]="${socksMode}" \
         [action]=handleXray [running]=xrayRunning [wasRunning]=false)
     local PADM_EXIT_ROLLBACK_OWNER=${PADM_EXIT_ROLLBACK_OWNER:-}
     local -a PADM_EXIT_ROLLBACKS=("${PADM_EXIT_ROLLBACKS[@]}")
@@ -2161,11 +2343,37 @@ installDownloadedXrayBinary() {
         statusCard "Xray-core 更新失败" "Xray 服务停止失败，已取消替换" "排查日志: ${logFile}"
         return 1
     fi
-    PADM_CORE_BINARY_INSTALL[prepared]=true
-    if ! commitStagedCoreInstallFile "${newBinary}" "${oldBinary}" 755; then
+    if [[ "$(xraySocksConfigState "${socksConfig}")" != "${socksState}" ]]; then
         padmRunRollback rollbackDownloadedCoreBinaryInstallOnExit || true
         padmRemoveCleanupPath "${tmpDir}"
-        statusCard "Xray-core 更新失败" "安装文件提交失败" "排查日志: ${logFile}"
+        statusCard "Xray-core 更新失败" "SOCKS 配置在停服期间发生变化，请重试"
+        return 1
+    fi
+    PADM_CORE_BINARY_INSTALL[prepared]=true
+    if ! commitStagedCoreInstallFile "${newBinary}" "${oldBinary}" 755; then
+        commitError="核心二进制提交失败"
+    elif [[ -n "${validationDir}" ]] &&
+        ! { padmCreateTempFileForTarget socksStage "${socksConfig}" install &&
+            cp -- "${validationDir}/socks5_outbound.json" "${socksStage}" &&
+            chmod "${socksMode}" "${socksStage}" &&
+            socksStageState=$(xraySocksConfigState "${socksStage}"); }; then
+        commitError="SOCKS 配置提交失败"
+    elif [[ "$(xraySocksConfigState "${socksConfig}")" != "${socksState}" ]]; then
+        commitError="SOCKS 配置在替换核心期间发生变化，请重试"
+    elif [[ -n "${socksStage}" ]]; then
+        PADM_CORE_BINARY_INSTALL[socksStageState]=${socksStageState}
+        PADM_CORE_BINARY_INSTALL[socksStage]=${socksStage}
+        if mv -fT -- "${socksStage}" "${socksConfig}"; then
+            padmForgetCleanupPath "${socksStage}"
+        else
+            commitError="SOCKS 配置提交失败"
+        fi
+    fi
+    if [[ -n "${commitError}" ]]; then
+        padmRunRollback rollbackDownloadedCoreBinaryInstallOnExit || true
+        [[ -z "${socksStage}" ]] || padmRemoveCleanupPath "${socksStage}"
+        padmRemoveCleanupPath "${tmpDir}"
+        statusCard "Xray-core 更新失败" "${commitError}" "排查日志: ${logFile}"
         return 1
     fi
     runCoreServiceActionAllowFailure handleXray start || true
@@ -2175,6 +2383,7 @@ installDownloadedXrayBinary() {
         successCard "Xray-core更新成功" "当前版本: ${installedVersion}"
         padmRemoveCleanupPath "${tmpDir}"
         [[ -n "${backupBinary}" ]] && padmRemoveCleanupPath "${backupBinary}" || true
+        [[ -z "${socksBackup}" ]] || padmRemoveCleanupPath "${socksBackup}" || true
         return 0
     fi
     if [[ "${installedVersion}" != "${version}" ]]; then
@@ -2230,8 +2439,8 @@ installDownloadedSingBoxBinary() {
     local PADM_EXIT_ROLLBACK_OWNER=${PADM_EXIT_ROLLBACK_OWNER:-}
     local -a PADM_EXIT_ROLLBACKS=("${PADM_EXIT_ROLLBACKS[@]}")
     padmRegisterExitRollback rollbackDownloadedCoreBinaryInstallOnExit
-    if singBoxConfigInstalled && singBoxVersionAtLeast "${version}" 1.14.0 &&
-        ! migrateSingBox116DeprecatedConfig 'PADM_CORE_BINARY_INSTALL[migrationBackup]' "${logFile}.migration"; then
+    if singBoxConfigInstalled && { singBoxVersionAtLeast "${version}" 1.14.0 || singBoxHasWarpShards; } &&
+        ! migrateSingBox116DeprecatedConfig 'PADM_CORE_BINARY_INSTALL[migrationBackup]' "${logFile}.migration" "${version}"; then
         padmRemoveCleanupPath "${tmpDir}"
         statusCard "sing-box 配置迁移失败" "已取消升级" "排查日志: ${logFile}.migration"
         return 1

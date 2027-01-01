@@ -305,16 +305,22 @@ EOF
 }
 EOF
     fi
-    # socks5 outbound
+    # SOCKS5 出站需兼容只支持 servers 的旧版核心。
     if [[ "${tag}" == *socks5* ]]; then
-        local socks5Outbound
+        local socks5Outbound flatSettings=false
+        if xraySocksFlatSettingsSupported "$(coreXrayCurrentVersion)"; then
+            flatSettings=true
+        fi
         socks5Outbound=$(jq -n \
           --arg tag "${tag}" \
           --arg address "${socks5RoutingOutboundIP}" \
           --argjson port "${socks5RoutingOutboundPort}" \
           --arg user "${socks5RoutingOutboundUserName}" \
           --arg pass "${socks5RoutingOutboundPassword}" \
-          '{outbounds:[{protocol:"socks", tag:$tag, settings:{servers:[{address:$address, port:$port, users:[{user:$user, pass:$pass}]}]}}]}') || return 1
+          --argjson flat "${flatSettings}" '
+          (if $flat then {address:$address, port:$port, user:$user, pass:$pass}
+           else {servers:[{address:$address, port:$port, users:[{user:$user, pass:$pass}]}]} end) as $settings
+          | {outbounds:[{protocol:"socks", tag:$tag, settings:$settings}]}') || return 1
         writeRoutingJsonConfig "${xrayConfigPath}${tag}.json" <<<"${socks5Outbound}" || return 1
     fi
     if [[ "${tag}" == *wireguard_out_IPv4* ]]; then
@@ -407,10 +413,27 @@ removeSingBoxConfig() {
 }
 
 
+singBoxWarpImplicitAllowedIps() {
+    local version=${1#v} base channel serial
+    if [[ "${version}" =~ ^(.+)-padm\.[0-9]+$ ]]; then
+        version=${BASH_REMATCH[1]}
+    fi
+    [[ "${version}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-(alpha|beta|rc)\.(0|[1-9][0-9]*))?$ ]] || return 1
+    base=${BASH_REMATCH[1]}
+    channel=${BASH_REMATCH[3]}
+    serial=${BASH_REMATCH[4]}
+    if [[ "${base}" != 1.15.0 ]]; then
+        singBoxVersionAtLeast "${base}" 1.15.0
+        return
+    fi
+    [[ -z "${channel}" || "${channel}" == rc || ( "${channel}" == beta && "${serial}" != [0-4] ) ]]
+}
+
 # 初始化 WARP 出站信息
 addSingBoxWireGuardEndpoints() {
     local type=$1
     local addressValue="${address:-}"
+    local allowedIps='"allowed_ips": ["0.0.0.0/0","::/0"],'
 
     readConfigWarpReg || return 1
     if [[ -z "${addressValue}" ]]; then
@@ -419,6 +442,9 @@ addSingBoxWireGuardEndpoints() {
         else
             addressValue="172.16.0.2/32"
         fi
+    fi
+    if singBoxWarpImplicitAllowedIps "$(getSingBoxCurrentVersion)"; then
+        allowedIps=
     fi
 
     writeRoutingJsonConfig "${singBoxConfigPath}wireguard_endpoints_${type}.json" <<EOF || return 1
@@ -436,8 +462,8 @@ addSingBoxWireGuardEndpoints() {
                   "address": "162.159.192.1",
                   "port": 2408,
                   "public_key": "${publicKeyWarpReg}",
-                  "reserved":${reservedWarpReg},
-                  "allowed_ips": ["0.0.0.0/0","::/0"]
+                  ${allowedIps}
+                  "reserved":${reservedWarpReg}
                 }
             ]
         }

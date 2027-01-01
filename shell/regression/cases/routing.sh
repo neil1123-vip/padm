@@ -438,12 +438,36 @@ JSON
     socks5RoutingOutboundPort=1080
     socks5RoutingOutboundUserName="user"
     socks5RoutingOutboundPassword="pass"
-    addXrayOutbound "socks5_outbound"
-    jq -e '
-      .outbounds[0].protocol == "socks" and
-      .outbounds[0].settings.servers[0].address == "127.0.0.1" and
-      .outbounds[0].settings.servers[0].port == 1080
-    ' "${configPath}socks5_outbound.json" >/dev/null
+    (
+        local PADM_XRAY_CONF_DIR="${configPath}/" coreInstallType=1
+        local config="${configPath}socks5_outbound.json" version=v25.9.11 expected stageDir
+        local stageRoot="${routingRoot}/socks-stage"
+        mkdir -p "${stageRoot}" || exit 1
+        coreXrayCurrentVersion() { printf '%s\n' "${version}"; }
+        menuLine() { printf '%s\n' "$*"; }
+        addXrayOutbound "socks5_outbound" || exit 1
+        jq -e '
+            .outbounds[0].settings == {servers:[{address:"127.0.0.1", port:1080, users:[{user:"user", pass:"pass"}]}]}
+        ' "${config}" >/dev/null || exit 1
+        cp "${config}" "${stageRoot}/legacy.json" || exit 1
+        stageDir=$(stageXrayManagedSocksConfig v26.12.31 "${stageRoot}/upgrade") || exit 1
+        [[ "${stageDir}" == "${stageRoot}/upgrade" && ! -L "${stageDir}/socks5_outbound.json" ]] || exit 1
+        cmp -s "${config}" "${stageRoot}/legacy.json" || exit 1
+        [[ -L "${stageDir}/IPv4_outbound.json" ]] || exit 1
+        jq -e '
+            .outbounds[0].settings == {address:"127.0.0.1", port:1080, user:"user", pass:"pass"}
+        ' "${stageDir}/socks5_outbound.json" >/dev/null || exit 1
+        version=v26.12.31
+        addXrayOutbound "socks5_outbound" || exit 1
+        jq -e --slurp '.[0] == .[1]' "${config}" "${stageDir}/socks5_outbound.json" >/dev/null || exit 1
+        expected=$(showXrayRoutingRules socks5_outbound) || exit 1
+        [[ "${expected}" == *'127.0.0.1'* && "${expected}" == *'1080'* ]] || exit 1
+        stageDir=$(stageXrayManagedSocksConfig v25.9.11 "${stageRoot}/downgrade") || exit 1
+        jq -e --slurp '.[0] == .[1]' "${stageRoot}/legacy.json" "${stageDir}/socks5_outbound.json" >/dev/null || exit 1
+        updateRoutingJsonConfig "${config}" '.outbounds[0].settings.level = 2' || exit 1
+        stageDir=$(stageXrayManagedSocksConfig v25.9.11 "${stageRoot}/custom") || exit 1
+        [[ -z "${stageDir}" && ! -e "${stageRoot}/custom" ]]
+    ) || return 1
     writeRoutingJsonConfig "${configPath}socks5_outbound.json" <<'JSON'
 {"outbounds":[{"protocol":"socks","tag":"old"}]}
 JSON
@@ -486,6 +510,18 @@ JSON
       .endpoints[0].private_key == "warp-secret" and
       .endpoints[0].peers[0].reserved == [1,2,3]
     ' "${singBoxConfigPath}wireguard_endpoints_IPv4.json" >/dev/null
+    (
+        local sample version
+        getSingBoxCurrentVersion() { printf '%s\n' "${version}"; }
+        for sample in v1.14.12-padm.2:true v1.15.0-beta.4-padm.1:true v1.15.0-beta.5-padm.1:false v1.15.0:false; do
+            version=${sample%:*}
+            addSingBoxWireGuardEndpoints IPv4 || exit 1
+            jq -e --argjson present "${sample#*:}" '
+              .endpoints[0].peers[0] |
+              if $present then .allowed_ips == ["0.0.0.0/0","::/0"] else has("allowed_ips") | not end
+            ' "${singBoxConfigPath}wireguard_endpoints_IPv4.json" >/dev/null || exit 1
+        done
+    ) || return 1
     originalContent=$(<"${singBoxConfigPath}wireguard_endpoints_IPv4.json")
     reservedWarpReg=
     if addSingBoxWireGuardEndpoints IPv4 2>/dev/null; then

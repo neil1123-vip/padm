@@ -2018,6 +2018,188 @@ runCoreUpgradePendingStartRollbackRegression() (
         grep -q 'Xray-core更新成功' "${REGRESSION_SUCCESS_CARD_LOG}"
         ! compgen -G "${PADM_XRAY_BINARY%/*}/.${PADM_XRAY_BINARY##*/}.bak.*" >/dev/null
     )
+    (
+        local caseRoot="${root}/xray-socks-migration"
+        local PADM_XRAY_BINARY="${caseRoot}/installed/xray" PADM_XRAY_CONF_DIR="${caseRoot}/config"
+        local socksConfig="${PADM_XRAY_CONF_DIR}/socks5_outbound.json"
+        local legacy='{"outbounds":[{"protocol":"socks","tag":"socks5_outbound","settings":{"servers":[{"address":"127.0.0.1","port":1080,"users":[{"user":"user","pass":"pass"}]}]}}]}'
+        local outcome running=true stopped=0 retainedBackups=0 edited=${legacy/1080/1081}
+        eval "$(declare -f commitStagedCoreInstallFile | sed '1s/^commitStagedCoreInstallFile/xraySocksCommitInstallFile/')"
+        commitStagedCoreInstallFile() {
+            xraySocksCommitInstallFile "$@" || return 1
+            if [[ "$2" == "${PADM_XRAY_BINARY}" && "${outcome}" == changed-at-binary-* ]]; then
+                mv -- "${candidateDir}/binary-edit" "${socksConfig}" || return 1
+                [[ "${outcome}" != changed-at-binary-failure ]]
+            fi
+        }
+        mv() {
+            command mv "$@" || return 1
+            if [[ "$1" == -fT && "${3:-}" == "${socksConfig%/*}/.${socksConfig##*/}.install."* && "${!#}" == "${socksConfig}" ]]; then
+                [[ "${outcome}" != socks-publish-failure ]]
+            fi
+        }
+        cp() {
+            command cp "$@" || return 1
+            if [[ "${outcome}" == changed-during-restore && "${!#}" == "${socksConfig%/*}/.${socksConfig##*/}.restore."* ]]; then
+                printf '%s\n' "${edited}" >"${socksConfig}"
+            fi
+        }
+        xrayConfigInstalled() { return 0; }
+        xrayRunning() { [[ "${running}" == true ]]; }
+        handleXray() {
+            case "$1" in
+            stop)
+                running=false
+                stopped=$((stopped + 1))
+                if [[ "${outcome}" == changed-at-stop && "${stopped}" == 1 ]]; then
+                    mv -- "${candidateDir}/stop-edit" "${socksConfig}" || return 1
+                fi
+                ;;
+            start)
+                if [[ "$(coreXrayCurrentVersion)" == v26.12.31 ]]; then
+                    jq -e '.outbounds[0].settings.user == "user"' "${socksConfig}" >/dev/null || return 1
+                    if [[ "${outcome}" == changed-after-publish ]]; then
+                        printf '%s\n' "${edited}" >"${socksConfig}"
+                    fi
+                    [[ "${outcome}" == success ]] || return 1
+                elif [[ "${outcome}" == changed-at-stop || "${outcome}" == changed-at-binary-* ]]; then
+                    [[ "$(<"${socksConfig}")" == "${edited}" ]] || return 1
+                else
+                    [[ "$(<"${socksConfig}")" == "${legacy}" ]] || return 1
+                fi
+                running=true
+                ;;
+            esac
+        }
+        mkdir -p "${PADM_XRAY_CONF_DIR}" "${PADM_XRAY_BINARY%/*}"
+        for outcome in changed-at-validation changed-at-stop changed-at-binary-success changed-at-binary-failure \
+            socks-publish-failure failure success changed-after-publish changed-during-restore; do
+            printf '#!/usr/bin/env bash\nprintf "Xray 25.9.11\\n"\n' >"${PADM_XRAY_BINARY}"
+            chmod 0755 "${PADM_XRAY_BINARY}"
+            printf '%s\n' "${legacy}" >"${socksConfig}"
+            chmod 0640 "${socksConfig}"
+            stopped=0
+            candidateDir="${caseRoot}/${outcome}"
+            mkdir -p "${candidateDir}"
+            if [[ "${outcome}" == changed-at-* ]]; then
+                local editPhase=${outcome#changed-at-}
+                local editFile="${candidateDir}/${editPhase%%-*}-edit"
+                printf '%s\n' "${edited}" >"${editFile}"
+                chmod 0640 "${editFile}"
+            fi
+            cat >"${candidateDir}/xray" <<'BASH'
+#!/usr/bin/env bash
+if [[ "$1" == --version ]]; then
+    printf 'Xray 26.12.31\n'
+else
+    jq -e '.outbounds[0].settings == {address:"127.0.0.1",port:1080,user:"user",pass:"pass"}' \
+        "${!#}/socks5_outbound.json" >/dev/null || exit 1
+    if [[ -f "${0%/*}/validation-edit" ]]; then
+        mv -- "${0%/*}/validation-edit" "${0%/*}/../config/socks5_outbound.json"
+    fi
+fi
+BASH
+            chmod 0755 "${candidateDir}/xray"
+            case "${outcome}" in
+            changed-at-validation | changed-at-stop | changed-at-binary-*)
+                regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
+                [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${edited}" ]] || return 1
+                if [[ "${outcome}" == changed-at-validation ]]; then
+                    [[ "${stopped}" == 0 ]] || return 1
+                elif [[ "${outcome}" == changed-at-stop ]]; then
+                    [[ "${stopped}" == 1 ]] || return 1
+                else
+                    [[ "${stopped}" == 2 ]] || return 1
+                fi
+                ;;
+            failure | socks-publish-failure)
+                regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
+                [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${legacy}" ]] || return 1
+                ;;
+            success)
+                installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
+                [[ "$(coreXrayCurrentVersion)" == v26.12.31 ]] || return 1
+                ;;
+            changed-after-publish | changed-during-restore)
+                regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
+                [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${edited}" &&
+                    "${running}" == false && "$(stat -c %a "${socksConfig}")" == 640 ]] || return 1
+                retainedBackups=$((retainedBackups + 1))
+                [[ "$(compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.bak.*" | wc -l)" -eq "${retainedBackups}" ]] || return 1
+                ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.restore.*" >/dev/null || return 1
+                continue
+                ;;
+            esac
+            [[ "${running}" == true && "$(stat -c %a "${socksConfig}")" == 640 ]] || return 1
+            ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.bak.*" >/dev/null || return 1
+        done
+    ) || return 1
+    (
+        local caseRoot="${root}/xray-socks-comment"
+        local PADM_XRAY_BINARY="${caseRoot}/installed/xray" PADM_XRAY_CONF_DIR="${caseRoot}/config"
+        local socksConfig="${PADM_XRAY_CONF_DIR}/socks5_outbound.json" running=true stopped=0
+        local expected="${caseRoot}/expected" edited="${caseRoot}/edited" outcome
+        mkdir -p "${PADM_XRAY_BINARY%/*}" "${PADM_XRAY_CONF_DIR}"
+        printf '%s\n\n' '{"outbounds":[{ "protocol":"socks", "tag":"socks5_outbound", /* 自定义注释 */ "settings":{"address":"127.0.0.1","port":1080,"user":"user","pass":"p//ass"}}]}' >"${expected}"
+        sed 's/"port":1080/"port":1081/' "${expected}" >"${edited}"
+        printf '#!/usr/bin/env bash\nprintf "Xray 25.9.11\\n"\n' >"${PADM_XRAY_BINARY}"
+        chmod 0755 "${PADM_XRAY_BINARY}"
+        eval "$(declare -f padmCreateTempPath | sed '1s/^padmCreateTempPath/customSocksCreateTempPath/')"
+        padmCreateTempPath() {
+            if [[ "${2:-}" == -d && "${3:-}" == /etc/padm/tmp.xray.* ]]; then
+                customSocksCreateTempPath "$1" -d "${caseRoot}/candidate.XXXXXX"
+            else
+                customSocksCreateTempPath "$@"
+            fi
+        }
+        downloadXrayReleaseBinaryToTempDir() {
+            printf '%s\n' "${outcome}" >"$2/outcome"
+            cat >"$2/xray" <<'BASH'
+#!/usr/bin/env bash
+if [[ "$1" == --version ]]; then
+    printf 'Xray 26.12.31\n'
+else
+    candidateDir=${0%/*}
+    root=${candidateDir%/*}
+    [[ "$1" == -test && "$2" == -confdir && "$3" == "${root}/config" ]] || exit 1
+    fragment="$3/socks5_outbound.json"
+    outcome=$(<"${candidateDir}/outcome")
+    case "${outcome}" in
+    added) [[ ! -e "${fragment}" ]] || exit 1 ;;
+    *) cmp -s -- "${root}/expected" "${fragment}" || exit 1 ;;
+    esac
+    if [[ "${outcome}" != success ]]; then
+        install -m 0640 "${root}/edited" "${fragment}"
+    fi
+fi
+BASH
+            chmod 0755 "$2/xray"
+        }
+        xrayConfigInstalled() { return 0; }
+        xrayRunning() { [[ "${running}" == true ]]; }
+        handleXray() {
+            case "$1" in
+            stop) running=false; stopped=$((stopped + 1)) ;;
+            start) running=true ;;
+            esac
+        }
+        # 普通升级保留带注释的原文件，并在校验期间新增或编辑分片时中止。
+        for outcome in added changed success; do
+            if [[ "${outcome}" != added ]]; then
+                install -m 0640 "${expected}" "${socksConfig}"
+            fi
+            if [[ "${outcome}" == success ]]; then
+                installDownloadedXrayBinary v26.12.31 || return 1
+                [[ "$(coreXrayCurrentVersion)" == v26.12.31 && "${stopped}" == 1 ]] || return 1
+                cmp -s -- "${expected}" "${socksConfig}" || return 1
+            else
+                regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 || return 1
+                [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "${stopped}" == 0 ]] || return 1
+                cmp -s -- "${edited}" "${socksConfig}" || return 1
+            fi
+            [[ "${running}" == true && "$(stat -c %a "${socksConfig}")" == 640 ]] || return 1
+        done
+    ) || return 1
     for core in xray sing-box; do
         local retryRoot="${root}/${core}-backup-retry"
         (

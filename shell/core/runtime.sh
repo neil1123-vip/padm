@@ -595,6 +595,12 @@ padmWriteManagedFileBackupManifest() {
     local manifest
     local backupPath
     local targetPath
+    local preserveMode=false mode
+
+    if [[ "${1:-}" == --preserve-mode ]]; then
+        preserveMode=true
+        shift
+    fi
 
     [[ $(($# % 2)) -eq 0 ]] || return 1
     backupDir=$(padmRequireSafeAbsolutePath "${backupDir}") || return 1
@@ -607,8 +613,12 @@ padmWriteManagedFileBackupManifest() {
         shift 2
         [[ ! -e "${targetPath}" || -f "${targetPath}" || -L "${targetPath}" ]] || return 1
         if [[ -f "${targetPath}" ]]; then
+            mode=644
+            if [[ "${preserveMode}" == true ]]; then
+                mode=$(stat -Lc %a -- "${targetPath}") || return 1
+            fi
             padmEnsureSafeDirectory "$(dirname -- "${backupPath}")" || return 1
-            backupManagedFileToPath "${targetPath}" "${backupPath}" 644 || return 1
+            backupManagedFileToPath "${targetPath}" "${backupPath}" "${mode}" || return 1
             printf '%s\t%s\tfile\n' "${backupPath}" "${targetPath}" >>"${manifest}" || return 1
         else
             printf -- '-\t%s\tmissing\n' "${targetPath}" >>"${manifest}" || return 1
@@ -622,7 +632,7 @@ padmRestoreManagedFileBackupManifest() {
     local manifest
     local backupPath
     local targetPath
-    local state
+    local state mode
     local status=0
 
     backupDir=$(padmRequireSafeAbsolutePath "${backupDir}") || return 1
@@ -644,7 +654,11 @@ padmRestoreManagedFileBackupManifest() {
         file)
             backupPath=$(padmRequireSafeAbsolutePath "${backupPath}") || return 1
             backupPath=$(padmResolvePathWithinRoot "${backupDir}" "${backupPath}") || return 1
-            restoreManagedFileFromBackup "${backupPath}" "${targetPath}" 644 || status=1
+            if [[ ! -f "${backupPath}" || -L "${backupPath}" ]] ||
+                ! mode=$(stat -c %a -- "${backupPath}") || [[ ! "${mode}" =~ ^[0-7]{1,4}$ ]] ||
+                ! restoreManagedFileFromBackup "${backupPath}" "${targetPath}" "${mode}"; then
+                status=1
+            fi
             ;;
         missing)
             removeManagedFileIfPresent "${targetPath}" || status=1

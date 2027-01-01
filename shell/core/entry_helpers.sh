@@ -1153,9 +1153,13 @@ checkLogBackupCreate() {
     local backupPathRoot
     local targetPath
     local backupIndex=0
-    local -a backupArgs=()
+    local -a backupArgs=() backupFlags=()
     local -A seenTargets=()
 
+    if [[ "${1:-}" == --preserve-mode ]]; then
+        backupFlags=(--preserve-mode)
+        shift
+    fi
     padmCreateTmpRootPath backupPathRoot padm-check-log-backup.XXXXXX -d || return 1
     for targetPath in "$@"; do
         [[ -n "${targetPath}" ]] || continue
@@ -1168,7 +1172,7 @@ checkLogBackupCreate() {
         backupArgs+=("$(printf '%06d.json' "${backupIndex}")" "${targetPath}")
         backupIndex=$((backupIndex + 1))
     done
-    if ! padmWriteManagedFileBackupManifest "${backupPathRoot}" "${backupArgs[@]}"; then
+    if ! padmWriteManagedFileBackupManifest "${backupPathRoot}" "${backupFlags[@]}" "${backupArgs[@]}"; then
         padmRemoveCleanupPath "${backupPathRoot}"
         return 1
     fi

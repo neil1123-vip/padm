@@ -2885,6 +2885,12 @@ runManagedFileBackupManifestRegression() (
         printf 'invalid-record' >"${backupDir}/manifest"
         regressionExpectFailure "${restoreFn}" "${backupDir}"
     done
+    printf '%s\n' "${manifestContent}" >"${backupDir}/manifest"
+    mv "${backupDir}/xray/one.json" "${root}/outside.json"
+    ln -s "${root}/outside.json" "${backupDir}/xray/one.json"
+    printf 'unchanged\n' >"${root}/targets/one.json"
+    regressionExpectFailure padmRestoreManagedFileBackupManifest "${backupDir}"
+    [[ "$(<"${root}/targets/one.json")" == unchanged ]]
 )
 
 runManagedFileBackupManifestValidatorRegression() (
@@ -7752,6 +7758,79 @@ JSON
         [[ "$(<"${rollbackSecond}")" == "${rollbackSecondBefore}" ]]
         [[ "$(<"${rollbackMerged}")" == "${rollbackMergedBefore}" ]]
         grep -q '迁移配置失败' "${rollbackLog}"
+
+        (
+            local warpRoot="${root}/warp-allowed-ips"
+            local singBoxConfigPath="${warpRoot}/conf/config/"
+            local ipv4="${singBoxConfigPath}wireguard_endpoints_IPv4.json"
+            local ipv6="${singBoxConfigPath}wireguard_endpoints_IPv6.json"
+            local custom="${singBoxConfigPath}wireguard-custom.json"
+            local backup= target
+            mkdir -p "${singBoxConfigPath}"
+            cat >"${ipv4}" <<'JSON'
+{"endpoints":[{"type":"wireguard","tag":"wireguard_endpoints_IPv4","address":["172.16.0.2/32"],"private_key":"test-private","peers":[{"address":"162.159.192.1","port":2408,"public_key":"test-public","reserved":[1,2,3],"allowed_ips":["0.0.0.0/0","::/0"]}]}]}
+JSON
+            jq '.endpoints[0] |= (.tag="wireguard_endpoints_IPv6" | .address=["2606:4700::2/128"])' "${ipv4}" >"${ipv6}"
+            cp "${ipv4}" "${custom}"
+            cp "${ipv6}" "${warpRoot}/before-v6.json"
+            chmod 0600 "${ipv4}"
+            (
+                cat "${custom}" "${custom}" >"${ipv4}"
+                migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" v1.15.0-beta.5
+                # IPv6 可迁移，含两个 JSON 文档的 IPv4 分片不得自动改动。
+                jq -es 'length == 2 and all(.[]; .endpoints[0].peers[0] | has("allowed_ips"))' "${ipv4}" >/dev/null
+                singBoxUpgradeMigrationRollback "${backup}"
+            )
+            cat "${custom}" >"${ipv4}"
+            for target in v1.14.12-padm.2 v1.15.0-beta.4-padm.1; do
+                migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" "${target}"
+                [[ -z "${backup}" ]]
+                cmp -s "${ipv4}" "${custom}"
+                cmp -s "${ipv6}" "${warpRoot}/before-v6.json"
+            done
+            (
+                local singBoxConfigPath="${warpRoot}/preflight/conf/config/"
+                mkdir -p "${singBoxConfigPath}"
+                cp "${ipv4}" "${singBoxConfigPath}wireguard_endpoints_IPv4.json"
+                ln -s "${ipv6}" "${singBoxConfigPath}wireguard_endpoints_IPv6.json"
+                validateSingBoxConfigWithBinary() {
+                    jq -e -s '
+                      (.[0].endpoints[0].peers[0] | has("allowed_ips") | not) and
+                      (.[1].endpoints[0].peers[0].allowed_ips == ["0.0.0.0/0","::/0"])
+                    ' "${singBoxConfigPath}wireguard_endpoints_IPv4.json" "${singBoxConfigPath}wireguard_endpoints_IPv6.json" >"$2"
+                }
+                validateSingBoxPrereleaseConfigWithMigration /unused v1.15.0-beta.5 "${warpRoot}/preflight.log"
+                cmp -s "${ipv4}" "${singBoxConfigPath}wireguard_endpoints_IPv4.json"
+                [[ -L "${singBoxConfigPath}wireguard_endpoints_IPv6.json" ]]
+            )
+            (
+                eval "$(declare -f commitGeneratedJsonFile | sed '1s/commitGeneratedJsonFile/realWarpCommitGeneratedJsonFile/')"
+                commitGeneratedJsonFile() {
+                    [[ "$2" != "${ipv6}" ]] || return 1
+                    realWarpCommitGeneratedJsonFile "$@"
+                }
+                regressionExpectStatus 1 migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" v1.15.0-beta.5 || exit 1
+                [[ -z "${backup}" ]] || exit 1
+                cmp -s "${ipv4}" "${custom}" || exit 1
+                cmp -s "${ipv6}" "${warpRoot}/before-v6.json" || exit 1
+                [[ "$(stat -c %a "${ipv4}")" == 600 ]] || exit 1
+            )
+            migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" v1.15.0-beta.5-padm.1
+            [[ -n "${backup}" ]]
+            padmRemoveCleanupPath "${backup}"
+            [[ "$(stat -c %a "${ipv4}")" == 600 ]]
+            jq -e -s 'all(.[]; .endpoints[0].peers[0] | has("allowed_ips") | not)' "${ipv4}" "${ipv6}" >/dev/null
+            migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" v1.15.0
+            [[ -z "${backup}" ]]
+            cp "${ipv4}" "${warpRoot}/flattened.json"
+            jq -e '.endpoints[0].peers[0].allowed_ips == ["0.0.0.0/0","::/0"]' "${custom}" >/dev/null
+            migrateSingBox116DeprecatedConfig backup "${warpRoot}/migration.log" v1.14.12-padm.2
+            [[ -n "${backup}" ]]
+            jq -es '.[0] == .[1]' "${ipv4}" "${custom}" >/dev/null
+            jq -es '.[0] == .[1]' "${ipv6}" "${warpRoot}/before-v6.json" >/dev/null
+            singBoxUpgradeMigrationRollback "${backup}"
+            cmp -s "${ipv4}" "${warpRoot}/flattened.json"
+        )
 
         (
             local installRoot="${root}/install-version-gate"

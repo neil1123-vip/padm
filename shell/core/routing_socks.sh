@@ -281,7 +281,9 @@ showXrayRoutingRules() {
         echoContent yellow "\n已安装 xray-core socks5全局出站分流"
     fi
     menuLine "$(uiStyle warn "出站分流配置：")"
-    menuLine "$(uiStyle value "$(jq .outbounds[0].settings.servers[0] "${outboundFile}")")"
+    menuLine "$(uiStyle value "$(jq --arg tag "$1" '
+        .outbounds[] | select(.tag == $tag and .protocol == "socks") | .settings | (.servers[0] // .)
+    ' "${outboundFile}")")"
 }
 
 stopSocks5SingBox() {
