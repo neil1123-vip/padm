@@ -261,7 +261,7 @@ def inspect(docker, identity, core, phase):
     assert value["State"]["Running"] and value["Config"]["User"] == "10001:10001"
     assert host["ReadonlyRootfs"] and not host["Privileged"]
     assert host["CapDrop"] == ["ALL"] and not host["CapAdd"] and not host["Devices"]
-    assert "no-new-privileges:true" in host["SecurityOpt"]
+    assert "no-new-privileges" in host["SecurityOpt"]
     fields = dict(line.split(":", 1) for line in
                   Path(f"/proc/{value['State']['Pid']}/status").read_text().splitlines()
                   if ":" in line)
@@ -541,7 +541,7 @@ def hy2_dnat_probe(root, cert, enter, off_enter, processes, server_address, dock
                              (pid1_root / "port-hopping.state").read_text().splitlines())["token"]
             command(docker + ["exec", identity, "sh", "/test-entrypoint",
                              "port-hopping-health", pid1_token])
-            command(docker + ["stop", "--time", "10", identity], timeout=15)
+            command(docker + ["stop", "-t", "10", identity], timeout=15)
             assert command(docker + ["inspect", "--format",
                                      "{{.State.ExitCode}}", identity]).strip() == b"0"
             assert not (pid1_root / "port-hopping.state").exists()
@@ -602,7 +602,7 @@ def hy2_range_probe(root, node, docker, image_id, net_image, enter, off_enter, p
     assert value["State"]["Running"] and value["Config"]["Image"] == image_id
     assert value["Config"]["User"] == "10001:10001" and host["ReadonlyRootfs"]
     assert not host["Privileged"] and host["CapDrop"] == ["ALL"] and not host["CapAdd"]
-    assert not host["Devices"] and "no-new-privileges:true" in host["SecurityOpt"]
+    assert not host["Devices"] and "no-new-privileges" in host["SecurityOpt"]
     expected = [
         dict(HostIp=address, HostPort=str(port))
         for port in (35461, 36461, 36462) for address in ("0.0.0.0", "::")]

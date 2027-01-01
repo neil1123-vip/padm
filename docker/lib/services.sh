@@ -2285,7 +2285,7 @@ dockerWireGuardMigrationRuntimeCheck() {
     if [[ -z "${ids}" ]]; then
         image=$(jq -er '.images.net' "${DOCKER_CONFIG_BACKUP}/config/spec.json") || return 1
         docker run --rm --network host --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --pids-limit 16 --user 0:0 \
+            --security-opt no-new-privileges --pids-limit 16 --user 0:0 \
             --entrypoint /bin/sh "${image}" -ec \
             'ip -o link show >/dev/null && ! ip link show dev wg-padm >/dev/null 2>&1' </dev/null
         return $?
@@ -3819,11 +3819,28 @@ dockerGenerateImagesEnv() {
     printf 'PADM_NET_ROOT=%s\n' "${netRootValue}" >>"${target}"
 }
 
+dockerComposeSecurityOption() {
+    jq -ers '
+      if length != 1 or (.[0].services | type != "object" or length == 0) then error("编排服务无效")
+      elif all(.[0].services[]; .security_opt == ["no-new-privileges"]) then "no-new-privileges"
+      elif all(.[0].services[]; .security_opt == ["no-new-privileges:true"]) then "no-new-privileges:true"
+      else error("容器安全选项与受管编排不一致") end
+    ' "$1"
+}
+
 dockerGenerateCompose() {
     local specFile=$1 target=$2 core domains cores directory=${3:-}
-    local metadata specJson hostIntegrations composeFilter
+    local metadata specJson hostIntegrations composeFilter securityOpt=no-new-privileges reference=${4:-}
     local -a tlsCores=()
     [[ -n "${directory}" ]] || directory=$(dirname -- "${target}")
+    # 旧编排只接受所有服务统一使用原安全选项，仍逐项校验完整模板。
+    if [[ -z "${reference}" && "${target}" == /dev/stdout ]]; then
+        reference="${directory}/compose.json"
+    fi
+    if [[ -f "${reference}" && ! -L "${reference}" ]] &&
+        [[ "$(dockerComposeSecurityOption "${reference}")" == no-new-privileges:true ]]; then
+        securityOpt=no-new-privileges:true
+    fi
     metadata=$(jq -r -s 'tojson, (.[0].host_integrations != [] | tostring),
       (.[] | [.core.type, .core.secondary_type] | .[] | select(. != null))
     ' "${specFile}") || return 1
@@ -3853,7 +3870,7 @@ dockerGenerateCompose() {
         read_only: true,
         restart: "unless-stopped",
         cap_drop: ["ALL"],
-        security_opt: ["no-new-privileges:true"],
+        security_opt: [$securityOpt],
         pids_limit: 256,
         ulimits: {nofile: {soft: 65536, hard: 65536}},
         logging: {driver: "json-file", options: {"max-size": "10m", "max-file": "3"}}
@@ -4238,13 +4255,13 @@ dockerGenerateCompose() {
     composeFilter+='
       )
     '
-    jq --argjson managedGeo "${managedGeo}" --args "${composeFilter}" \
+    jq --argjson managedGeo "${managedGeo}" --arg securityOpt "${securityOpt}" --args "${composeFilter}" \
         "${tlsCores[@]}" <<<"${specJson}" >"${target}"
 }
 
 dockerGenerateCompatibleControlCompose() {
     local specFile=$1 actualFile=$2 directory=$3 expected
-    expected=$(dockerGenerateCompose "${specFile}" /dev/stdout "${directory}") || return 1
+    expected=$(dockerGenerateCompose "${specFile}" /dev/stdout "${directory}" "${actualFile}") || return 1
     # release 标签沿用既有编辑规则；四代主控只接受各自完整的固定参数与挂载。
     jq -en --argjson expected "${expected}" --slurpfile actual "${actualFile}" '
       def source_legacy:
@@ -4678,7 +4695,12 @@ dockerGenerateCandidate() {
     : >"${candidate}/images.runtime.env"
     dockerGenerateImagesEnv "${specFile}" "${candidate}/images.env" "${candidate}" || return 1
     dockerGenerateImagesEnv "${specFile}" "${candidate}/images.runtime.env" "${root}" || return 1
-    dockerGenerateCompose "${specFile}" "${candidate}/compose.json" || return 1
+    # 仅更新订阅或同步账号时不要因安全选项的等价拼写重建在线容器。
+    local composeReference=
+    if [[ "${DOCKER_CONTROL_SYNC_TRANSACTION:-0}" == 1 || -n "${xhttpAction:-}${cdnAction:-}" ]]; then
+        composeReference="${root}/compose.json"
+    fi
+    dockerGenerateCompose "${specFile}" "${candidate}/compose.json" "${candidate}" "${composeReference}" || return 1
     dockerGenerateDeployment "${specFile}" "${candidate}/deployment.json" || return 1
     if [[ -n "${businessSource}" ]]; then
         dockerBusinessPrepareCandidate "${businessSource}" "${candidate}" || return 1
@@ -7360,6 +7382,7 @@ dockerCreateUpdateCandidate() {
     [[ -f "${root}/compose.json" && ! -L "${root}/compose.json" &&
         -f "${root}/images.env" && ! -L "${root}/images.env" &&
         -f "${root}/deployment.json" && ! -L "${root}/deployment.json" ]] || return 1
+    dockerComposeSecurityOption "${root}/compose.json" >/dev/null || return 1
     if jq -e '.control != null' "${root}/config/spec.json" >/dev/null 2>&1; then
         expected=$(dockerGenerateCompatibleControlCompose "${root}/config/spec.json" \
             "${root}/compose.json" "${root}") || return 1
@@ -7379,8 +7402,9 @@ dockerCreateUpdateCandidate() {
     dockerUpdateRenderImagesEnv "${root}/images.env" "${candidate}/images.env" "${candidate}" || return 1
     dockerUpdateRenderImagesEnv "${root}/images.env" "${candidate}/images.runtime.env" "${root}" || return 1
     version=$(dockerManifestReleaseVersion) || return 1
-    # 保留现有编排，只同步发布标签，避免新规格与实际容器的版本见证不一致。
-    jq --arg version "${version}" '.services |= with_entries(.value.labels["io.padm.release"] = $version)' \
+    # 同步发布标签并迁移旧版统一的安全选项，保留其余编排和原始回滚快照。
+    jq --arg version "${version}" '.services |= with_entries(
+      .value.labels["io.padm.release"] = $version | .value.security_opt = ["no-new-privileges"])' \
         "${root}/compose.json" >"${candidate}/compose.json" || return 1
     manifestSha=${PADM_DOCKER_MANIFEST_SHA256:-}
     [[ "${manifestSha}" =~ ^[0-9a-f]{64}$ ]] || return 1
@@ -7833,7 +7857,8 @@ dockerRestoreConfiguration() {
                 "${backup}/compose.json" "${root}") || return 1
         elif jq -e 'any(.host_integrations[]; .type == "fail2ban" or .type == "tun" or .type == "tproxy" or .type == "redirect")' \
             "${backup}/config/spec.json" >/dev/null; then
-            expectedCompose=$(dockerGenerateCompose "${backup}/config/spec.json" /dev/stdout "${root}") || return 1
+            expectedCompose=$(dockerGenerateCompose "${backup}/config/spec.json" /dev/stdout "${root}" \
+                "${backup}/compose.json") || return 1
         fi
         if jq -e '.control != null' "${backup}/config/spec.json" >/dev/null &&
             ! jq -e 'any(.host_integrations[]; .type == "fail2ban" or .type == "tproxy" or .type == "redirect")' \

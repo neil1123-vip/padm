@@ -44,7 +44,7 @@ def wait_ready(check):
 
 def options(name, network="none"):
     result = ["--init", "--network", network, "--read-only", "--cap-drop", "ALL",
-              "--security-opt", "no-new-privileges:true", "--pids-limit", "256",
+              "--security-opt", "no-new-privileges", "--pids-limit", "256",
               "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777"]
     writable = {
         "xray": "/var/lib/padm/xray", "sing-box": "/var/lib/padm/sing-box",
@@ -414,7 +414,7 @@ assert not any(path.name.startswith(("_test", "_xxtest", "_ctypes_test", "xx")) 
     command(["bash", str(ROOT / "docker/tests/fail2ban-real.sh")], timeout=240, env=environment)
     print("distroless-real:net:fail2ban-ownership-signal-ok", flush=True)
     for identity in RUNNING:
-        docker("stop", "--time", "5", identity)
+        docker("stop", "-t", "5", identity)
         value = inspect(identity)
         idle = value["Image"] in (image("ops"), image("net"))
         assert value["State"]["ExitCode"] in ({0, 143} if idle else {0}), docker("logs", identity)

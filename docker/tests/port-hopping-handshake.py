@@ -439,7 +439,8 @@ exit $?
                     assert json.loads((work / "container.json").read_text())["Config"]["User"] == "1:1"
                 else:
                     assert (work / "removed").exists(), (scenario, calls, error)
-                    assert sum(row[:2] == ["container", "stop"] for row in calls) == 1
+                    stops = [row for row in calls if row[:2] == ["container", "stop"]]
+                    assert stops == [["container", "stop", "-t", "2", CID]], stops
                     assert sum(row[:2] == ["container", "rm"] for row in calls) == 1
                 if scenario in {"binding-drift", "directory-replaced"}:
                     assert not (work / "request.json").exists()

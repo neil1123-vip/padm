@@ -207,7 +207,7 @@ def prepare_config(root, core, mode, fixture_addresses):
             if rule.get("ip") == ["192.0.2.199"]:
                 rule["ip"] = [fixture_addresses["v6"]]
         outbound = next(item for item in config["outbounds"] if item["tag"] == "padm-socks5")
-        outbound["settings"]["servers"][0].update(address=fixture_addresses["v4"], port=SOCKS_PORT)
+        outbound["settings"].update(address=fixture_addresses["v4"], port=SOCKS_PORT)
         sniff = copy.deepcopy(next(item["sniffing"] for item in config["inbounds"]
                                    if item["tag"] != "padm-traffic-api"))
         config["inbounds"].append(dict(listen="0.0.0.0", port=LOCAL_PORT, tag="fixture-in",
@@ -323,7 +323,7 @@ def run(root):
             compose_source["services"] = {}
             compose_source["services"]["fixture"] = dict(
                 image=inputs["ops"]["image_id"], user="10001:10001", read_only=True, cap_drop=["ALL"],
-                security_opt=["no-new-privileges:true"], networks=["default", "ipv6"],
+                security_opt=["no-new-privileges"], networks=["default", "ipv6"],
                 entrypoint=["python3", "/work/docker/tests/routing-ipv6-real.py", "fixture", "/proof"],
                 volumes=[dict(type="bind", source=str(ROOT / "docker/tests"),
                               target="/work/docker/tests", read_only=True),

@@ -85,7 +85,7 @@ createRouter() {
     docker create --network "$1" "${@:2}" --cap-add NET_ADMIN \
     --sysctl net.ipv4.ip_forward=1 --sysctl net.ipv6.conf.all.forwarding=1 \
     --sysctl net.ipv4.ip_unprivileged_port_start=1024 \
-    --security-opt no-new-privileges:true --init --read-only \
+    --security-opt no-new-privileges --init --read-only \
     --tmpfs /run:rw,nosuid,nodev,size=16m --tmpfs /tmp:rw,noexec,nosuid,nodev,size=16m \
     --mount "type=bind,source=${TEST_ROOT}/owner,target=/var/lib/padm/net" \
     --mount "type=bind,source=${TEST_ROOT}/owner,target=/run/padm-tproxy-owner,readonly" \
@@ -307,10 +307,10 @@ docker start "${container}" >/dev/null
 docker network connect --ip 198.18.65.10 --ip6 fd40:65::10 "${networks[1]}" "${container}"
 seedOutsideResources
 clientContainer=$(docker run -d --network "${networks[0]}" --ip 198.18.64.20 --ip6 fd40:64::20 \
-    --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges:true \
+    --cap-drop ALL --cap-add NET_ADMIN --security-opt no-new-privileges \
     --read-only --entrypoint tail "${NET_IMAGE}" -f /dev/null)
 targetContainer=$(docker run -d --network "${networks[1]}" --ip 198.18.65.20 --ip6 fd40:65::20 \
-    --cap-drop ALL --security-opt no-new-privileges:true \
+    --cap-drop ALL --security-opt no-new-privileges \
     --read-only --entrypoint tail "${NET_IMAGE}" -f /dev/null)
 clientPid=$(docker inspect --format '{{.State.Pid}}' "${clientContainer}")
 targetPid=$(docker inspect --format '{{.State.Pid}}' "${targetContainer}")
@@ -420,7 +420,7 @@ startCore() {
         args=(run -D /var/lib/padm/sing-box -c /etc/padm/tproxy/config.json)
     fi
     coreContainer=$(docker run -d --network "container:${container}" --user 0:10001 \
-        --cap-drop ALL "${coreCapArgs[@]}" --security-opt no-new-privileges:true --read-only \
+        --cap-drop ALL "${coreCapArgs[@]}" --security-opt no-new-privileges --read-only \
         --tmpfs /tmp:rw,nosuid,nodev,size=16m --tmpfs /var/lib/padm/sing-box:rw,nosuid,nodev,size=16m \
         --mount "type=bind,source=${configDir},target=/etc/padm/tproxy,readonly" "${image}" "${args[@]}")
     corePid=$(docker inspect --format '{{.State.Pid}}' "${coreContainer}")
@@ -438,7 +438,7 @@ startCore() {
     fail "${core} TProxy sockets did not become ready"
 }
 stopCore() {
-    docker stop --time 5 "${coreContainer}" >/dev/null
+    docker stop -t 5 "${coreContainer}" >/dev/null
     docker logs "${coreContainer}" >"${TEST_ROOT}/${core}-${port}.log" 2>&1
     docker rm --volumes "${coreContainer}" >/dev/null
     coreContainer=

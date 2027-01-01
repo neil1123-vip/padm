@@ -48,7 +48,7 @@ for family in ipv4 dual; do
     config="${MOUNT_ROOT}/config/net/fail2ban/fail2ban.local"
     [[ "${family}" != ipv4 ]] || config="${MOUNT_ROOT}/ipv4.local"
     MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' docker run --rm -i --network none \
-        --cap-add NET_ADMIN --security-opt no-new-privileges:true --read-only \
+        --cap-add NET_ADMIN --security-opt no-new-privileges --read-only \
         --tmpfs /run:rw,mode=0755 --tmpfs /tmp:rw --tmpfs /var/lib/padm/net:rw,exec \
         -e "PADM_TEST_FAMILY=${family}" \
         --mount "type=bind,source=${MOUNT_ROOT},target=/test,readonly" \

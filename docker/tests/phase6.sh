@@ -221,7 +221,8 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
            listeners: [{service: \"xray\", public_port: 24443, container_port: 24443, transport: \"tcp\", address_families: [\"ipv4\"]}],
            images: {xray: {index_digest: \$d}, \"sing-box\": {index_digest: \$d}, nginx: {index_digest: \$d}, ops: {index_digest: \$d}, net: {index_digest: \$d}},
            formats: {compose: 1, config: 1, data: 1}, previous_manifest_sha256: null, host_integrations: []}" >"$root/deployment.json"
-        printf "{\"services\":{}}\n" >"$root/compose.json"
+        printf "{\"services\":{\"xray\":{\"security_opt\":[\"no-new-privileges:true\"]}}}\n" >"$root/compose.json"
+        if dockerComposeSecurityOption <(printf "{\"services\":{}}\n"); then exit 1; fi
         for key in PADM_XRAY_IMAGE PADM_SINGBOX_IMAGE PADM_NGINX_IMAGE PADM_OPS_IMAGE PADM_NET_IMAGE; do
             printf "%s=%s\n" "$key" "ghcr.io/example/padm-test:3.1.9@sha256:$digest"
         done >"$root/images.env"
@@ -440,6 +441,16 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
         (
             cp "$root/compose.json" "$root/.assess-compose-original"
             dockerGenerateCompose "$oldSpec" "$root/compose.json"
+            jq ".services[].security_opt = [\"no-new-privileges=false\"]" \
+                "$root/compose.json" >"$root/.unsafe-compose"
+            cp "$root/.unsafe-compose" "$root/compose.json"
+            logBefore=$(wc -l <"$FAKE_DOCKER_LOG")
+            rc=0
+            dockerUpdateCommand --manifest "$source" || rc=$?
+            test "$rc" == "$PADM_DOCKER_RC_STATE"
+            if tail -n "+$((logBefore + 1))" "$FAKE_DOCKER_LOG" | grep -E " (up|down|restart|stop|exec) "; then exit 1; fi
+            cmp -s "$root/.unsafe-compose" "$root/compose.json"
+            dockerGenerateCompose "$oldSpec" "$root/compose.json"
             dockerTrafficBeforeChange() { touch "$root/.assess-mutated"; return 1; }
             dockerBackupConfiguration() { touch "$root/.assess-mutated"; return 1; }
             dockerInstallCandidate() { touch "$root/.assess-mutated"; return 1; }
@@ -531,6 +542,18 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
             "$successfulBackup/deployment.json" "$successfulBackup/images.env"
         dockerValidateConfigurationBackup "$successfulBackup"
         dockerCleanupStagedBundle
+
+        # 普通部署也必须在停服前拒绝禁用提权防护的快照。
+        (
+            cp -p "$successfulBackup/compose.json" "$root/.original-compose"
+            cp "$root/.unsafe-compose" "$successfulBackup/compose.json"
+            logBefore=$(wc -l <"$FAKE_DOCKER_LOG")
+            DOCKER_CONFIG_BACKUP=$successfulBackup
+            DOCKER_CONFIG_SWITCHED=1
+            if dockerRestoreConfiguration; then exit 1; fi
+            if tail -n "+$((logBefore + 1))" "$FAKE_DOCKER_LOG" | grep -E " (up|down|restart|stop|exec) "; then exit 1; fi
+            cp -p "$root/.original-compose" "$successfulBackup/compose.json"
+        )
 
         # 停止失败不能覆盖仍被容器使用的配置，也不能切换 bundle 或重新启动。
         (
@@ -878,7 +901,8 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
                 dockerCleanupConfigurationCandidate
                 # Docker 替身不会像真实启动那样创建在线归属的 bind 目录。
                 mkdir -p -- "$root/data/net/transparent"
-                jq "if .services[\"net-transparent\"] != null then
+                jq ".services[].security_opt = [\"no-new-privileges:true\"] |
+                    if .services[\"net-transparent\"] != null then
                       .services[\"net-transparent\"].restart = \"unless-stopped\" else . end" \
                     "$root/compose.json" >"$root/.legacy-compose.json"
                 cp -- "$root/.legacy-compose.json" "$root/compose.json"
@@ -938,6 +962,7 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
                 )
                 dockerUpdateCommand --manifest "$source"
                 jq -e --arg core "$(jq -r .core.type "$root/config/spec.json")" "
+                  all(.services[]; .security_opt == [\"no-new-privileges\"]) and
                   .services[\$core].cap_add == [\"NET_ADMIN\",\"NET_BIND_SERVICE\",\"DAC_OVERRIDE\"] and
                   (.services[\"net-transparent\"].restart // \"no\") == \"no\"
                 " "$root/compose.json" >/dev/null
@@ -964,6 +989,7 @@ MSYS=winsymlinks:sys PATH="${MOCK_BIN}:${PATH}" FAKE_DOCKER_LOG="${DOCKER_LOG}" 
                 cp -a -- "$root/.legacy-compose.json" "$transparentBackup/compose.json"
                 dockerRestoreConfiguration
                 jq -e --arg core "$(jq -r .core.type "$root/config/spec.json")" "
+                  all(.services[]; .security_opt == [\"no-new-privileges:true\"]) and
                   .services[\$core].cap_add == [\"NET_ADMIN\",\"NET_BIND_SERVICE\",\"DAC_OVERRIDE\"] and
                   (.services[\"net-transparent\"].restart // \"no\") == \"no\"
                 " "$root/compose.json" >/dev/null

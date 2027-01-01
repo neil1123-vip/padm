@@ -136,7 +136,7 @@ def permissions(value, ports, port=PORT):
     assert host["ReadonlyRootfs"] and not host["Privileged"]
     assert host["CapDrop"] == ["ALL"] and not host["CapAdd"] and not host["Devices"]
     assert value["Config"]["User"] == "10001:10001"
-    assert "no-new-privileges:true" in host["SecurityOpt"]
+    assert "no-new-privileges" in host["SecurityOpt"]
     if ports:
         expected = [dict(HostIp="0.0.0.0", HostPort=str(port)),
                     dict(HostIp="::", HostPort=str(port))]
@@ -222,7 +222,7 @@ def run(root):
             fixture_compose = json.loads((root / "xray.compose.json").read_text())
             fixture_compose["services"] = dict(origin=dict(
                 image=inputs["ops"]["image_id"], user="10001:10001", read_only=True,
-                cap_drop=["ALL"], security_opt=["no-new-privileges:true"],
+                cap_drop=["ALL"], security_opt=["no-new-privileges"],
                 entrypoint=["python3", "/work/docker/tests/http-relay-published-real.py", "fixture", "/proof"],
                 volumes=[dict(type="bind", source=str(SCRIPT.parent), target="/work/docker/tests",
                               read_only=True),

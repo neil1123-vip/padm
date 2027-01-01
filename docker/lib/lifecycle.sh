@@ -1563,7 +1563,7 @@ dockerPortHoppingProbeCleanup() {
             confirmed=$(dockerPortHoppingProbeContainer any) &&
             [[ "${current}" == "${confirmed}" ]] &&
             child=$(jq -er '.Id' <<<"${current}"); then
-            docker container stop --time 2 "${child}" >/dev/null &&
+            docker container stop -t 2 "${child}" >/dev/null &&
                 confirmed=$(dockerPortHoppingProbeContainer any) &&
                 [[ "${current}" == "${confirmed}" ]] &&
                 docker container rm "${child}" >/dev/null || status=1
@@ -2931,6 +2931,7 @@ dockerValidateConfigurationBackup() {
     grep -qxF compose.json "${backup}/present" || return 1
     grep -qxF images.env "${backup}/present" || return 1
     dockerDeploymentFileValidate "${backup}/deployment.json" || return 1
+    dockerComposeSecurityOption "${backup}/compose.json" >/dev/null || return 1
     # 本机调度登记不在业务快照中，但启用时仍须约束将要恢复的控制 bundle。
     dockerControlLogScheduleValidate "${root}" || return 1
     dockerControlSyncScheduleValidate "${root}" || return 1

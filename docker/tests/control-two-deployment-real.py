@@ -1097,7 +1097,7 @@ HTTPServer(("0.0.0.0", 38999), Handler).serve_forever()
     try:
         client = command(node["docker"] + [
             "run", "-d", "--network", "host", "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges:true", "--user", "10001:10001",
+            "--security-opt", "no-new-privileges", "--user", "10001:10001",
             "--mount", f"type=bind,src={path},dst=/input,readonly",
             "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=16m",
             image, "run", "-c", "/input/config.json",

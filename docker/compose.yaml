@@ -7,7 +7,7 @@ x-padm-defaults: &padm-defaults
   cap_drop:
     - ALL
   security_opt:
-    - no-new-privileges:true
+    - no-new-privileges
   pids_limit: 256
   ulimits:
     nofile:

@@ -97,7 +97,7 @@ dockerWireGuardContainer() (
         done
         image=$(jq -er '.images.net' "${root}/config/spec.json") || return 1
         docker run --rm --network host --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --pids-limit 16 --user 0:0 \
+            --security-opt no-new-privileges --pids-limit 16 --user 0:0 \
             --entrypoint /bin/sh "${image}" -ec \
             'ip -o link show >/dev/null && ! ip link show dev wg-padm >/dev/null 2>&1' </dev/null || {
             dockerError 'WireGuard 停止后接口仍存在或无法核实，保留现场'

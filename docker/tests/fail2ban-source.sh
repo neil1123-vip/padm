@@ -45,7 +45,7 @@ jq -n --arg root "${root}" --slurpfile spec "${root}/config/spec.json" \
       Entrypoint:["/usr/sbin/nginx","-e","/dev/stderr"],
       Cmd:["-g","daemon off;"],User:"10001:10001"},
     HostConfig:{NetworkMode:"padm-docker",ReadonlyRootfs:true,Privileged:false,
-      CapAdd:null,CapDrop:["ALL"],SecurityOpt:["no-new-privileges:true"],
+      CapAdd:null,CapDrop:["ALL"],SecurityOpt:["no-new-privileges"],
       LogConfig:{Type:$service.logging.driver,Config:$service.logging.options},
       Tmpfs:{"/tmp":"rw,noexec,nosuid,nodev,size=32m"},
       PortBindings:{"8443/tcp":[{HostIp:"0.0.0.0",HostPort:"443"},
@@ -58,6 +58,8 @@ jq -n --arg root "${root}" --slurpfile spec "${root}/config/spec.json" \
 ' >"${TEST_ROOT}/inspect.json"
 
 MODE=ok
+# 由导入的容器检查函数调用。
+# shellcheck disable=SC2329
 docker() {
     printf '%s\n' "$*" >>"${TEST_ROOT}/commands.log"
     case "$1" in
@@ -89,11 +91,12 @@ jq -e '.id == ("a"*64) and .public_port == 443 and .internal_port == 8443 and
   .restart_count == 0 and (.addresses | index("172.30.0.1") != null) and
   .networks == [{name:"padm-docker",id:("b"*64)}]' \
     <<<"${snapshot}" >/dev/null
+# 此处调用已导入的生产函数，后文仅为见证测试覆盖系统边界。
+# shellcheck disable=SC2218
 changed=$(NETWORK_ID=c INSPECT_FILTER='.[0].NetworkSettings.Networks["padm-docker"].NetworkID = ("c"*64)' \
     dockerFail2banSourceContainer entry-source-ws ipv4)
 [[ "${changed}" != "${snapshot}" ]]
 jq -e '.networks == [{name:"padm-docker",id:("c"*64)}]' <<<"${changed}" >/dev/null
-# 此处调用已导入的生产函数；后文仅为见证测试覆盖系统边界。
 # shellcheck disable=SC2218
 dockerFail2banSourceContainer entry-source-ws ipv6 >/dev/null
 for filter in \
@@ -145,7 +148,8 @@ docker() {
     printf '%s\n' "$*" >>"${TEST_ROOT}/commands.log"
     [[ "$1" == logs ]] || return 99
     [[ "${MODE}" != logs-fail ]] || return 1
-    local uri=/.well-known/padm-source/$(printf '%048d' 1)
+    local uri
+    uri=/.well-known/padm-source/$(printf '%048d' 1)
     case "${MODE}" in
     historical) uri=/.well-known/padm-source/$(printf '%048d' 2) ;;
     malformed) printf 'padm-source invalid-json\n'; return ;;

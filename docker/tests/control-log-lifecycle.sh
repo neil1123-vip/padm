@@ -118,7 +118,7 @@ dockerUpdateCommand || status=$?
 assert_registration
 
 # 配置备份只收录业务目录，本机调度登记必须留在原位置且不能进入快照。
-printf '%s\n' '{"services":{}}' >"${lifecycleRoot}/compose.json"
+printf '%s\n' '{"services":{"control":{"security_opt":["no-new-privileges"]}}}' >"${lifecycleRoot}/compose.json"
 printf '%s\n' '{"schema_version":1,"mode":"docker","compose":{"project":"padm-docker","profiles":[]},"host_integrations":[]}' >"${lifecycleRoot}/deployment.json"
 : >"${lifecycleRoot}/images.env"
 reset_calls

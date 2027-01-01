@@ -217,7 +217,7 @@ def main():
 
         def create(arguments):
             container = run(docker + ["run", "-d", "--read-only", "--cap-drop", "ALL",
-                                      "--security-opt", "no-new-privileges:true", "--network", "host",
+                                      "--security-opt", "no-new-privileges", "--network", "host",
                                       *arguments], timeout=20).decode().strip()
             containers.append(container)
             return container
@@ -454,7 +454,7 @@ def main():
         ws_unchanged()
 
         def terminate():
-            run(docker + ["stop", "--time", "10", jail], timeout=20)
+            run(docker + ["stop", "-t", "10", jail], timeout=20)
             assert json.loads(run(docker + ["inspect", jail]))[0]["State"]["ExitCode"] == 0
             assert not owner.exists()
             assert b"padm-f2bc" not in run(execute + ["iptables", "-w", "-S"])

@@ -1637,7 +1637,7 @@ dockerXhttpConfigMatches() {
     jq -en --slurpfile want "${expected}" --slurpfile have "${xray}/config.json" '$want == $have' >/dev/null || return 1
 
     # 只重新生成并核对链路相关服务；编辑基线还会运行主控规划容器。
-    dockerGenerateCompose "${spec}" "${workspace}/compose.expected.json" "${root}" &&
+    dockerGenerateCompose "${spec}" "${workspace}/compose.expected.json" "${root}" "${root}/compose.json" &&
         jq -en --slurpfile want "${workspace}/compose.expected.json" --slurpfile have "${root}/compose.json" '
           def comparable:
             .services |= with_entries(select(.key == "xray" or .key == "nginx" or .key == "nginx-stream") |

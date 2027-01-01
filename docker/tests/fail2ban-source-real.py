@@ -880,7 +880,7 @@ HTTPServer(("0.0.0.0", 38999), Handler).serve_forever()
             default.write_bytes(broken)
         else:
             default.unlink()
-        command(docker + ["restart", "--time", "1", service("nginx")], timeout=15)
+        command(docker + ["restart", "-t", "1", service("nginx")], timeout=15)
         for family in SOURCES:
             failed = subprocess.run(
                 ["nsenter", "--target", str(clients[1].pid), "--net", "--", "curl",
@@ -1100,7 +1100,7 @@ def run(root):
                     remaining = command(docker + [
                         "run", "--rm", "--network", "host", "--cap-drop", "ALL",
                         "--cap-add", "NET_ADMIN", "--read-only", "--security-opt",
-                        "no-new-privileges:true", "--entrypoint", table, inputs["net"]["image_id"]])
+                        "no-new-privileges", "--entrypoint", table, inputs["net"]["image_id"]])
                     assert b"padm-f2b" not in remaining, f"停止后残留 {table} Fail2ban 资源"
             installed_port_transaction(docker, node, inputs, clients, root)
             evidence["ws_port_transaction"] = "passed"

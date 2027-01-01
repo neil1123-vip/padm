@@ -582,6 +582,7 @@ jq -e '(.services | keys | sort) == ["acme", "nginx", "subscription", "xray"]' \
     "${DOCKER_ROOT}/compose.json" >/dev/null || fail 'WebSocket Compose services are wrong'
 jq -e '
   all(.services[]; .read_only == true and (.cap_drop | index("ALL")) != null and
+    .security_opt == ["no-new-privileges"] and
     ((.cap_add // []) | length) == 0 and .labels["io.padm.mode"] == "docker") and
   all(.services[].volumes[]?; (.source | contains("docker.sock") | not))
 ' "${DOCKER_ROOT}/compose.json" >/dev/null || fail 'generated Compose privilege boundary is wrong'
@@ -840,10 +841,16 @@ jq -n --arg geoip "$(sha256sum "${DOCKER_ROOT}/config/xray/geo/geoip.dat" | cut 
     '{schema_version:1,version:"202610070140",enabled:false,
       sha256:{"geoip.dat":$geoip,"geosite.dat":$geosite}}' >"${DOCKER_ROOT}/config/xray/geo/state.json"
 GEO_HASH=$(sha256sum "${DOCKER_ROOT}/config/xray/geo/"*)
-jq '.services.xray.environment.XRAY_LOCATION_ASSET = "/etc/padm/xray/geo"' \
+jq '.services.xray.environment.XRAY_LOCATION_ASSET = "/etc/padm/xray/geo" |
+    .services[].security_opt = ["no-new-privileges:true"]' \
     "${DOCKER_ROOT}/compose.json" >"${TEST_ROOT}/geo-compose.json"
+jq '.services.xray.security_opt = ["no-new-privileges=false"]' \
+    "${TEST_ROOT}/geo-compose.json" >"${DOCKER_ROOT}/compose.json"
+runControl 15 edit-reject-security-drift edit --spec "${EDIT_SPEC}" --preview
 cp -- "${TEST_ROOT}/geo-compose.json" "${DOCKER_ROOT}/compose.json"
 runControl 0 edit-confirm-port edit --spec "${EDIT_SPEC}" --confirm PADM-DOCKER-EDIT
+jq -e 'all(.services[]; .security_opt == ["no-new-privileges"])' \
+    "${DOCKER_ROOT}/compose.json" >/dev/null || fail '编辑未迁移旧版安全选项'
 [[ "$(sha256sum "${DOCKER_ROOT}/config/xray/geo/"*)" == "${GEO_HASH}" ]] || fail 'edit lost managed Geo data'
 jq -e '.services.xray.environment.XRAY_LOCATION_ASSET == "/etc/padm/xray/geo"' \
     "${DOCKER_ROOT}/compose.json" >/dev/null || fail 'edit changed managed Geo asset path'

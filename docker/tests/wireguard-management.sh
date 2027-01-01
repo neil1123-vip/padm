@@ -138,7 +138,7 @@ docker() {
         image=$(jq -r '.images.net' "${root}/config/spec.json")
         [[ "$#" == 18 && "$2" == --rm && "$3" == --network && "$4" == host &&
             "$5" == --read-only && "$6" == --cap-drop && "$7" == ALL &&
-            "$8" == --security-opt && "$9" == no-new-privileges:true &&
+            "$8" == --security-opt && "$9" == no-new-privileges &&
             "${10}" == --pids-limit && "${11}" == 16 && "${12}" == --user && "${13}" == 0:0 &&
             "${14}" == --entrypoint && "${15}" == /bin/sh && "${16}" == "${image}" &&
             "${17}" == -ec && "${18}" == 'ip -o link show >/dev/null && ! ip link show dev wg-padm >/dev/null 2>&1' ]] ||
