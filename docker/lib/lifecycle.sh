@@ -3042,6 +3042,9 @@ dockerTrafficRollbackCheck() {
     root=$(dockerInstallRoot) || return 1
     if [[ -f "${root}/data/traffic/state.json" || -f "${root}/config/sing-box/users.base" ||
         -f "${backup}/config/sing-box/users.base" ]]; then
+        if jq -e 'any(.host_integrations[]?; .type == "tun")' "${backup}/deployment.json" >/dev/null; then
+            dockerTunBackupCheck "${backup}" "${root}" || return 1
+        fi
         version=$(dockerCandidateCompose "${backup}" run --rm --no-deps sing-box version) || return 1
         grep -Eq '(^|[^[:alnum:]_])with_v2ray_api([^[:alnum:]_]|$)' <<<"${version}" || {
             dockerError '回滚目标 sing-box 不支持用户统计，无法保留当前采集与额度管理；现有部署未停止'
@@ -3131,25 +3134,22 @@ dockerRollbackCommand() {
     dockerBackupConfiguration rollback || return "${PADM_DOCKER_RC_STATE}"
     currentBackup=${DOCKER_CONFIG_BACKUP}
     dockerPortHoppingSupervisorChangeCheck || return "${PADM_DOCKER_RC_STATE}"
-    DOCKER_CONFIG_BACKUP=${backup}
-    DOCKER_CONFIG_SWITCHED=1
-    dockerRestoreConfiguration || restoreStatus=$?
-    if [[ "${restoreStatus}" == "${PADM_DOCKER_RC_STATE}" ]]; then
-        # TUN 目标预检在停服前拒绝，当前部署仍在线，无需执行补偿重建。
-        DOCKER_CONFIG_BACKUP=${currentBackup}
+    # 目标仅作为本次输入；信号恢复始终指向切换前的现场快照。
+    dockerRestoreConfiguration rollback "${backup}" || restoreStatus=$?
+    if [[ "${restoreStatus}" == "${PADM_DOCKER_RC_STATE}" ||
+        ( "${restoreStatus}" != 0 && "${DOCKER_CONFIG_SWITCHED}" == 0 ) ]]; then
+        # 目标校验或 TUN 停服前预检拒绝时，当前部署仍在线，无需补偿重建。
         DOCKER_CONFIG_SWITCHED=0
         dockerCleanupConfigurationCandidate || true
         return "${PADM_DOCKER_RC_COMPOSE}"
     fi
     if [[ "${restoreStatus}" == 0 ]] && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall &&
         dockerPortHoppingSupervisorChangeCheck; then
-        DOCKER_CONFIG_BACKUP=${currentBackup}
         dockerCleanupConfigurationCandidate || return "${PADM_DOCKER_RC_STATE}"
         printf 'Docker 已回滚到: %s\n' "${backup}"
         return 0
     fi
     dockerError '回滚失败，正在尝试恢复当前版本'
-    DOCKER_CONFIG_BACKUP=${currentBackup}
     DOCKER_CONFIG_SWITCHED=1
     dockerRestoreConfiguration && dockerTrafficScheduleInstall && dockerRealityMonitorScheduleInstall ||
         dockerError "当前版本或采集调度恢复失败，请检查备份: ${currentBackup}"

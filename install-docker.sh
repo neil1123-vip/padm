@@ -465,6 +465,10 @@ dockerEntryBundleModulesPresent() {
         [[ -f "${sourceRoot}/docker/lib/ssh-journal.py" &&
             ! -L "${sourceRoot}/docker/lib/ssh-journal.py" ]] || return 1
     fi
+    if grep -qF '/docker/images/net/tun-resources.py"' "${sourceRoot}/docker/lib/services.sh"; then
+        [[ -f "${sourceRoot}/docker/images/net/tun-resources.py" &&
+            ! -L "${sourceRoot}/docker/images/net/tun-resources.py" ]] || return 1
+    fi
     if grep -qF '/ssh-runtime.sh"' "${sourceRoot}/docker/lib/services.sh"; then
         for required in ssh-runtime.py ssh-collector.py; do
             [[ -f "${sourceRoot}/docker/lib/${required}" &&

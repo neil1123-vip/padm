@@ -56,8 +56,11 @@ fail() { printf 'tun-real: %s\n' "$*" >&2; exit 1; }
     chmod 0600 /dev/net/tun
 }
 ip link set lo up
-mkdir -p "${TEST_ROOT}/net-image" "${TEST_ROOT}/bundle"
+mkdir -p "${TEST_ROOT}/net-image"
 cp -- "${PROJECT_ROOT}/docker/images/net/"{entrypoint.sh,tun-resources.py} "${TEST_ROOT}/net-image/"
+# 模拟不认识清理协议的旧镜像，只有挂载控制包的脚本才能完成两阶段清理。
+sed -i '/^def main(argv):/a\    if argv and argv[0] in ("prepare-cleanup", "cleanup-target", "finish-cleanup"): usage()' \
+    "${TEST_ROOT}/net-image/tun-resources.py"
 printf 'FROM %s\nRUN mkdir -p /usr/local/lib/padm && chmod 0755 /usr/local/lib/padm\nCOPY --chmod=0755 entrypoint.sh /usr/local/bin/padm-entrypoint\nCOPY --chmod=0644 tun-resources.py /usr/local/lib/padm/tun-resources.py\n' \
     "${PADM_TEST_NET_IMAGE:?}" >"${TEST_ROOT}/net-image/Dockerfile"
 docker build --pull=false --network none --tag padm-tun-real-net:fixture \
@@ -109,22 +112,17 @@ dockerGenerateSingBoxConfig() {
     printf '%s\n' "${rendered}" >"$2"
 }
 dockerInitializeStateRoot
-if [[ -n "${stableImage}" ]]; then
-    export PADM_DOCKER_BIN_DIR="${TEST_ROOT}/bin" PADM_DOCKER_SYSTEMD_DIR="${TEST_ROOT}/systemd"
-    dockerInstallBundle "${PROJECT_ROOT}" "$(printf '%040d' 1)"
-    dockerInstallCli
-    cron -f >"${TEST_ROOT}/cron.log" 2>&1 &
-    cronPid=$!
-    for attempt in {1..20}; do
-        if dockerTrafficScheduleCheck 2>/dev/null; then break; fi
-        kill -0 "${cronPid}"
-        sleep 0.1
-    done
-    dockerTrafficScheduleCheck
-else
-    printf '%040d\n' 1 >"${TEST_ROOT}/bundle/${PADM_DOCKER_BUNDLE_REF}"
-    dockerCurrentBundlePath() { printf '%s\n' "${TEST_ROOT}/bundle"; }
-fi
+export PADM_DOCKER_BIN_DIR="${TEST_ROOT}/bin" PADM_DOCKER_SYSTEMD_DIR="${TEST_ROOT}/systemd"
+dockerInstallBundle "${PROJECT_ROOT}" "$(printf '%040d' 1)"
+dockerInstallCli
+cron -f >"${TEST_ROOT}/cron.log" 2>&1 &
+cronPid=$!
+for attempt in {1..20}; do
+    if dockerTrafficScheduleCheck 2>/dev/null; then break; fi
+    kill -0 "${cronPid}"
+    sleep 0.1
+done
+dockerTrafficScheduleCheck
 mkdir -p "${root}/config/sing-box" "${root}/data/sing-box" "${root}/data/net/transparent"
 chmod 0750 "${root}/data/net/transparent"
 jq -n --arg sing "${stableImage:-${singImage}}" --arg net "${netImage}" '
@@ -152,11 +150,9 @@ dockerTrafficRender sing-box "${TEST_ROOT}/base.json" '{"schema_version":1,"acco
 dockerGenerateCompose "${root}/config/spec.json" "${root}/compose.json" "${root}"
 dockerGenerateImagesEnv "${root}/config/spec.json" "${root}/images.env" "${root}"
 dockerGenerateDeployment "${root}/config/spec.json" "${root}/deployment.json"
-if [[ -n "${stableImage}" ]]; then
-    # 受管首配即使禁用订阅也会创建空目录，更新备份和回滚应保留该运行布局。
-    mkdir -p "${root}/data/subscription"
-    dockerEnsureRuntimeDataPermissions
-fi
+# 受管首配即使禁用订阅也会创建空目录，更新备份和回滚应保留该运行布局。
+mkdir -p "${root}/data/subscription"
+dockerEnsureRuntimeDataPermissions
 dockerTunConfigurationCheck
 
 nft add table inet outside_tun
@@ -182,12 +178,13 @@ import pathlib
 import runpy
 import sys
 
-stable = runpy.run_path(str(pathlib.Path(sys.argv[1]) / "docker/images/net/tun-resources.py"))["stable"]
+tun = runpy.run_path(str(pathlib.Path(sys.argv[1]) / "docker/images/net/tun-resources.py"))
 before, after = [
     [json.loads(line) for line in pathlib.Path(path).read_text().splitlines()]
     for path in sys.argv[2:]
 ]
-assert stable(before) == stable(after), "network resources changed"
+assert tun["multiset"](before[0], "links") == tun["multiset"](after[0], "links"), "links changed"
+assert tun["stable"](before[1:]) == tun["stable"](after[1:]), "network resources changed"
 for left, right in zip(before[-1]["nftables"], after[-1]["nftables"]):
     if left != right:
         rule = right["rule"]
@@ -273,10 +270,81 @@ dockerComposeRun restart --no-deps sing-box >"${TEST_ROOT}/restart.log" 2>&1
 nextCid=$(dockerTunContainer running)
 [[ "${nextCid}" != "${cid}" && "$(jq -er .token "${stateFile}")" != "${token}" ]] ||
     fail 'restart reused the previous container or ownership token'
+nextStarted=$(docker inspect --format '{{.State.StartedAt}}' "${nextCid}")
+if (
+    # 对精确 CID 注入一次 rm 失败，停止和内核清理仍由真实容器执行。
+    docker() {
+        if [[ "${1:-}" == rm && "${2:-}" == "${nextCid}" ]]; then
+            printf 'fixture: docker rm failed\n' >&2
+            return 1
+        fi
+        command docker "$@"
+    }
+    dockerComposeRun down
+) >"${TEST_ROOT}/rm-failed.log" 2>&1; then
+    fail 'down ignored docker rm failure'
+fi
+grep -Fq 'fixture: docker rm failed' "${TEST_ROOT}/rm-failed.log" &&
+    jq -e --arg cid "${nextCid}" --arg started "${nextStarted}" \
+        '.cid == $cid and .started_at == $started' "${stateFile}" >/dev/null &&
+    [[ "$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "${nextCid}")" == "false ${nextStarted}" &&
+        "$(snapshot)" == "${baseline}" ]] ||
+    fail 'failed rm did not preserve the exited core and ownership on a clean baseline'
 dockerComposeRun down >"${TEST_ROOT}/down.log" 2>&1
 [[ ! -e "${stateFile}" && "$(snapshot)" == "${baseline}" ]] ||
-    fail 'normal down did not restore the baseline or preserve outside resources'
-printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner off=clean outside=preserved\n'
+    fail 'retried down did not restore the baseline or preserve outside resources'
+if docker container inspect "${nextCid}" >/dev/null 2>&1; then fail 'retried down left the exited core'; fi
+printf 'docker-tun-compose-ok: bind=verified drift=rejected restart=new-owner rm-failure=recovered off=clean outside=preserved\n'
+
+if [[ -z "${stableImage}" ]]; then
+    (
+        # 用真实更新快照和普通 bridge 部署验证 CLI 不会因预检拒绝而重建在线核心。
+        dockerBackupConfiguration update
+        tunBackup=${DOCKER_CONFIG_BACKUP}
+        cp -- "${offCandidate}/spec.json" "${root}/config/spec.json"
+        cp -- "${offCandidate}/compose.json" "${root}/compose.json"
+        cp -- "${offCandidate}/images.env" "${root}/images.env"
+        dockerGenerateDeployment "${root}/config/spec.json" "${root}/deployment.json"
+        dockerGenerateSingBoxConfig "${root}/config/spec.json" "${root}/config/sing-box/config.json"
+        dockerEnsureRuntimeDataPermissions
+        dockerComposeRun up -d --wait --wait-timeout "${PADM_DOCKER_HEALTH_TIMEOUT}" --no-deps sing-box \
+            >"${TEST_ROOT}/rollback-bridge-up.log" 2>&1
+        bridgeCid=$(docker inspect --format '{{.Id}}' "$(dockerComposeExecute ps -q sing-box)")
+        bridgeStarted=$(docker inspect --format '{{.State.StartedAt}}' "${bridgeCid}")
+        configFiles=("${root}/"{config/spec.json,config/sing-box/config.json,compose.json,images.env,deployment.json})
+        sha256sum -- "${configFiles[@]}" >"${TEST_ROOT}/rollback-bridge.sha256"
+        [[ ! -e "${stateFile}" && "$(docker inspect --format '{{.HostConfig.NetworkMode}}' "${bridgeCid}")" != host ]]
+
+        nft add rule inet outside_tun keep queue num 100 bypass
+        snapshot >"${TEST_ROOT}/rollback-conflict-before.log"
+        status=0
+        (dockerMain rollback) >"${TEST_ROOT}/rollback-conflict.log" 2>&1 || status=$?
+        [[ "${status}" == "${PADM_DOCKER_RC_COMPOSE}" ]] &&
+            grep -Fq 'external NFQUEUE selector intersects TUN queue 100' "${TEST_ROOT}/rollback-conflict.log" ||
+            fail 'rollback did not reject the target NFQUEUE conflict before stopping the bridge core'
+        snapshot >"${TEST_ROOT}/rollback-conflict-after.log"
+        compareSnapshots "${TEST_ROOT}/rollback-conflict-before.log" "${TEST_ROOT}/rollback-conflict-after.log"
+        sha256sum --check --status "${TEST_ROOT}/rollback-bridge.sha256" &&
+            [[ ! -e "${stateFile}" &&
+                "$(docker inspect --format '{{.State.Running}} {{.State.StartedAt}}' "${bridgeCid}")" == "true ${bridgeStarted}" ]] ||
+            fail 'rollback refusal changed the bridge core, configuration or ownership'
+
+        handle=$(nft -j -a list chain inet outside_tun keep |
+            jq -er '.nftables[] | .rule? // empty | select(any(.expr[]; has("queue"))) | .handle')
+        nft delete rule inet outside_tun keep handle "${handle}"
+        (dockerMain rollback) >"${TEST_ROOT}/rollback-bridge-to-tun.log" 2>&1 ||
+            fail 'rollback to TUN failed after removal of the competing queue'
+        restoredCid=$(dockerTunContainer running)
+        [[ "${restoredCid}" != "${bridgeCid}" ]] &&
+            cmp -s -- "${tunBackup}/config/spec.json" "${root}/config/spec.json" ||
+            fail 'rollback did not activate the target TUN spec and owner'
+        if docker container inspect "${bridgeCid}" >/dev/null 2>&1; then fail 'rollback left the bridge core'; fi
+        dockerComposeRun down >"${TEST_ROOT}/rollback-tun-down.log" 2>&1
+        [[ ! -e "${stateFile}" && "$(snapshot)" == "${baseline}" ]] ||
+            fail 'TUN shutdown after cross-topology rollback did not restore the original baseline'
+        printf 'docker-tun-cross-topology-rollback-ok: conflict=preserved-bridge recovery=verified-tun outside=preserved\n'
+    )
+fi
 
 tunTransitionProbe() {
     local stage=$1 expectedImageId=$2 previousCid=$3 previousToken=$4 activeId activeStarted pid ownerHash

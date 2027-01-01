@@ -207,6 +207,10 @@ dockerBundleSourceIsComplete() {
         [[ -f "${sourceRoot}/docker/lib/acme_recovery.py" &&
             ! -L "${sourceRoot}/docker/lib/acme_recovery.py" ]] || return 1
     fi
+    if grep -qF '/docker/images/net/tun-resources.py"' "${sourceRoot}/docker/lib/services.sh"; then
+        [[ -f "${sourceRoot}/docker/images/net/tun-resources.py" &&
+            ! -L "${sourceRoot}/docker/images/net/tun-resources.py" ]] || return 1
+    fi
     if [[ "${serviceReferences}" == *'/reality-targets.sh"'* ]]; then
         for required in docker/lib/reality-targets.sh shell/core/runtime.sh shell/core/reality_targets.sh; do
             [[ -f "${sourceRoot}/${required}" && ! -L "${sourceRoot}/${required}" ]] || return 1

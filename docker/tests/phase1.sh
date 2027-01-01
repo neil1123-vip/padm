@@ -384,7 +384,8 @@ env PHASE1_PROJECT_ROOT="${PROJECT_ROOT}" PADM_NATIVE_INSTALL_DIR="${NATIVE_RESI
 
 copyBundleFixture() {
     local target=$1
-    mkdir -p "${target}/docker" "${target}/shell/core" "${target}/documents"
+    mkdir -p "${target}/docker/images/net" "${target}/shell/core" "${target}/documents"
+    cp -- "${PROJECT_ROOT}/docker/images/net/tun-resources.py" "${target}/docker/images/net/"
     cp "${PROJECT_ROOT}/install-docker.sh" "${target}/install-docker.sh"
     cp -R "${PROJECT_ROOT}/docker/"{lib,contracts} "${target}/docker/"
     if [[ -f "${PROJECT_ROOT}/docker/compose.yaml" ]]; then
@@ -1183,7 +1184,7 @@ for missing in docker/lib/reality-targets.sh docker/lib/reality-monitor.sh shell
     docker/lib/ssh-source.py docker/lib/ssh-source-client.py docker/lib/ssh-journal.py \
     docker/lib/ssh-runtime.sh docker/lib/ssh-runtime.py docker/lib/ssh-collector.py \
     docker/lib/port-hopping-probe.py docker/lib/port-hopping-supervisor.py docker/lib/recovery.py \
-    docker/lib/wireguard.sh docker/lib/wireguard-config.py; do
+    docker/lib/wireguard.sh docker/lib/wireguard-config.py docker/images/net/tun-resources.py; do
     incompleteSource="${TEST_ROOT}/incomplete-${missing//\//-}"
     copyBundleFixture "${incompleteSource}"
     rm -f -- "${incompleteSource}/${missing}"

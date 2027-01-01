@@ -11,7 +11,7 @@ dockerConfigureTestFixture() {
     if [[ ! -f "${CONFIGURE_CONTROL}" ]]; then
         # 直接从本轮快照选取控制包文件，避免每个测试再复制整棵静态站点。
         tar -czf "${CONFIGURE_CONTROL}" -C "${PROJECT_ROOT}" \
-            install-docker.sh docker/lib docker/contracts \
+            install-docker.sh docker/lib docker/contracts docker/images/net/tun-resources.py \
             shell/core/{deployment_mode,stats_grpc,locale,runtime,reality_targets,reality_verify,cores,static_site_renderer}.sh \
             assets/static-sites || return 1
     fi

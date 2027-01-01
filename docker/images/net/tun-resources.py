@@ -149,17 +149,18 @@ def read_state():
     if type(state["schema_version"]) is not int or state["schema_version"] != 1 or (
             not isinstance(state["token"], str) or not re.fullmatch(r"[0-9a-f]{32}", state["token"])):
         fail("invalid TUN ownership state identity")
-    if state["phase"] not in {"intent", "active"}:
+    if state["phase"] not in {"intent", "active", "cleanup"}:
         fail("invalid TUN ownership state phase")
     if state["phase"] == "intent":
         if state["cid"] or state["started_at"] or state["owned"] is not None:
             fail("invalid TUN intent state")
     else:
         validate_binding(state["cid"], state["started_at"])
-        if not isinstance(state["owned"], dict) or set(state["owned"]) != {
-                "ifindex", "route_table", "redirect_port", "snapshot"}:
-            fail("missing TUN owned snapshot")
-        validate_snapshot(state["owned"]["snapshot"])
+        if state["phase"] == "active" or state["owned"] is not None:
+            if not isinstance(state["owned"], dict) or set(state["owned"]) != {
+                    "ifindex", "route_table", "redirect_port", "snapshot"}:
+                fail("missing TUN owned snapshot")
+            validate_snapshot(state["owned"]["snapshot"])
     validate_snapshot(state["before"])
     if (state["netns"] != state["before"]["netns"] or state["boot_id"] != state["before"]["boot_id"]):
         fail("invalid TUN baseline identity")
@@ -298,6 +299,9 @@ def multiset(values, resource=None):
                 data = info.get("info_data", {})
                 for timer in ("hello_timer", "tcn_timer", "topology_change_timer", "gc_timer"):
                     data.pop(timer, None)
+            if info.get("info_slave_kind") == "bridge":
+                # 网桥端口的转发倒计时独立于网桥配置的 forward_delay。
+                info.get("info_slave_data", {}).pop("forward_delay_timer", None)
     elif resource == "routes6":
         values = copy.deepcopy(values)
         for route in values:
@@ -451,9 +455,13 @@ def validate_conflicts(base, *, legacy_marks=False, audit_existing=False):
                     first, last = number["range"]
                 else:
                     fail("unverified external NFQUEUE selector")
+                # nft 1.1.3 会把单个标志输出为字符串，按相同白名单核验。
+                flags = queue.get("flags", [])
+                if isinstance(flags, str):
+                    flags = [flags]
                 if (type(first) is not int or type(last) is not int or not 0 <= first <= last <= 65535
-                        or not isinstance(queue.get("flags", []), list)
-                        or any(flag not in {"bypass", "fanout"} for flag in queue.get("flags", []))):
+                        or not isinstance(flags, list)
+                        or any(flag not in ("bypass", "fanout") for flag in flags)):
                     fail("invalid external NFQUEUE selector")
                 if first <= 100 <= last:
                     fail("external NFQUEUE selector intersects TUN queue 100")
@@ -889,6 +897,8 @@ def preflight(*, legacy_marks=False):
     if state is None:
         validate_conflicts(current, legacy_marks=legacy_marks)
         return
+    if state["phase"] == "cleanup":
+        fail("unfinished TUN cleanup requires completion")
     if state["phase"] != "active":
         fail("unfinished TUN intent requires abort")
     owned_resources(state["before"], current)
@@ -948,8 +958,51 @@ def abort(token):
     os.unlink(STATE_PATH)
 
 
+def prepare_cleanup(cid, started_at, token=None):
+    validate_binding(cid, started_at)
+    state = read_state()
+    if state is None:
+        fail("TUN ownership is unavailable for cleanup")
+    if state["phase"] == "intent":
+        if token != state["token"]:
+            fail("TUN intent does not match cleanup")
+    elif (state["cid"], state["started_at"]) != (cid, started_at) or (
+            token is not None and (state["owned"] is not None or token != state["token"])):
+        fail("TUN cleanup binding does not match")
+    compare_clean(state["before"], snapshot())
+    if state["phase"] == "cleanup":
+        owner_unchanged()
+        return
+    # 容器删除成功前保留基线和身份，重试时重新审计当前现场。
+    state.update({"phase": "cleanup", "cid": cid, "started_at": started_at})
+    write_state(state)
+
+
+def cleanup_target(token=None):
+    state = read_state()
+    if state is None or (token is not None and
+                         (state["owned"] is not None or token != state["token"])):
+        fail("TUN cleanup target does not match")
+    if state["phase"] == "intent" and token is not None:
+        print("intent")
+    elif state["phase"] == "cleanup":
+        print(state["cid"])
+    else:
+        fail("TUN cleanup was not prepared")
+
+
+def finish_cleanup(cid):
+    state = read_state()
+    if state is None or state["phase"] != "cleanup" or state["cid"] != cid:
+        fail("TUN cleanup target does not match")
+    compare_clean(state["before"], snapshot())
+    owner_unchanged()
+    os.unlink(STATE_PATH)
+
+
 def usage():
-    raise ValueError("usage: tun-resources preflight [--masked]|capture|bind|audit|clean|abort")
+    raise ValueError("usage: tun-resources preflight [--masked]|capture|bind|audit|clean|abort|"
+                     "prepare-cleanup|cleanup-target|finish-cleanup")
 
 
 def main(argv):
@@ -974,6 +1027,12 @@ def main(argv):
             clean(argv[1], argv[2])
         elif operation == "abort" and len(argv) == 2:
             abort(argv[1])
+        elif operation == "prepare-cleanup" and len(argv) in (3, 4):
+            prepare_cleanup(*argv[1:])
+        elif operation == "cleanup-target" and len(argv) in (1, 2):
+            cleanup_target(*argv[1:])
+        elif operation == "finish-cleanup" and len(argv) == 2:
+            finish_cleanup(argv[1])
         else:
             usage()
     finally:

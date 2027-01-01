@@ -200,6 +200,13 @@ for field, value in [("ifindex", 7), ("flags", ["BROADCAST"]), ("altnames", ["re
 assert tun.stable({"timeout": 30, "gc_timer": 2}) != tun.stable({"timeout": 31, "gc_timer": 3})
 assert tun.multiset([{"linkinfo": {"info_kind": "dummy", "info_data": {"gc_timer": 1}}}], "links") != (
     tun.multiset([{"linkinfo": {"info_kind": "dummy", "info_data": {"gc_timer": 2}}}], "links"))
+port = {"ifindex": 7, "master": "docker0", "linkinfo": {"info_kind": "veth",
+        "info_slave_kind": "bridge", "info_slave_data": {"forward_delay_timer": 9.84, "state": "forwarding"}}}
+later = copy.deepcopy(port)
+later["linkinfo"]["info_slave_data"]["forward_delay_timer"] = 7.46
+assert tun.multiset([port], "links") == tun.multiset([later], "links")
+later["linkinfo"]["info_slave_data"]["state"] = "blocking"
+assert tun.multiset([port], "links") != tun.multiset([later], "links")
 
 # 实机 RA 路由的 expires 会倒数和刷新，但不能掩盖路由消失或身份变化。
 ra_before, ra_active = copy.deepcopy(before), copy.deepcopy(active)
@@ -420,11 +427,16 @@ for number, accepted in [
         "family": "inet", "table": "foreign", "chain": "forward",
         "expr": [{"queue": {"num": number}}],
     }})
-    if accepted:
-        tun.validate_conflicts(conflict)
-    else:
-        refused(lambda: tun.validate_conflicts(conflict), f"external NFQUEUE {number}")
-        refused(lambda: tun.validate_conflicts(conflict, legacy_marks=True), f"external legacy NFQUEUE {number}")
+    queue = conflict["nft"]["nftables"][-1]["rule"]["expr"][0]["queue"]
+    for flags in ({}, {"flags": "bypass"}, {"flags": ["bypass"]}):
+        queue.update(flags)
+        if accepted:
+            tun.validate_conflicts(conflict)
+        else:
+            refused(lambda: tun.validate_conflicts(conflict), f"external NFQUEUE {number}")
+            refused(lambda: tun.validate_conflicts(conflict, legacy_marks=True), f"external legacy NFQUEUE {number}")
+    queue["flags"] = "unknown"
+    refused(lambda: tun.validate_conflicts(conflict), "unknown external NFQUEUE flag")
 conflict = copy.deepcopy(before)
 conflict["links"].append(copy.deepcopy(active["links"][-1]))
 refused(lambda: tun.validate_conflicts(conflict), "existing interface name")
@@ -478,6 +490,44 @@ with tempfile.TemporaryDirectory(prefix="padm-tun-contract.", dir="/var/lib") as
         current = copy.deepcopy(before)
         tun.abort(token)
         assert tun.read_state() is None
+
+        # 已核验的清理可以跨进程重试，容器和内核基线漂移仍须保留归属文件。
+        for failed_start in (False, True):
+            with contextlib.redirect_stdout(io.StringIO()):
+                tun.capture()
+            token = tun.read_state()["token"]
+            prepare_args = (token,) if failed_start else ()
+            if failed_start:
+                refused(lambda: tun.prepare_cleanup(cid, started), "unproven startup intent")
+                refused(lambda: tun.prepare_cleanup(cid, started, "0" * 32), "foreign cleanup token")
+            else:
+                current = copy.deepcopy(active)
+                tun.bind(cid, started, token)
+            current = copy.deepcopy(active)
+            refused(lambda: tun.prepare_cleanup(cid, started, *prepare_args), "cleanup with kernel residue")
+            current = copy.deepcopy(before)
+            refused(lambda: tun.finish_cleanup(cid), "cleanup finished without preparation")
+            tun.prepare_cleanup(cid, started, *prepare_args)
+            prepared = tun.read_state()
+            assert prepared["phase"] == "cleanup" and prepared["cid"] == cid
+            assert prepared["started_at"] == started and prepared["before"] == before
+            assert (prepared["owned"] is None) == failed_start
+            state_before = pathlib.Path(tun.STATE_PATH).read_bytes()
+            refused(lambda: tun.prepare_cleanup("c" * 64, started), "cleanup of foreign container")
+            refused(lambda: tun.prepare_cleanup(cid, "2026-10-14T03:00:01Z"), "cleanup after container restart")
+            refused(lambda: tun.finish_cleanup("c" * 64), "foreign cleanup completion")
+            refused(tun.capture, "ownership overwritten during cleanup")
+            current = copy.deepcopy(active)
+            refused(lambda: tun.finish_cleanup(cid), "cleanup completed with kernel residue")
+            assert pathlib.Path(tun.STATE_PATH).read_bytes() == state_before
+            current = copy.deepcopy(before)
+            tun.prepare_cleanup(cid, started)
+            target = io.StringIO()
+            with contextlib.redirect_stdout(target):
+                tun.cleanup_target()
+            assert target.getvalue().strip() == cid
+            tun.finish_cleanup(cid)
+            assert tun.read_state() is None
 
         # 旧核心可与外部标记共存，候选必须在停止旧核心前发现不兼容的基线。
         active_state.update(before=legacy_before, owned=tun.owned_resources(legacy_before, legacy_current))

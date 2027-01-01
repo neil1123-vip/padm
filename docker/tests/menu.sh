@@ -3501,7 +3501,8 @@ runNonTty 2 isolated-explicit-menu "${ISOLATED}/install-docker.sh" menu
 assertHelpOnly
 
 SOURCE_ROOT="${TEST_ROOT}/source"
-mkdir -p "${SOURCE_ROOT}/shell/core" "${SOURCE_ROOT}/docker"
+mkdir -p "${SOURCE_ROOT}/shell/core" "${SOURCE_ROOT}/docker/images/net"
+cp -- "${PROJECT_ROOT}/docker/images/net/tun-resources.py" "${SOURCE_ROOT}/docker/images/net/"
 cp "${PROJECT_ROOT}/install-docker.sh" "${SOURCE_ROOT}/install-docker.sh"
 cp -R "${PROJECT_ROOT}/docker/lib" "${SOURCE_ROOT}/docker/lib"
 cp -R "${PROJECT_ROOT}/docker/contracts" "${SOURCE_ROOT}/docker/contracts"

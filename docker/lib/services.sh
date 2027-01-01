@@ -6530,6 +6530,43 @@ dockerTunMarkLayout() {
     esac
 }
 
+dockerTunBackupCheck() {
+    local backup=$1 root=$2 spec="${1}/config/spec.json" expected
+    # 回滚的版本探测也会执行备份编排，须先核对镜像和全部挂载根。
+    expected=$(dockerGenerateImagesEnv "${spec}" /dev/stdout "${root}") &&
+        cmp -s -- <(LC_ALL=C sort "${backup}/images.env") <(LC_ALL=C sort <<<"${expected}") &&
+        cmp -s -- "${backup}/compose.json" <(dockerGenerateCompose "${spec}" /dev/stdout "${backup}") || {
+        dockerError 'TUN 恢复编排、镜像或挂载根不受管，尚未停止或修改服务'
+        return 1
+    }
+}
+
+dockerTunRestorePreflight() (
+    local backup=$1 root=$2 layout=$3 mount directory image
+    local -a layoutArgs=() preflightArgs=(--masked)
+    # 透明代理的受管规则尚在使用，由对应停用入口先核验归属和清理基线。
+    if dockerCurrentOwnsHostIntegration tun || dockerCurrentOwnsHostIntegration tproxy ||
+        dockerCurrentOwnsHostIntegration redirect; then
+        return 0
+    fi
+    dockerTrafficSafePath "${root}" "${root}/data/net/transparent/tun.state" &&
+        [[ ! -e "${root}/data/net/transparent/tun.state" ]] || return 1
+    image=$(jq -er '.images["sing-box"]' "${backup}/config/spec.json") &&
+        docker image inspect --format '{{.Id}}' "${image}" >/dev/null || return 1
+    mount=$(dockerTunBundledHelperMount) || return 1
+    # 普通部署没有在线归属目录，预置私有锁供只读检查，不创建或接管宿主状态。
+    directory=$(mktemp -d "${root}/.tun-preflight.XXXXXX") || return 1
+    trap 'rm -f -- "${directory}/.tun.lock"; rmdir -- "${directory}"' EXIT
+    (umask 077; : >"${directory}/.tun.lock") || return 1
+    if [[ "${layout}" == legacy ]]; then
+        layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
+        preflightArgs=()
+    fi
+    dockerCandidateCompose "${backup}" run --rm --no-deps --pull never \
+        --volume "${directory}:/var/lib/padm/net:ro" --volume "${mount}" "${layoutArgs[@]}" \
+        net-tun-check tun-resources preflight "${preflightArgs[@]}" >/dev/null
+)
+
 dockerTunStartPrepare() {
     local root token ids layout
     local -a layoutArgs=()
@@ -6583,30 +6620,80 @@ dockerTunStartAbort() {
         [[ "${1:-}" == exited && "${ids}" =~ ^[a-f0-9]{12,64}$ ]] &&
             started=$(docker container inspect --format '{{.State.StartedAt}}' "${ids}") &&
             cid=$(dockerTunContainer exited metadata) && [[ "${cid}" == "${ids}"* ]] &&
-            dockerTunStartAbortExited "${cid}" "${started}" || {
+            dockerTunCleanupExited "${cid}" "${started}" "${DOCKER_TUN_START_TOKEN}" || {
             dockerError 'TUN 启动失败后无法安全回收剩余容器，保留现场'
             return 1
         }
     else
-        dockerComposeExecute run --rm --no-deps net-tun-check \
-            tun-resources abort "${DOCKER_TUN_START_TOKEN}" >/dev/null || return 1
+        dockerTunCleanupAbsent "${DOCKER_TUN_START_TOKEN}" || return 1
     fi
     DOCKER_TUN_START_TOKEN=
 }
 
-dockerTunStartAbortExited() {
+dockerTunBundledHelperMount() {
+    local helper="${DOCKER_BUNDLE_SOURCE_ROOT}/docker/images/net/tun-resources.py"
+    [[ -f "${helper}" && "${helper}" != *:* ]] &&
+        dockerTrafficSafePath "${DOCKER_BUNDLE_SOURCE_ROOT}" "${helper}" || return 1
+    printf '%s\n' "${helper}:/usr/local/lib/padm/tun-resources.py:ro"
+}
+
+dockerTunCleanupRun() {
+    local mount
+    # 清理协议来自当前已校验的 bundle，旧网络镜像仍提供相同的运行环境。
+    mount=$(dockerTunBundledHelperMount) || return 1
+    dockerComposeExecute run --rm --no-deps --volume "${mount}" net-tun-check tun-resources "$@"
+}
+
+dockerTunCleanupFinish() {
+    local cid=$1 remaining
+    [[ "${cid}" =~ ^[a-f0-9]{64}$ ]] &&
+        remaining=$(docker ps -aq --no-trunc --filter "id=${cid}") && [[ -z "${remaining}" ]] &&
+        dockerTunCleanupRun finish-cleanup "${cid}" >/dev/null || {
+        dockerError 'TUN 容器缺席或内核基线未得到确认，保留归属证据'
+        return 1
+    }
+}
+
+dockerTunCleanupAbsent() {
+    local target ids
+    target=$(dockerTunCleanupRun cleanup-target "$@") &&
+        ids=$(docker ps -aq --filter "label=com.docker.compose.project=${PADM_DOCKER_PROJECT}" \
+            --filter label=com.docker.compose.service=sing-box \
+            --filter label=com.docker.compose.oneoff=False) && [[ -z "${ids}" ]] || return 1
+    if [[ "${target}" == intent ]]; then
+        dockerTunCleanupRun abort "$@" >/dev/null
+    else
+        dockerTunCleanupFinish "${target}"
+    fi
+}
+
+dockerTunCleanupContainerMatches() {
+    local cid=$1 started=$2 current
+    current=$(dockerTunContainer exited metadata) && [[ "${current}" == "${cid}" ]] &&
+        [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]]
+}
+
+dockerTunCleanupExited() {
     local cid=$1 started=$2
-    [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] &&
-        dockerComposeExecute run --rm --no-deps net-tun-check \
-            tun-resources abort "${DOCKER_TUN_START_TOKEN}" >/dev/null &&
-        docker rm "${cid}" >/dev/null
+    shift 2
+    dockerTunCleanupContainerMatches "${cid}" "${started}" &&
+        dockerTunCleanupRun prepare-cleanup "${cid}" "${started}" "$@" >/dev/null &&
+        dockerTunCleanupContainerMatches "${cid}" "${started}" || {
+        dockerError 'TUN 退出容器或内核基线核验失败，保留配置与归属证据'
+        return 1
+    }
+    docker rm "${cid}" >/dev/null || {
+        dockerError 'TUN 容器删除失败，保留归属证据供下次重试'
+        return 1
+    }
+    dockerTunCleanupFinish "${cid}"
 }
 
 dockerTunDisablePrepare() {
     local nextSpec=$1 restoreMode=${2:-normal} root path enabled=false deployed=false composed=false
-    local ids before mode cid started after targetLayout=${3:-} intentAborted=false
-    local -a layoutArgs=() preflightArgs=()
-    case "${restoreMode}" in normal|restart|restore) ;; *) return 1 ;; esac
+    local ids before mode cid started targetLayout=${3:-} stateCleared=false
+    local -a layoutArgs=() preflightArgs=() cleanupArgs=()
+    case "${restoreMode}" in normal|install|restart|restore) ;; *) return 1 ;; esac
     jq -e 'type == "object" and (.host_integrations | type == "array")' "${nextSpec}" >/dev/null || return 1
     root=$(dockerInstallRoot) || return 1
     for path in config/spec.json deployment.json compose.json data/net/transparent/tun.state; do
@@ -6647,7 +6734,7 @@ dockerTunDisablePrepare() {
         return 0
     fi
     dockerTunConfigurationCheck || return 1
-    if [[ -z "${targetLayout}" && "${restoreMode}" != normal ]] &&
+    if [[ -z "${targetLayout}" && ( "${restoreMode}" == restart || "${restoreMode}" == restore ) ]] &&
         jq -e 'any(.host_integrations[]; .type == "tun")' "${nextSpec}" >/dev/null; then
         targetLayout=$(dockerTunMarkLayout "${nextSpec}" "${restoreMode}") || return "${PADM_DOCKER_RC_STATE}"
     fi
@@ -6663,8 +6750,10 @@ dockerTunDisablePrepare() {
         --filter label=com.docker.compose.oneoff=False) || return 1
     if [[ -z "${ids}" ]]; then
         if [[ -e "${root}/data/net/transparent/tun.state" ]]; then
-            [[ -n "${DOCKER_TUN_START_TOKEN:-}" ]] && dockerTunStartAbort || return 1
-            intentAborted=true
+            [[ -z "${DOCKER_TUN_START_TOKEN:-}" ]] || cleanupArgs=("${DOCKER_TUN_START_TOKEN}")
+            dockerTunCleanupAbsent "${cleanupArgs[@]}" || return 1
+            DOCKER_TUN_START_TOKEN=
+            stateCleared=true
         fi
         if [[ -z "${targetLayout}" && "$(dockerTunMarkLayout "${root}/config/spec.json" cleanup)" == legacy ]]; then
             layoutArgs=(--env PADM_TUN_LEGACY_MARKS=1)
@@ -6673,7 +6762,7 @@ dockerTunDisablePrepare() {
             tun-resources preflight "${preflightArgs[@]}" >/dev/null; then
             return 0
         fi
-        [[ "${restoreMode}" != restore || "${intentAborted}" == true ]] || return "${PADM_DOCKER_RC_STATE}"
+        [[ "${restoreMode}" != restore || "${stateCleared}" == true ]] || return "${PADM_DOCKER_RC_STATE}"
         return 1
     fi
     [[ "${ids}" =~ ^[a-f0-9]{12,64}$ ]] || return 1
@@ -6693,22 +6782,18 @@ dockerTunDisablePrepare() {
         [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] || return 1
         # 资源证明仍有效时仅停止该 CID；漂移或异常退出不借恢复清除现场。
         docker stop "${cid}" >/dev/null || return 1
+        # 后续清理失败也需要由配置事务补偿，不能等到删除容器后才登记。
+        [[ "${restoreMode}" != install ]] || DOCKER_CONFIG_SWITCHED=1
     else
         cid=$(dockerTunContainer exited metadata) && [[ "${cid}" == "${ids}"* ]] || return 1
         if [[ "${restoreMode}" == restore && -n "${DOCKER_TUN_START_TOKEN:-}" ]]; then
-            dockerTunStartAbortExited "${cid}" "${started}" || return 1
-            DOCKER_TUN_START_TOKEN=
-            return 0
+            cleanupArgs=("${DOCKER_TUN_START_TOKEN}")
         fi
     fi
-    after=$(dockerTunContainer exited metadata) && [[ "${after}" == "${cid}" ]] &&
-        [[ "$(docker container inspect --format '{{.State.StartedAt}}' "${cid}")" == "${started}" ]] &&
-        dockerComposeExecute run --rm --no-deps net-tun-check \
-            tun-resources clean "${cid}" "${started}" >/dev/null || {
-        dockerError 'TUN 停止后资源未恢复基线，保留配置、容器与归属证据'
-        return 1
-    }
-    docker rm "${cid}" >/dev/null
+    dockerTunCleanupExited "${cid}" "${started}" "${cleanupArgs[@]}" || return 1
+    if ((${#cleanupArgs[@]})); then
+        DOCKER_TUN_START_TOKEN=
+    fi
 }
 
 dockerSshLogFileReadable() {
@@ -7831,11 +7916,7 @@ dockerInstallCandidate() {
             "${root}/config/spec.json" >/dev/null 2>&1; then
             DOCKER_CONFIG_SWITCHED=1
         fi
-        if dockerTunDisablePrepare "${integrationInput}"; then
-            if jq -e 'any(.host_integrations[]; .type == "tun")' \
-                "${root}/config/spec.json" >/dev/null 2>&1; then
-                DOCKER_CONFIG_SWITCHED=1
-            fi
+        if dockerTunDisablePrepare "${integrationInput}" install; then
             if dockerFail2banDisablePrepare "${integrationInput}"; then
                 DOCKER_CONFIG_SWITCHED=1
                 dockerControlFail2banDisablePrepare "${integrationInput}" &&
@@ -8064,7 +8145,12 @@ dockerRestoreConfiguration() {
             mv -fT -- "${restore}" "${root}/config/spec.json" || failed=1
         return "${failed}"
     fi
-    [[ "${DOCKER_CONFIG_SWITCHED:-0}" == "1" && -n "${backup}" ]] || return 0
+    if [[ "${mode}" == rollback ]]; then
+        [[ -n "${2:-}" && -n "${backup}" ]] || return 1
+        backup=$2
+    else
+        [[ "${DOCKER_CONFIG_SWITCHED:-0}" == "1" && -n "${backup}" ]] || return 0
+    fi
     root=$(dockerInstallRoot) || return 1
     if grep -qxF secrets/net/wireguard "${backup}/present"; then
         if [[ "${DOCKER_CONFIG_WIREGUARD_MIGRATION:-0}" == 1 ]]; then
@@ -8101,7 +8187,7 @@ dockerRestoreConfiguration() {
         if jq -e '.control != null' "${backup}/config/spec.json" >/dev/null; then
             expectedCompose=$(dockerGenerateCompatibleControlCompose "${backup}/config/spec.json" \
                 "${backup}/compose.json" "${root}") || return 1
-        elif jq -e 'any(.host_integrations[]; .type == "fail2ban" or .type == "tun" or .type == "tproxy" or .type == "redirect")' \
+        elif jq -e 'any(.host_integrations[]; .type == "fail2ban" or .type == "tproxy" or .type == "redirect")' \
             "${backup}/config/spec.json" >/dev/null; then
             expectedCompose=$(dockerGenerateCompose "${backup}/config/spec.json" /dev/stdout "${root}" \
                 "${backup}/compose.json") || return 1
@@ -8141,10 +8227,11 @@ dockerRestoreConfiguration() {
             legacyCompose=1
         fi
         if jq -e 'any(.host_integrations[]; .type == "tun")' "${backup}/config/spec.json" >/dev/null; then
+            dockerTunBackupCheck "${backup}" "${root}" || return "${PADM_DOCKER_RC_STATE}"
             tunTargetLayout=$(dockerTunMarkLayout "${backup}/config/spec.json" restore) || return "${PADM_DOCKER_RC_STATE}"
-            cmp -s -- "${backup}/compose.json" <(printf '%s\n' "${expectedCompose}") || {
-                dockerError 'TUN 恢复编排不受管，尚未停止或修改服务'
-                return 1
+            dockerTunRestorePreflight "${backup}" "${root}" "${tunTargetLayout}" || {
+                dockerError 'TUN 恢复目标预检失败，未停止当前服务'
+                return "${PADM_DOCKER_RC_STATE}"
             }
         fi
     elif [[ -e "${backup}/deployment.json" || -e "${backup}/compose.json" ]]; then
@@ -8160,6 +8247,7 @@ dockerRestoreConfiguration() {
             return 1
         }
     fi
+    [[ "${mode}" != rollback ]] || DOCKER_CONFIG_SWITCHED=1
     dockerControlAccessLogEnsure "${root}" "${backup}/config/spec.json" || return 1
     dockerControlRestorePrepare "${backup}" || return 1
     # 当前配置可能只安装了一部分，恢复授权只取自已验证的备份。

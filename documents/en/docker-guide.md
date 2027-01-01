@@ -1291,10 +1291,14 @@ The core uses host networking, root, `NET_ADMIN` and `/dev/net/tun`, with automa
 container restart disabled. Private `tun.state` binds the container ID, start time,
 network namespace, interface and complete rule/route ownership. Stop, restart,
 configuration changes and recovery audit the owner, normally stop the core and
-prove restoration of the baseline before removing ownership evidence.
-Candidate checks read the live owner through a read-only mount. Abnormal exits,
-residual resources and drift preserve the scene; they are never adopted or cleaned
-automatically. Bundles without the TUN management capability reject activation
+verify container removal and restoration of the kernel baseline before clearing ownership evidence.
+If removal fails or Docker cannot confirm it, keep `tun.state` and retry `padm-docker down`.
+PADM rechecks the recorded cleanup phase, container identity and kernel baseline.
+Unproven ownership or resource drift stops cleanup and preserves the evidence.
+When rolling back from a regular bridge deployment to TUN, PADM uses the target network
+image to check the device, marks and queues before stopping the running service.
+If a conflict blocks the switch, the service stays online. Resolve the conflict and retry `padm-docker rollback`.
+Bundles without the TUN management capability reject activation
 and recovery. Deleting state does not bypass these checks.
 Before switching TUN cores, PADM checks host mark conflicts against the target version.
 Rule ownership remains unverified for sing-box `1.14.5` and `1.14.6`, so PADM rejects both
