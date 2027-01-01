@@ -1268,7 +1268,7 @@ runControl 15 reject-subscription-without-tls configure --spec "${TEST_ROOT}/inv
 : >"${DOCKER_LOG}"
 runControl 0 acme-issue acme issue --domain proxy.example.com --email admin@example.com \
     --dns dns_cf --credentials "${CREDENTIALS}"
-grep -q -- '--issue --dns dns_cf --keylength ec-256 -d proxy.example.com' "${DOCKER_LOG}" || fail 'ECC ACME issue was not run'
+grep -q -- '--issue --dns dns_cf --keylength ec-384 -d proxy.example.com' "${DOCKER_LOG}" || fail 'ECC ACME issue was not run'
 grep -q -- '--install-cert -d proxy.example.com --ecc' "${DOCKER_LOG}" || fail 'ECC ACME install-cert was not run'
 grep -qxF 'fake-acme-certificate' "${DOCKER_ROOT}/secrets/tls/proxy.example.com.crt" ||
     fail 'ACME certificate was not committed'
@@ -2076,7 +2076,7 @@ else
         --confirm PADM-DOCKER-EDIT
 fi
 assertFirstTlsSpec "${FIRST_TLS_SS}" entry-1 first-dns.example.com 31 sing-box 32445 sing-box
-grep -q -- '--issue --dns dns_cf --keylength ec-256 -d first-dns.example.com' "${DOCKER_LOG}" &&
+grep -q -- '--issue --dns dns_cf --keylength ec-384 -d first-dns.example.com' "${DOCKER_LOG}" &&
     grep -qxF 'fake-acme-certificate' "${DOCKER_ROOT}/secrets/tls/first-dns.example.com.crt" ||
     fail 'SS 新增 sing-box TLS 未实际申请或提交证书'
 assertSsPrivate
@@ -2091,7 +2091,7 @@ firstTlsEdit 0 protocol-first-tls-alpn-commit --protocol-add entry-1 21 32446 \
     --protocol-core xray --tls-domain first-alpn.example.com --tls-alpn admin@example.com \
     --tls-auto-renew --confirm PADM-DOCKER-EDIT
 assertFirstTlsSpec "${FIRST_TLS_SS}" entry-1 first-alpn.example.com 21 xray 32446 sing-box
-grep -q -- '--issue --alpn --tlsport 8443 --keylength ec-256 -d first-alpn.example.com' "${DOCKER_LOG}" &&
+grep -q -- '--issue --alpn --tlsport 8443 --keylength ec-384 -d first-alpn.example.com' "${DOCKER_LOG}" &&
     grep -q -- '--publish 0.0.0.0:443:8443/tcp --publish \[::\]:443:8443/tcp' "${DOCKER_LOG}" ||
     fail '首个 TLS 没有复用双栈 443 ALPN 挑战'
 jq -e '.schema_version==4 and .enabled and .domain=="first-alpn.example.com" and
@@ -2117,7 +2117,7 @@ else
         --tls-auto-renew --confirm PADM-DOCKER-EDIT
 fi
 assertFirstTlsSpec "${FIRST_TLS_SS}" entry-1 first-http.example.com 21 xray 32446 sing-box
-grep -q -- '--issue --standalone --httpport 8080 --keylength ec-256 -d first-http.example.com' "${DOCKER_LOG}" &&
+grep -q -- '--issue --standalone --httpport 8080 --keylength ec-384 -d first-http.example.com' "${DOCKER_LOG}" &&
     grep -q -- '--publish 0.0.0.0:80:8080' "${DOCKER_LOG}" ||
     fail '跨核心首个 TLS 未复用 standalone 挑战'
 assertSsPrivate

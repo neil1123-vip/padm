@@ -10,6 +10,25 @@ DOCKER_MAINTENANCE_SNAPSHOT=
 DOCKER_MAINTENANCE_CHANGED=0
 DOCKER_MAINTENANCE_KEEP_SERVICE=0
 
+readonly PADM_DOCKER_RENEWAL_SCHEDULE_VERSION=2
+readonly PADM_DOCKER_RENEWAL_CALENDAR='*-*-* 03,09,15,21:17:00'
+readonly PADM_DOCKER_RENEWAL_CRON='17 3,9,15,21 * * *'
+readonly PADM_DOCKER_RENEWAL_TIMER_DESCRIPTION='Check padm Docker TLS renewal every six hours'
+readonly PADM_DOCKER_RENEWAL_LEGACY_CALENDAR='*-*-* 03:17:00'
+readonly PADM_DOCKER_RENEWAL_LEGACY_CRON='17 3 * * *'
+readonly PADM_DOCKER_RENEWAL_LEGACY_TIMER_DESCRIPTION='Renew padm Docker TLS daily'
+
+dockerRenewalScheduleBundleVersion() {
+    local scheduleFile=$1/docker/lib/schedule.sh
+    # 旧进程只接受每日 cron。切换 bundle 时按目标声明选择可识别的模板。
+    if [[ -f "${scheduleFile}" && ! -L "${scheduleFile}" ]] &&
+        grep -qxF 'readonly PADM_DOCKER_RENEWAL_SCHEDULE_VERSION=2' "${scheduleFile}"; then
+        printf '2\n'
+    else
+        printf '1\n'
+    fi
+}
+
 dockerMaintenanceScheduleRestore() {
     local snapshot=$1 unitDir=$2 systemdReady=$3 timerEnabled=$4 timerActive=$5 job=$6 file failed=0
     local keepService=${7:-0} recoveryRoot=${8:-}
@@ -52,7 +71,8 @@ dockerMaintenanceScheduleRestore() {
 dockerRecoveryScheduleRestore() {
     local root=$1 schedule=$2 job=${3:-traffic} checkOnly=${4:-0} withGeo=${5:-0} withRenewal=${6:-0} snapshot
     local metadata unitDir systemdReady timerEnabled timerActive file target mode fragment dropIns
-    local cli bashPath service timer cronLine geoLine= renewalLine= currentCron savedCron currentOther savedOther
+    local cli bashPath service timer legacyTimer cronLine geoLine= renewalLine= renewalLegacyLine=
+    local currentCron savedCron currentOther savedOther renewalCommand
     local marker command calendar description timerDescription timeout timerOptions
     case "${job}" in
     traffic)
@@ -69,9 +89,9 @@ dockerRecoveryScheduleRestore() {
         timeout=1800; timerOptions='RandomizedDelaySec=300' ;;
     renewal)
         marker='# padm-docker TLS 自动续期'; command='acme auto-renew'
-        calendar='*-*-* 03:17:00'
+        calendar=${PADM_DOCKER_RENEWAL_CALENDAR}
         description='padm Docker TLS renewal'
-        timerDescription='Renew padm Docker TLS daily'
+        timerDescription=${PADM_DOCKER_RENEWAL_TIMER_DESCRIPTION}
         timeout=1800; timerOptions='RandomizedDelaySec=300' ;;
     *) return 1 ;;
     esac
@@ -129,6 +149,10 @@ Unit=padm-docker-${job}.service
 WantedBy=timers.target
 EOF
 )
+    if [[ "${job}" == renewal ]]; then
+        legacyTimer=${timer/"OnCalendar=${calendar}"/"OnCalendar=${PADM_DOCKER_RENEWAL_LEGACY_CALENDAR}"}
+        legacyTimer=${legacyTimer/"Description=${timerDescription}"/"Description=${PADM_DOCKER_RENEWAL_LEGACY_TIMER_DESCRIPTION}"}
+    fi
     # 新进程恢复前先核对全部调度，不能用旧快照覆盖中断后新增的外部内容。
     for file in "padm-docker-${job}.service" "padm-docker-${job}.timer"; do
         target="${unitDir}/${file}"
@@ -150,7 +174,8 @@ EOF
         if [[ "${file}" == *.service ]]; then
             printf '%s\n' "${service}" | cmp -s - "${target}" || return 1
         else
-            printf '%s\n' "${timer}" | cmp -s - "${target}" || return 1
+            printf '%s\n' "${timer}" | cmp -s - "${target}" ||
+                { [[ "${job}" == renewal ]] && printf '%s\n' "${legacyTimer}" | cmp -s - "${target}"; } || return 1
         fi
     done
     if [[ -f "${snapshot}/crontab" ]]; then
@@ -162,15 +187,19 @@ EOF
             geoLine="35 1 * * * PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} geo auto-update # padm-docker Geo 自动更新 root=${root}"
         fi
         if [[ "${withRenewal}" == 1 ]]; then
-            renewalLine="17 3 * * * PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} acme auto-renew # padm-docker TLS 自动续期 root=${root}"
+            renewalCommand="PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} acme auto-renew # padm-docker TLS 自动续期 root=${root}"
+            renewalLine="${PADM_DOCKER_RENEWAL_CRON} ${renewalCommand}"
+            renewalLegacyLine="${PADM_DOCKER_RENEWAL_LEGACY_CRON} ${renewalCommand}"
         fi
         currentOther=$(printf '%s\n' "${currentCron}" |
-            awk -v owned="${cronLine}" -v geo="${geoLine}" -v renewal="${renewalLine}" \
-                '$0 != owned && (geo == "" || $0 != geo) && (renewal == "" || $0 != renewal)') ||
+            awk -v owned="${cronLine}" -v geo="${geoLine}" \
+                -v renewal="${renewalLine}" -v oldRenewal="${renewalLegacyLine}" \
+                '$0 != owned && (geo == "" || $0 != geo) && (renewal == "" || ($0 != renewal && $0 != oldRenewal))') ||
             return 1
         savedOther=$(printf '%s\n' "${savedCron}" |
-            awk -v owned="${cronLine}" -v geo="${geoLine}" -v renewal="${renewalLine}" \
-                '$0 != owned && (geo == "" || $0 != geo) && (renewal == "" || $0 != renewal)') ||
+            awk -v owned="${cronLine}" -v geo="${geoLine}" \
+                -v renewal="${renewalLine}" -v oldRenewal="${renewalLegacyLine}" \
+                '$0 != owned && (geo == "" || $0 != geo) && (renewal == "" || ($0 != renewal && $0 != oldRenewal))') ||
             return 1
         [[ "${currentOther}" == "${savedOther}" ]] || return 1
     fi
@@ -220,25 +249,42 @@ dockerMaintenanceScheduleCommit() {
 }
 
 dockerMaintenanceScheduleApply() {
-    [[ "$#" == 2 || ( "$#" == 3 && "$1" == install && "$2" == reality-monitor ) ]] || return 1
+    [[ "$#" == 2 || ( "$#" == 3 && "$1" == install && ( "$2" == reality-monitor || "$2" == renewal ) ) ]] || return 1
     local action=$1 job=$2 root cli bashPath sleepPath unitDir file fragment snapshot= cronText= cronLine cronLegacyLine line
-    local marker cronMarker command calendar cronSchedule description timerDescription expected legacyExpected
-    local controlLogService= controlLogTimer= dropIns= loaded= prefix= backend=none active=false
+    local marker cronMarker command calendar cronSchedule otherCronSchedule= description timerDescription expected legacyExpected
+    local managedService= managedTimer= dropIns= loaded= prefix= backend=none active=false
+    local serviceOptions otherCalendar otherDescription installedUnit
     local timeout=1800 timerOptions='RandomizedDelaySec=300' legacy=0 syncLegacy=0 keepService=0
     local systemdReady=0 cronReady=0 timerEnabled=0 timerActive=0 haveUnits=0 haveCron=0 recoverySnapshot=0
     local pendingDevice unitDevice
-    local newInterval interval installedTimer realityCronSuffix verifiedCronMarker= scheduleChanged=0
+    local newInterval interval realityCronSuffix verifiedCronMarker= scheduleChanged=0
     local -A realityCron=() realityCalendar=() realityTimerDescription=()
     local -a unitCheck=()
-    case "${action}" in install|remove) ;; check) [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]] || return 1 ;; *) return 1 ;; esac
+    case "${action}" in install|remove) ;; check) [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor || "${job}" == renewal ]] || return 1 ;; *) return 1 ;; esac
     case "${job}" in
     renewal)
         marker='# padm-docker TLS 自动续期'
         command='acme auto-renew'
-        calendar='*-*-* 03:17:00'
-        cronSchedule='17 3 * * *'
         description='padm Docker TLS renewal'
-        timerDescription='Renew padm Docker TLS daily'
+        case "${3:-${PADM_DOCKER_RENEWAL_SCHEDULE_VERSION}}" in
+        1)
+            calendar=${PADM_DOCKER_RENEWAL_LEGACY_CALENDAR}
+            cronSchedule=${PADM_DOCKER_RENEWAL_LEGACY_CRON}
+            otherCronSchedule=${PADM_DOCKER_RENEWAL_CRON}
+            timerDescription=${PADM_DOCKER_RENEWAL_LEGACY_TIMER_DESCRIPTION}
+            otherCalendar=${PADM_DOCKER_RENEWAL_CALENDAR}
+            otherDescription=${PADM_DOCKER_RENEWAL_TIMER_DESCRIPTION}
+            ;;
+        2)
+            calendar=${PADM_DOCKER_RENEWAL_CALENDAR}
+            cronSchedule=${PADM_DOCKER_RENEWAL_CRON}
+            otherCronSchedule=${PADM_DOCKER_RENEWAL_LEGACY_CRON}
+            timerDescription=${PADM_DOCKER_RENEWAL_TIMER_DESCRIPTION}
+            otherCalendar=${PADM_DOCKER_RENEWAL_LEGACY_CALENDAR}
+            otherDescription=${PADM_DOCKER_RENEWAL_LEGACY_TIMER_DESCRIPTION}
+            ;;
+        *) return 1 ;;
+        esac
         ;;
     geo)
         marker='# padm-docker Geo 自动更新'
@@ -314,9 +360,11 @@ dockerMaintenanceScheduleApply() {
     unitDir=${PADM_DOCKER_SYSTEMD_DIR:-/etc/systemd/system}
     [[ "${root}" =~ ^/[A-Za-z0-9._/-]+$ && "${cli}" =~ ^/[A-Za-z0-9._/-]+$ &&
         "${bashPath}" =~ ^/[A-Za-z0-9._/-]+$ && "${unitDir}" =~ ^/[A-Za-z0-9._/-]+$ ]] || return 1
-    if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
-        # 新任务完整核对模板，不能把同 marker 的改写任务当作受管调度。
-        controlLogService=$(cat <<EOF
+    if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor || "${job}" == renewal ]]; then
+        # 核对与安装共用模板，不接管保留了标记的自定义命令或时间表。
+        serviceOptions=$'TimeoutStartSec=0\nTimeoutStopSec=0\nSuccessExitStatus=12'
+        [[ "${job}" != renewal ]] || serviceOptions="TimeoutStartSec=${timeout}"
+        managedService=$(cat <<EOF
 ${marker}
 # padm-docker root=${root}
 [Unit]
@@ -326,12 +374,10 @@ After=docker.service
 Type=oneshot
 Environment=PADM_DOCKER_INSTALL_DIR=${root}
 ExecStart=${bashPath} ${cli} ${command}
-TimeoutStartSec=0
-TimeoutStopSec=0
-SuccessExitStatus=12
+${serviceOptions}
 EOF
 )
-        controlLogTimer=$(cat <<EOF
+        managedTimer=$(cat <<EOF
 ${marker}
 # padm-docker root=${root}
 [Unit]
@@ -364,6 +410,7 @@ EOF
         cronLegacyLine="${cronSchedule} PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} ${command} ${cronMarker} root=${root}"
     else
         cronLine="${cronSchedule} PADM_DOCKER_INSTALL_DIR=${root} ${bashPath} ${cli} ${command} ${cronMarker} root=${root}"
+        [[ -z "${otherCronSchedule}" ]] || cronLegacyLine="${otherCronSchedule}${cronLine#"${cronSchedule}"}"
     fi
     realityCronSuffix=${cronLine#"${cronSchedule}"}
     # 全部来源先确认归本部署所有，不能覆盖同名外部 unit 或其它 root 的任务。
@@ -390,32 +437,38 @@ EOF
     for file in "padm-docker-${job}.service" "padm-docker-${job}.timer"; do
         legacy=0
         [[ ! -L "${unitDir}/${file}" ]] || return 1
-        if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ||
-            ( ( "${job}" == traffic || "${job}" == geo || "${job}" == renewal ) && "${DOCKER_RECOVERY_STARTED:-0}" == 1 ) ]]; then
+        if [[ -n "${managedService}" || "${DOCKER_RECOVERY_STARTED:-0}" == 1 ]]; then
             [[ ! -e "${unitDir}/${file}.d" && ! -L "${unitDir}/${file}.d" ]] || return 1
         fi
         if [[ -e "${unitDir}/${file}" ]]; then
             [[ -f "${unitDir}/${file}" && -O "${unitDir}/${file}" ]] &&
                 grep -qxF "${marker}" "${unitDir}/${file}" || return 1
-            if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
+            if [[ -n "${managedService}" ]]; then
                 [[ "$(stat -c '%u:%g:%a:%h' "${unitDir}/${file}")" == 0:0:644:1 ]] || return 1
+                installedUnit=$(<"${unitDir}/${file}") || return 1
+                if [[ "${job}" == renewal ]]; then
+                    # 历史续期 unit 可能附有注释，原始字节仍由恢复快照保存。
+                    installedUnit=$(sed '3,$ { /^#/d; /^$/d; }' "${unitDir}/${file}") || return 1
+                fi
                 if [[ "${file}" == *.service ]]; then
-                    expected=${controlLogService}
-                    [[ "$(<"${unitDir}/${file}")" == "${expected}" ]] || return 1
+                    [[ "${installedUnit}" == "${managedService}" ]] || return 1
                 else
-                    installedTimer=$(<"${unitDir}/${file}") || return 1
-                    if [[ "${installedTimer}" != "${controlLogTimer}" ]]; then
+                    if [[ "${installedUnit}" != "${managedTimer}" ]]; then
                         if [[ "${job}" == reality-monitor ]]; then
                             for interval in "${!realityCalendar[@]}"; do
-                                expected=${controlLogTimer/"OnCalendar=${calendar}"/"OnCalendar=${realityCalendar[${interval}]}"}
+                                expected=${managedTimer/"OnCalendar=${calendar}"/"OnCalendar=${realityCalendar[${interval}]}"}
                                 expected=${expected/"Description=${timerDescription}"/"Description=${realityTimerDescription[${interval}]}"}
-                                [[ "${installedTimer}" != "${expected}" ]] || break
+                                [[ "${installedUnit}" != "${expected}" ]] || break
                             done
-                            [[ "${installedTimer}" == "${expected}" ]] || return 1
+                            [[ "${installedUnit}" == "${expected}" ]] || return 1
                             scheduleChanged=1
+                        elif [[ "${job}" == renewal ]]; then
+                            expected=${managedTimer/"OnCalendar=${calendar}"/"OnCalendar=${otherCalendar}"}
+                            expected=${expected/"Description=${timerDescription}"/"Description=${otherDescription}"}
+                            [[ "${installedUnit}" == "${expected}" ]] || return 1
                         elif [[ "${job}" == control-sync ]]; then
-                            legacyExpected=${controlLogTimer/"OnCalendar=${calendar}"/'OnCalendar=*-*-* *:0/5:00'}
-                            [[ "${installedTimer}" == "${legacyExpected}" ]] || return 1
+                            legacyExpected=${managedTimer/"OnCalendar=${calendar}"/'OnCalendar=*-*-* *:0/5:00'}
+                            [[ "${installedUnit}" == "${legacyExpected}" ]] || return 1
                             syncLegacy=1
                         else
                             return 1
@@ -475,14 +528,14 @@ EOF
             fragment=$(systemctl show --property=FragmentPath --value "${file}" 2>/dev/null) || return 1
             [[ -z "${fragment}" ||
                 ( "${fragment}" == "${unitDir}/${file}" && -f "${unitDir}/${file}" ) ]] || return 1
-            if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ||
-                ( ( "${job}" == traffic || "${job}" == geo || "${job}" == renewal ) && "${DOCKER_RECOVERY_STARTED:-0}" == 1 ) ]]; then
+            if [[ -n "${managedService}" || "${DOCKER_RECOVERY_STARTED:-0}" == 1 ]]; then
                 dropIns=$(systemctl show --property=DropInPaths --value "${file}" 2>/dev/null) || return 1
                 [[ -z "${dropIns}" ]] || return 1
             fi
-            if [[ "${job}" == control-sync && -n "${fragment}" ]]; then
-                [[ "$(systemctl show --property=NeedDaemonReload --value "${file}" 2>/dev/null)" == no ]] ||
-                    return 1
+            if [[ ( "${job}" == control-sync || "${job}" == renewal ) && -n "${fragment}" ]]; then
+                # 磁盘模板已恢复时，systemd 仍可能缓存另一份定义。
+                loaded=$(systemctl show --property=NeedDaemonReload --value "${file}" 2>/dev/null) || return 1
+                [[ "${loaded}" == no ]] || return 1
             fi
             if [[ "${job}" == control-sync && -n "${fragment}" && "${file}" == *.service ]]; then
                 # 文件模板正确仍可能加载旧命令；确认实际执行定义后才允许幂等跳过。
@@ -616,9 +669,9 @@ EOF
             crontab - || exit 1
     fi
     if [[ "${action}" == install && "${systemdReady}" == 1 ]]; then
-        if [[ "${job}" == control-log || "${job}" == control-sync || "${job}" == reality-monitor ]]; then
-            printf '%s\n' "${controlLogService}" >"${snapshot}/new.service" &&
-                printf '%s\n' "${controlLogTimer}" >"${snapshot}/new.timer" || exit 1
+        if [[ -n "${managedService}" ]]; then
+            printf '%s\n' "${managedService}" >"${snapshot}/new.service" &&
+                printf '%s\n' "${managedTimer}" >"${snapshot}/new.timer" || exit 1
         else
         cat >"${snapshot}/new.service" <<EOF
 ${marker}

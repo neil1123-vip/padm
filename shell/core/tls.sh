@@ -429,13 +429,13 @@ acmeInstallSSLApply() {
     if [[ "${dnsAPIType:-}" == "cloudflare" ]]; then
         statusCard "TLS 证书签发" "DNS API 生成证书中"
         if [[ -n "${cfZoneID:-}" ]]; then
-            CF_Token="${cfAPIToken}" CF_Zone_ID="${cfZoneID}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-256 --server "${sslType}" ${sslIPv6:-}
+            CF_Token="${cfAPIToken}" CF_Zone_ID="${cfZoneID}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-384 --server "${sslType}" ${sslIPv6:-}
         else
-            CF_Token="${cfAPIToken}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-256 --server "${sslType}" ${sslIPv6:-}
+            CF_Token="${cfAPIToken}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_cf -k ec-384 --server "${sslType}" ${sslIPv6:-}
         fi
     elif [[ "${dnsAPIType:-}" == "aliyun" ]]; then
         statusCard "TLS 证书签发" "DNS API 生成证书中"
-        Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_ali -k ec-256 --server "${sslType}" ${sslIPv6:-}
+        Ali_Key="${aliKey}" Ali_Secret="${aliSecret}" padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" "${acmeBin}" --issue -d "${dnsAPIDomain}" ${dnsAPIExtraDomain} --dns dns_ali -k ec-384 --server "${sslType}" ${sslIPv6:-}
     else
         allowPort 80 || return 1
         local PADM_TLS_ISSUE_NGINX_WAS_RUNNING=false
@@ -450,7 +450,7 @@ acmeInstallSSLApply() {
         fi
         statusCard "TLS 证书签发" "生成证书中"
         local issueStatus=0
-        padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" sudo "${acmeBin}" --issue -d "${tlsDomain}" --standalone -k ec-256 --server "${sslType}" ${sslIPv6:-} || issueStatus=$?
+        padmRunCancelableCommand runAcmeIssueLogged "${acmeLogFile}" sudo "${acmeBin}" --issue -d "${tlsDomain}" --standalone -k ec-384 --server "${sslType}" ${sslIPv6:-} || issueStatus=$?
         [[ "${issueStatus}" == 0 ]] || padmRunRollback restoreTLSIssueServiceOnExit
         return "${issueStatus}"
     fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""固定 acme.sh 3.1.6 单域名 ECC 状态的纯数据重建与材料校验。"""
+"""受限单域名 ECC 状态的纯数据重建与材料校验。"""
 
 import argparse
 import base64
@@ -21,13 +21,17 @@ VALIDATIONS = ("standalone-http01", "webroot-http01", "tls-alpn01", "dns-01")
 DNS_FIELDS = {"ACMEDNS_USERNAME", "ACMEDNS_PASSWORD", "ACMEDNS_SUBDOMAIN", "ACMEDNS_BASE_URL"}
 MAX_CONFIG = 64 * 1024
 MAX_FILE = 1024 * 1024
-P256_SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+EC_PUBLIC_KEYS = {
+    "P-256": (32, bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")),
+    "P-384": (48, bytes.fromhex("3076301006072a8648ce3d020106052b8104002203620004")),
+}
+DOMAIN_CURVES = {"ec-256": "P-256", "ec-384": "P-384"}
 HOOKS = ("Le_PreHook", "Le_PostHook", "Le_RenewHook", "Le_ReloadCmd", "Le_DeployHook")
 TIMES = ("Le_CertCreateTime", "Le_NextRenewTime", "Le_InstallCertSuccessTime")
 LINKS = ("Le_OrderFinalize", "Le_LinkOrder", "Le_LinkCert")
 OUTPUTS = ("Le_RealCertPath", "Le_RealCACertPath", "Le_RealKeyPath", "Le_RealFullChainPath")
 DOMAIN_REQUIRED = {"Le_Domain", "Le_Alt", "Le_Webroot", "Le_API", "Le_Keylength"}
-DOMAIN_FIELDS = DOMAIN_REQUIRED | {"Le_HTTPPort", "Le_TLSPort", "Le_DNSSleep"} | DNS_FIELDS | set(HOOKS + TIMES + LINKS + OUTPUTS) | {
+DOMAIN_FIELDS = DOMAIN_REQUIRED | {"Le_HTTPPort", "Le_TLSPort", "Le_DNSSleep", "Le_KeepKeylength"} | DNS_FIELDS | set(HOOKS + TIMES + LINKS + OUTPUTS) | {
     field + "Str" for field in TIMES
 }
 
@@ -163,16 +167,20 @@ def dns_credentials(data):
 
 def jwk_public(value):
     require(isinstance(value, dict) and set(value) == {"kty", "crv", "x", "y"}
-            and value["kty"] == "EC" and value["crv"] == "P-256")
+            and value["kty"] == "EC" and isinstance(value["crv"], str)
+            and value["crv"] in EC_PUBLIC_KEYS)
+    size, prefix = EC_PUBLIC_KEYS[value["crv"]]
+    encoded_size = (size * 8 + 5) // 6
     coordinates = []
     for field in ("x", "y"):
         part = value[field]
-        require(isinstance(part, str) and re.fullmatch(r"[A-Za-z0-9_-]{43}", part))
-        decoded = base64.urlsafe_b64decode(part + "=")
-        require(len(decoded) == 32 and
+        require(isinstance(part, str) and len(part) == encoded_size
+                and re.fullmatch(r"[A-Za-z0-9_-]+", part))
+        decoded = base64.urlsafe_b64decode(part + "=" * (-encoded_size % 4))
+        require(len(decoded) == size and
                 base64.urlsafe_b64encode(decoded).decode().rstrip("=") == part)
         coordinates.append(decoded)
-    return P256_SPKI + b"".join(coordinates)
+    return prefix + b"".join(coordinates)
 
 
 def account_metadata(data, email, account_url, origin):
@@ -220,9 +228,12 @@ def normalize_acme_home(files, domain, email=None, validation=None, credentials=
                           {"USER_PATH", "CA_BUNDLE", "DEFAULT_ACME_SERVER"}, {"USER_PATH"})
     require(account["USER_PATH"] == TRUSTED_PATH and not account.get("CA_BUNDLE"))
     config = assignments(files[domain_path], DOMAIN_FIELDS, DOMAIN_REQUIRED)
-    require(config["Le_Domain"] == domain and config["Le_Alt"] == "no"
-            and config["Le_Keylength"] == "ec-256"
+    curve = DOMAIN_CURVES.get(config["Le_Keylength"])
+    require(config["Le_Domain"] == domain and config["Le_Alt"] == "no" and curve
             and all(not config.get(field) for field in HOOKS))
+    # acme.sh 3.1.8 只在显式保留旧曲线时写入该标记。
+    require("Le_KeepKeylength" not in config or
+            (curve == "P-256" and config["Le_KeepKeylength"] == "1"))
     dns = config["Le_Webroot"] == "dns_acmedns"
     require(dns or (credentials is None and not (set(config) & (DNS_FIELDS | {"Le_DNSSleep"}))))
     if config["Le_Webroot"] == "no":
@@ -290,8 +301,8 @@ def normalize_acme_home(files, domain, email=None, validation=None, credentials=
     config.update(outputs)
     normalized[domain_path] = encoded({key: config[key] for key in sorted(config)})
     normalized[ca + "/ca.conf"] = encoded(ca_config)
-    return normalized, {"acme_version": "3.1.6", "validation": observed_validation,
-                        "key_type": "EC-P256", "normalized_files": len(normalized),
+    return normalized, {"validation": observed_validation,
+                        "key_type": "EC-" + curve.replace("-", ""), "normalized_files": len(normalized),
                         "discarded_files": len(set(files) - required)}
 
 
@@ -313,8 +324,10 @@ def private_public(openssl, key):
         rb"[A-Za-z0-9+/=\r\n]+-----END \1-----[ \t\r\n]*", key) is not None)
     openssl_run(openssl, ["pkey", "-check", "-noout", "-passin", "pass:"], key)
     public = openssl_run(openssl, ["pkey", "-pubout", "-outform", "DER", "-passin", "pass:"], key)
-    require(public.startswith(P256_SPKI) and len(public) == len(P256_SPKI) + 64)
-    return public
+    for curve, (size, prefix) in EC_PUBLIC_KEYS.items():
+        if public.startswith(prefix) and len(public) == len(prefix) + 2 * size:
+            return public, "EC-" + curve.replace("-", "")
+    raise ValueError("ACME 恢复密钥只支持 P-256 和 P-384")
 
 
 def certificates(openssl, data):
@@ -329,12 +342,12 @@ def certificates(openssl, data):
 def verify_materials(files, domain, tls_key, tls_fullchain, openssl="openssl", email=None,
                      validation=None, credentials=None):
     """在可信 ops 容器内验证账户及 TLS 绑定；私钥仅通过标准输入传递。"""
-    normalized, _ = normalize_acme_home(files, domain, email, validation, credentials)
+    normalized, summary = normalize_acme_home(files, domain, email, validation, credentials)
     directory = domain + "_ecc"
     config = assignments(normalized[directory + "/" + domain + ".conf"], DOMAIN_FIELDS)
     ca, origin = ca_directory(config["Le_API"])
     ca_config = assignments(normalized[ca + "/ca.conf"], {"CA_EMAIL", "ACCOUNT_URL", "CA_KEY_HASH"})
-    public = private_public(openssl, normalized[ca + "/account.key"])
+    public, account_key_type = private_public(openssl, normalized[ca + "/account.key"])
     jwk = account_metadata(normalized[ca + "/account.json"], ca_config["CA_EMAIL"],
                            ca_config["ACCOUNT_URL"], origin)
     if jwk is not None:
@@ -342,8 +355,9 @@ def verify_materials(files, domain, tls_key, tls_fullchain, openssl="openssl", e
         verified = openssl_run(openssl, ["pkey", "-pubin", "-inform", "DER",
                                         "-pubout", "-outform", "DER"], jwk)
         require(verified == public)
-    key_public = private_public(openssl, normalized[directory + "/" + domain + ".key"])
-    require(key_public == private_public(openssl, tls_key))
+    domain_material = private_public(openssl, normalized[directory + "/" + domain + ".key"])
+    key_public, domain_key_type = domain_material
+    require(domain_key_type == summary["key_type"] and domain_material == private_public(openssl, tls_key))
     leaf = certificates(openssl, normalized[directory + "/" + domain + ".cer"])
     chain = certificates(openssl, normalized[directory + "/ca.cer"])
     fullchain = certificates(openssl, normalized[directory + "/fullchain.cer"])
@@ -380,7 +394,7 @@ def verify_materials(files, domain, tls_key, tls_fullchain, openssl="openssl", e
                              "-no-CAfile", "-no-CApath", "-no-CAstore",
                              *(["-untrusted", str(intermediates)] if len(chain) > 1 else []),
                              "-verify_hostname", domain, str(child_path)])
-    return {"account_key": "EC-P256", "tls_key": "EC-P256", "certificates": len(fullchain)}
+    return {"account_key": account_key_type, "tls_key": domain_key_type, "certificates": len(fullchain)}
 
 
 def main():

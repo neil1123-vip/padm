@@ -233,6 +233,7 @@ systemctl() {
     show-environment|daemon-reload|stop) return 0 ;;
     show)
         [[ "$2" != --property=DropInPaths ]] || return 0
+        if [[ "$2" == --property=NeedDaemonReload ]]; then printf 'no\n'; return 0; fi
         [[ "$2" == --property=FragmentPath ]] || return 1
         [[ ! -f "${PADM_DOCKER_SYSTEMD_DIR}/${!#}" ]] ||
             printf '%s\n' "${PADM_DOCKER_SYSTEMD_DIR}/${!#}"
@@ -402,15 +403,15 @@ cat() {
         builtin printf '%s\n' "${line}"
         kill_restore_owner
     fi
-    if [[ "${MODE}" == renewal-source-template && ! -e "${MOCK_BACKEND}/fault" && "$#" == 0 &&
-        -d "${PADM_DOCKER_INSTALL_DIR}/.restore-pending/renewal-schedule" ]]; then
-        IFS= read -r line || return 1
-        builtin printf '%s\n' "${line}"
-        kill_restore_owner
-    fi
     command cat "$@"
 }
 printf() {
+    if [[ "${MODE}" == renewal-source-template && ! -e "${MOCK_BACKEND}/fault" &&
+        "${2:-}" == '# padm-docker TLS 自动续期'$'\n'* &&
+        -f "${PADM_DOCKER_INSTALL_DIR}/.restore-pending/renewal-source/new.service" ]]; then
+        builtin printf '%s\n' "${2%%$'\n'*}"
+        kill_restore_owner
+    fi
     if [[ "${MODE}" == source-cron && ! -e "${MOCK_BACKEND}/fault" &&
         -f "${PADM_DOCKER_INSTALL_DIR}/.restore-pending/traffic-source/crontab" ]]; then
         builtin printf '%s' '# partial cron snapshot'
@@ -1974,13 +1975,15 @@ for backend in systemd cron; do
             -e "${MOCK_BACKEND}/renewal-enabled" && -e "${MOCK_BACKEND}/renewal-active" ]] ||
             fail '续期没有在健康成功、traffic 和 Geo 之后启用'
         grep -qx 'ExecStart=.* acme auto-renew' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.service" &&
-            grep -qx 'OnCalendar=\*-\*-\* 03:17:00' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" ||
+            grep -qxF 'OnCalendar=*-*-* 03,09,15,21:17:00' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" ||
             fail '续期恢复没有使用受管命令或固定时间'
     else
         [[ "$(grep -c 'traffic collect' "${MOCK_BACKEND}/crontab")" == 1 &&
             "$(grep -c 'geo auto-update' "${MOCK_BACKEND}/crontab")" == 1 &&
             "$(grep -c 'acme auto-renew' "${MOCK_BACKEND}/crontab")" == 1 ]] ||
             fail '续期恢复丢失其它任务或生成重复 cron'
+        grep -qE '^17 3,9,15,21 \* \* \* .* acme auto-renew ' "${MOCK_BACKEND}/crontab" ||
+            fail '续期恢复没有安装六小时 cron'
         grep -qx '17 3 \* \* \* another-renewal # padm-docker TLS renewal root=/elsewhere' \
             "${MOCK_BACKEND}/crontab" || fail '续期恢复覆盖了其它部署任务'
     fi

@@ -274,6 +274,18 @@ try {
         }
         $imageId = $imageInfo.Id
         $toolHash = Get-TextHash (@($imageInfo.RootFS, $imageInfo.Config) | ConvertTo-Json -Depth 20 -Compress)
+        if ($Selector -eq 'docker-acme-recovery-real') {
+            # 只在首次验收时构建旧客户端，使用排队前归档的夹具。
+            $legacyAcme = 'padm-local/padm-acme-legacy:3.1.6'
+            & $docker image inspect $legacyAcme 2>$null | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                $fixture = 'docker/tests/fixtures/acme-legacy'
+                & $tar -xf $snapshot -C $runDir "$fixture/Dockerfile"
+                if ($LASTEXITCODE -ne 0) { throw 'Cannot extract legacy ACME fixture.' }
+                & $docker build --load --platform $platform --tag $legacyAcme (Join-Path $runDir $fixture)
+                if ($LASTEXITCODE -ne 0) { throw 'Legacy ACME fixture build failed.' }
+            }
+        }
     }
     finally {
         if ($buildHeld) {
@@ -504,11 +516,14 @@ try {
         } elseif ($Selector -in @('docker-acme-recovery-real', 'docker-webroot-recovery-real', 'docker-alpn-recovery-real',
             'docker-acme-dns-recovery-real')) {
             $references = [ordered]@{
-                ops = 'padm-local/padm-ops:acme-curl-6a18'
-                acme = 'padm-tmp/acme-sample-tools:20261017-closure'
+                ops = 'padm-local/padm-ops:control-4c4b'
                 pebble = 'ghcr.io/letsencrypt/pebble@sha256:ddf230642b1a584f519f32e347de1b05a6e4c1f6c35c1863b33effeab5f78199'
             }
-            if ($Selector -in @('docker-webroot-recovery-real', 'docker-alpn-recovery-real', 'docker-acme-dns-recovery-real')) {
+            if ($Selector -eq 'docker-acme-recovery-real') {
+                # 旧版只负责生成历史账户和证书，恢复与续期使用当前 ops。
+                $references['acme'] = $legacyAcme
+            } else {
+                $references['net'] = 'padm-local/padm-net:control-4c4b'
                 $references['nginx'] = 'padm-local/padm-nginx:control-4c4b'
                 $references['xray'] = 'padm-local/padm-xray:control-4c4b'
                 $references['sing-box'] = 'padm-local/padm-sing-box:tls-3b4'
@@ -670,7 +685,7 @@ finally {
         if ($successful) {
             # 成功仅保留结果与日志；失败输入继续保留，方便直接复现。
             $inputRoot = [IO.Path]::GetFullPath($runDir).TrimEnd('\') + '\'
-            foreach ($name in @('source.tar', 'files.list', 'routing-cores', 'uri-client')) {
+            foreach ($name in @('source.tar', 'files.list', 'routing-cores', 'uri-client', 'docker/tests/fixtures/acme-legacy')) {
                 $inputPath = Join-Path $runDir $name
                 if (-not (Test-Path -LiteralPath $inputPath)) { continue }
                 $resolvedInput = (Resolve-Path -LiteralPath $inputPath).ProviderPath

@@ -1934,10 +1934,19 @@ Nginx 只读挂载稳定的 `data/acme-webroot`；ops 仅写本次独占 `active
 凭据经标准输入进入工具，不放在调度、参数或 Docker 环境变量元数据中。
 standalone 登记只保存 schema `2`、webroot 保存 schema `3`、ALPN 保存 schema `4` 请求，均无凭据文件；DNS 保持 schema `1`。
 bundle 必须支持所有已启用登记的最高 schema；停用时事务删除该域名登记，允许重新使用兼容旧 bundle。
-多个域名共用一个每日 03:17 的任务，优先 systemd timer（最多随机延迟 5 分钟），
+多个域名共用一个每六小时检查续期的任务，按宿主本地时间 03:17、09:17、15:17、21:17 触发，
+优先 systemd timer（最多随机延迟 5 分钟），
 否则使用正在运行的 cron；两个后端互斥，重复启用不增加任务，未到期正常跳过。
+从旧 bundle 更新后，下一次 `up`、`restart` 或启用续期时迁移旧每日任务；回滚到兼容旧 bundle 恢复每日频率。
+若续期 unit 的命令或时间表被手动改写、存在 systemd drop-in，或 systemd 尚未重载变更，迁移会停止并保留现场。
 `down` 和卸载移除任务但保留私有输入，`up` 恢复；更新/回滚保留最新输入，
 已启用时拒绝切到不支持续期的旧控制 bundle，外部同名任务不覆盖。
+
+本地验收可用 `-Selector docker-webroot-recovery-real -Scenario natural-renewal`。
+隔离 Pebble 签发 360 秒证书，先验证未来 ARI 窗口前跳过，实际等到窗口结束，
+再将恢复出的六小时 cron 任务临时调至下一个可用分钟，检查原证到期前换证和 HTTPS 状态。
+该场景不更改系统时钟或本地续期时间。原生 systemd 的日历触发和重启补偿需另测。
+
 核心 TLS 底座不表示新增协议或完整管理。Linux amd64 与 arm64 仿真已通过双核心
 TLS 夹具、WS 客户端流量及轮换恢复，全部 TLS 探测校验测试 CA/域名；
 amd64 与 arm64 仿真另通过实际 HTTPS 订阅解析生成 sing-box 客户端、
@@ -2024,7 +2033,8 @@ Geo 接受包含 Xray 且 `state.enabled` 为布尔值的固定版本受管库�
 `enabled=false` 仍使用 Geo 数据，但不安装或接管已有 Geo 调度。预览不安装调度。
 续期仅恢复 `enabled=false` 的 DNS、standalone、webroot 或 ALPN 登记及 DNS 凭据，保持原字节和
 `0700/0600 root:root` 权限，非 DNS 登记不得夹带凭据，不安装续期调度；启用登记仅接受下述受限组合。
-ACME 数据仅接受 acme.sh `3.1.6` 的单域名、账户及域名 EC-P256：
+ACME 仅恢复单域名状态。账户与域名密钥各自允许 EC-P256 或 EC-P384，分别校验绑定关系。
+新申请的 ECC 证书使用 EC-P384。acme.sh `3.1.8` 续期时可能将旧域名密钥换为 EC-P384，原 EC-P256 账户可继续使用。
 standalone HTTP-01 `8080` 须匹配 schema `2` 登记且关闭 `.tls.http01`；
 受管 webroot 须匹配 schema `3` 登记、开启 `.tls.http01` 并已有 Nginx TLS 入口 `21–25/27/29/32`。
 webroot 固定为 `/var/lib/padm/acme-webroot`，不得残留自监听端口或自定义路径。

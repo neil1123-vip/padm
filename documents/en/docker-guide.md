@@ -1719,10 +1719,21 @@ schedules, arguments, or Docker environment metadata.
 Standalone registration stores schema `2` and webroot schema `3`, both without credentials.
 DNS retains schema `1`. Bundles must support the highest enabled registration schema;
 disabling renewal transactionally removes the domain's registration so compatible older bundles can be used again.
-All domains share one daily 03:17 task: a systemd timer with up to five minutes of random delay,
-or a running cron daemon. The backends are mutually exclusive, repeated enablement creates
+All domains share one job that checks for renewal every six hours at 03:17, 09:17, 15:17 and 21:17 local time.
+PADM uses a systemd timer with up to five minutes of random delay, or a running cron daemon.
+The backends are mutually exclusive, repeated enablement creates
 no extra job, and certificates that are not due are skipped normally.
+After updating from an older bundle, the next `up`, `restart` or schedule enablement migrates its daily job.
+Rolling back to a compatible older bundle restores the daily cadence.
+Migration stops if it finds custom renewal commands, schedule changes, systemd drop-ins or pending unit reloads.
 `down` and uninstall remove the job but retain private inputs; `up` reinstalls it.
+
+For local testing, use `-Selector docker-webroot-recovery-real -Scenario natural-renewal`.
+An isolated Pebble CA issues a 360-second certificate. The test verifies an early skip, waits
+for the ARI window to pass, then temporarily schedules the restored six-hour cron job for the next
+available minute. It checks the live certificate and HTTPS status before expiry without changing
+the system clock or local renewal time. Native systemd triggers and reboot catch-up require separate tests.
+
 Updates and rollbacks preserve the latest inputs and reject incompatible older control bundles
 while renewal is enabled. External tasks with the same name are never overwritten.
 This foundation does not establish support for new protocols or full management.
@@ -1835,7 +1846,8 @@ Renewal recovery accepts `enabled=false` DNS, standalone, webroot or ALPN regist
 credentials, preserving original bytes and `0700/0600 root:root` permissions without installing
 a renewal schedule. Disabled or absent registrations do not take over existing external renewal
 tasks. Non-DNS registrations must not contain credentials.
-ACME recovery accepts only acme.sh `3.1.6`, one domain and EC-P256 account and domain keys.
+ACME recovery supports one domain. The account and domain keys are validated independently and may each use P-256 or P-384.
+New ECC certificates use P-384. During renewal, acme.sh `3.1.8` may rotate a P-256 domain key to P-384 while retaining the P-256 account key.
 Standalone HTTP-01 on `8080` requires a matching schema `2` registration and `.tls.http01` disabled.
 Managed webroot requires a matching schema `3` registration, `.tls.http01` enabled and an existing
 Nginx TLS listener `21–25/27/29/32`. Its path is fixed at `/var/lib/padm/acme-webroot`;

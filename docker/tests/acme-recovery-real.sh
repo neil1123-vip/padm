@@ -8,6 +8,7 @@ case "${scope}" in standalone|webroot|alpn|dns) ;; *) exit 2 ;; esac
 scriptRoot=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 python3 - "${scriptRoot}" "${scope}" <<'PY'
 import base64
+from datetime import datetime, timedelta, timezone
 import hashlib
 import importlib.util
 import json
@@ -24,9 +25,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from urllib.parse import urlsplit
 
 scripts = Path(sys.argv[1])
 scope = sys.argv[2]
+natural = os.environ.get("PADM_TEST_ACME_NATURAL") == "1"
+assert not natural or scope == "webroot", "自然续期验收仅支持 Webroot"
+natural_validity_seconds = 360
 root = scripts.parents[1]
 helpers = runpy.run_path(str(scripts / "http-relay-published-real.py"))
 command, stop, wait_ready = (helpers[name] for name in ("command", "stop", "wait_ready"))
@@ -34,7 +40,7 @@ assert os.getuid() == 0 and sys.platform == "linux" and Path("/.dockerenv").is_f
 assert {item["ifname"] for item in json.loads(command(["ip", "-j", "link", "show"]))} == {"lo"}
 assert not Path("/var/run/docker.sock").exists(), "不得使用宿主 Docker Socket"
 inputs = json.loads(Path("/node-images.json").read_text())
-managed_images = {"ops", "acme", "pebble", "nginx", "xray", "sing-box"}
+managed_images = {"ops", "net", "pebble", "nginx", "xray", "sing-box"}
 assert set(inputs) == (managed_images | {"acmedns"} if scope == "dns" else
                        managed_images if scope in ("webroot", "alpn") else {"ops", "acme", "pebble"})
 node = Path(tempfile.mkdtemp(prefix=".tmp-acme-recovery-", dir="/n"))
@@ -54,7 +60,14 @@ dns_resolver = "padm-acme-recovery-resolver"
 dns_address = "172.29.0.53"
 resolver_address = "172.29.0.54"
 dns_credentials = {}
-expected_acme = "c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7"
+legacy_acme = "3.1.6"
+current_acme = "3.1.8"
+acme_digests = {
+    legacy_acme: "c7d68b021cfd6380ea83a82962abde5b484779fee0b97d38681dfa1396bbc8d7",
+    current_acme: "b605e8d65db2002d4c54d1f065d67c3317b7758cf1fe2ebb61bbefc5635d2c7b",
+}
+initial_acme = legacy_acme if scope == "standalone" else current_acme
+initial_keylength = "ec-256" if scope == "standalone" else "ec-384"
 phase = "daemon"
 
 
@@ -92,7 +105,7 @@ def volume(name):
     return name, path
 
 
-def start_client(name, home, tls, ca):
+def start_client(name, home, tls, ca, *, image):
     webroot = ["--volume", f"{webroot_volume}:/var/lib/padm/acme-webroot"] \
         if scope == "webroot" else []
     command(docker + [
@@ -105,7 +118,7 @@ def start_client(name, home, tls, ca):
         "--volume", f"{ca}:/ca:ro", "--volume", f"{home}:/var/lib/padm/acme",
         "--volume", f"{tls}:/var/lib/padm/tls-output",
         *webroot,
-        "--entrypoint", "/bin/sh", inputs["acme"]["image_id"], "-c", "exec tail -f /dev/null"])
+        "--entrypoint", "/bin/sh", inputs[image]["image_id"], "-c", "exec tail -f /dev/null"])
     observed = json.loads(command(docker + ["inspect", name]))[0]
     assert not observed["HostConfig"]["PortBindings"]
     assert observed["Config"]["User"] == "10001:10001"
@@ -120,6 +133,13 @@ def production_check(specification, candidate):
         env=environment, capture_output=True, timeout=60)
     logs.append((phase, result.stdout + result.stderr))
     assert result.returncode == 0, "生产 ACME 只读材料校验失败"
+
+
+def key_curve(path):
+    public = command(["openssl", "pkey", "-in", str(path), "-text_pub", "-noout"])
+    match = re.search(rb"(?m)^NIST CURVE: (P-[0-9]+)$", public)
+    assert match is not None, "未识别的 ACME 密钥曲线"
+    return match.group(1).decode()
 
 
 def diagnostic(data):
@@ -289,16 +309,14 @@ def managed_recovery_real():
         cron = subprocess.Popen(["cron", "-f"], stdout=output, stderr=subprocess.STDOUT)
     wait_ready(lambda: cron.poll() is None and subprocess.run(
         ["pgrep", "-x", "cron"], capture_output=True).returncode == 0, 5)
-    # 调度安装仍走生产路径，暂停真实进程以避免自动采集干扰手动恢复和续期断言。
+    # 恢复阶段暂停 cron，避免自动采集干扰流量断言。自然续期时单独放行续期任务。
     cron.send_signal(signal.SIGSTOP)
     # 使用断网命名空间的回环原点，兼容拒绝私网目标的正式 Xray。
     traffic_origin = "192.0.0.33"
     command(["ip", "addr", "add", f"{traffic_origin}/32", "dev", "lo"])
     member = {"path": path, "enter": [], "docker": docker, "env": environment,
               "traffic_origin": traffic_origin}
-    images = {name: inputs[name]["reference"] for name in ("ops", "nginx", "xray", "sing-box")}
-    # 本场景不启动 net；保留唯一的已载入引用，满足发布夹具对五类镜像的精确校验。
-    images["net"] = inputs["acme"]["reference"]
+    images = {name: inputs[name]["reference"] for name in ("ops", "nginx", "xray", "sing-box", "net")}
     identity = control["identity"]
     spec = {
         "schema_version": 3,
@@ -341,14 +359,15 @@ import hashlib, json, os, subprocess, sys
 from pathlib import Path
 arguments = sys.argv[1:]
 if arguments and arguments[0] == "run" and any('os.execvpe("/opt/acme/acme.sh"' in item for item in arguments):
-    # 仅让夹具的 NextRenewTime=1 保持到期，不被本地 CA 的未来 ARI 窗口覆盖。
     arguments[1:1] = ["--network", os.environ["PADM_REAL_ACME_NETWORK"],
                      "--env", "CURL_CA_BUNDLE=/ca/pebble.crt",
                      "--env", "SSL_CERT_FILE=/ca/pebble.crt",
-                     "--env", "NO_ARI=1",
                      "--volume", os.environ["PADM_REAL_ACME_CA"] + ":/ca:ro",
                      "--volume", os.environ["PADM_REAL_ACME_CA_FILE"]
                      + ":/etc/ssl/certs/ca-certificates.crt:ro"]
+    if os.environ.get("PADM_REAL_ACME_ARI") != "1":
+        # 故障恢复夹具使用固定到期输入，避免 CA 窗口掩盖消费或挑战故障。
+        arguments[1:1] = ["--env", "NO_ARI=1"]
     alias = os.environ.get("PADM_REAL_ACME_ALIAS")
     if alias:
         arguments[1:1] = ["--network-alias", alias]
@@ -374,7 +393,8 @@ os.execv(release_check, [release_check, *arguments])
     wrapped_docker.chmod(0o755)
     environment.update(PADM_REAL_ACME_NETWORK=network, PADM_REAL_ACME_CA=ca_volume,
                        PADM_REAL_ACME_CA_FILE=str(ca_path / "pebble.crt"),
-                       PADM_REAL_ACME_ALIAS=domain if scope == "alpn" else "")
+                       PADM_REAL_ACME_ALIAS=domain if scope == "alpn" else "",
+                       PADM_REAL_ACME_ARI="1" if natural else "0")
     shutil.copytree(source_home, deployed / "data/acme", dirs_exist_ok=True)
     if scope == "alpn":
         # 使用本地账户重新走生产初签，归档前移除夹具专用 CA 选择。
@@ -412,6 +432,8 @@ os.execv(release_check, [release_check, *arguments])
     before_ca = acme.assignments((before_home / "ca/pebble/dir/ca.conf").read_bytes(),
                                  {"CA_EMAIL", "ACCOUNT_URL", "CA_KEY_HASH"})
     before_domain_key = (before_home / f"{domain}_ecc/{domain}.key").read_bytes()
+    assert key_curve(before_home / "ca/pebble/dir/account.key") == "P-384"
+    assert key_curve(before_home / f"{domain}_ecc/{domain}.key") == "P-384"
     ledger_path = deployed / "data/traffic/state.json"
     archive = path / f"private/{scope}.tar"
     phase = f"{scope}-export"
@@ -477,16 +499,18 @@ dockerInstallCli
         "--head", "--dump-header", "-", "--output", "/dev/null", directory["newNonce"]], timeout=10)
     assert re.search(rb"(?im)^Replay-Nonce:\s*\S+", nonce_headers), "实际 ops 未读取到 CA nonce"
     config = restored_home / f"{domain}_ecc/{domain}.conf"
-    content = config.read_text()
-    assert re.search(r"^Le_NextRenewTime='[0-9]+'$", content, re.M)
-    config.write_text(re.sub(r"^Le_NextRenewTime='[0-9]+'$", "Le_NextRenewTime='1'", content, flags=re.M))
+    content = config.read_bytes()
+    renewal_time = re.search(rb"(?m)^Le_NextRenewTime='([0-9]+)'$", content)
+    assert renewal_time
+    if not natural:
+        config.write_bytes(re.sub(rb"(?m)^Le_NextRenewTime='[0-9]+'$", b"Le_NextRenewTime='1'", content))
+    https_check = [
+        "curl", "--silent", "--show-error", "--max-time", "2", "--noproxy", "*",
+        "--cacert", str(source_tls / "root.crt"), "--resolve", f"{domain}:{public_port}:127.0.0.1",
+        "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{domain}:{public_port}/"]
     if scope == "alpn":
-        assert "Le_Webroot='alpn'" in content and "Le_TLSPort='8443'" in content
-        assert "Le_HTTPPort=" not in content
-        https_check = [
-            "curl", "--silent", "--show-error", "--max-time", "3", "--noproxy", "*",
-            "--cacert", str(source_tls / "root.crt"), "--resolve", f"{domain}:443:127.0.0.1",
-            "--output", "/dev/null", "--write-out", "%{http_code}", f"https://{domain}/"]
+        assert b"Le_Webroot='alpn'" in content and b"Le_TLSPort='8443'" in content
+        assert b"Le_HTTPPort=" not in content
         before_https = command(https_check)
         assert re.fullmatch(rb"[1-5][0-9]{2}", before_https)
         phase = "alpn-production-challenge-failure"
@@ -549,6 +573,7 @@ dockerInstallCli
                     certificate = secured.getpeercert(binary_form=True)
             return command(["openssl", "x509", "-inform", "DER", "-noout", "-serial"], content=certificate)
 
+    if (webroot or scope == "alpn") and not natural:
         wrong_key = path / "private/consumer-wrong.key"
         command(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
                  "-out", str(wrong_key)])
@@ -599,28 +624,128 @@ dockerInstallCli
         account_config.write_bytes(previous_account)
         before_nginx = recovered["nginx"]
         before_renewal_totals = json.loads(ledger_path.read_text())["accounts"]
+    if webroot:
+        if not natural:
+            # 消费故障场景结束后恢复签发生成的到期时间。
+            config.write_bytes(content)
+        now = datetime.now(timezone.utc)
+        scheduled_at = datetime.fromtimestamp(int(renewal_time[1]), timezone.utc)
+        if not natural:
+            assert scheduled_at > now, "初签续期时间须仍在未来"
+        assert directory["renewalInfo"], "隔离 CA 未向客户端提供 ARI"
+        environment["PADM_REAL_ACME_ARI"] = "1"
+        leaf = (restored_home / f"{domain}_ecc/{domain}.cer").read_text()
+
+        def ari_window(start, end):
+            window = {name: date.strftime("%Y-%m-%dT%H:%M:%SZ")
+                      for name, date in (("start", start), ("end", end))}
+            request = json.dumps({"Certificate": leaf, "ARIResponse": json.dumps({"suggestedWindow": window})})
+            run(ca_client + ["--header", "Content-Type: application/json", "--data-binary", request,
+                             "https://pebble:15000/set-renewal-info/"], timeout=10)
+            return window
+
+        phase = "webroot-ari-future-window"
+        if natural:
+            dates = dict(line.split("=", 1) for line in command(
+                ["openssl", "x509", "-in", str(certificate), "-noout", "-startdate", "-enddate",
+                 "-dateopt", "iso_8601"]).decode().splitlines())
+            not_before, not_after = (datetime.fromisoformat(dates[name]) for name in ("notBefore", "notAfter"))
+            assert (not_after - not_before).total_seconds() == natural_validity_seconds - 1
+            # Pebble 默认窗口覆盖几分钟证书的整个有效期，不能稳定验证先跳过再续期。
+            window_start = now.replace(microsecond=0) + timedelta(seconds=30)
+            window_end = window_start + timedelta(seconds=1)
+            assert not_before <= now and window_end + timedelta(seconds=30) < not_after, "原证书剩余时间不足"
+            window = ari_window(window_start, window_end)
+        else:
+            ari_window(now + timedelta(hours=1), now + timedelta(hours=2))
+        ari_path = urlsplit(directory["renewalInfo"]).path.rstrip("/") + "/"
+        ari_get = f"GET {ari_path} -> calling handler()".encode()
+        ari_replacement = b" is a replacement of "
+        ca_result = subprocess.run(docker + ["logs", server], capture_output=True, check=True, timeout=10)
+        before_skip_ca_log = ca_result.stdout + ca_result.stderr
+        before_skip = (protected_tree(restored_home), protected_tree(certificate.parent), ledger_path.read_bytes())
+        cli(member, "acme", "auto-renew")
+        ca_result = subprocess.run(docker + ["logs", server], capture_output=True, check=True, timeout=10)
+        after_skip_ca_log = ca_result.stdout + ca_result.stderr
+        assert after_skip_ca_log.count(ari_get) > before_skip_ca_log.count(ari_get), "续期预检未请求 CA 的 ARI"
+        assert after_skip_ca_log.count(ari_replacement) == before_skip_ca_log.count(ari_replacement)
+        assert (protected_tree(restored_home), protected_tree(certificate.parent), ledger_path.read_bytes()) == before_skip
+        assert services(member, wireguard=False)["nginx"] == before_nginx and online_serial() == serial
+        assert (deployed / "secrets/renewal" / domain / "request.json").read_bytes() == before_registration
+        assert not list(challenge.iterdir()) and not list(deployed.glob(".tls.*"))
+        print("docker-acme-webroot-ari-future-window-skipped", flush=True)
+
+        phase = "webroot-ari-elapsed-window"
+        if natural:
+            skipped_at = datetime.now(timezone.utc)
+            assert skipped_at < window_start, "第一次续期检查未在未来窗口前完成"
+            print("docker-acme-natural-window=" + json.dumps({
+                "pebble_image": inputs["pebble"]["reference"], "window": window,
+                "window_source": "one-time-future-pebble-ari",
+                "certificate_not_before": not_before.isoformat(), "certificate_not_after": not_after.isoformat(),
+                "certificate_validity_seconds": natural_validity_seconds,
+                "original_serial": serial.decode().strip(), "scheduled_at": scheduled_at.isoformat(),
+                "skipped_at": skipped_at.isoformat(),
+            }), flush=True)
+            # 单次等待同一窗口经过，不轮询或修改续期时间。
+            wait_started = time.monotonic()
+            time.sleep((window_end - skipped_at).total_seconds() + 1)
+            assert window_end < datetime.now(timezone.utc) < not_after and config.read_bytes() == content
+            assert online_serial() == serial
+            before_https = command(https_check)
+            assert re.fullmatch(rb"[2-4][0-9]{2}", before_https), before_https
+        else:
+            ari_window(now - timedelta(hours=2), now - timedelta(hours=1))
     polling, failures = threading.Event(), []
     observed_requests = []
 
     def probe():
         while not polling.is_set():
             try:
-                result = subprocess.run(["curl", "--silent", "--show-error", "--max-time", "2",
-                                         "--noproxy", "*", "--cacert", str(source_tls / "root.crt"),
-                                         "--resolve", f"{domain}:{public_port}:127.0.0.1", "--output", "/dev/null",
-                                         f"https://{domain}:{public_port}/"], capture_output=True, timeout=4)
+                result = subprocess.run(https_check, capture_output=True, timeout=4)
                 observed_requests.append(result.returncode)
                 if result.returncode:
                     failures.append(result.stderr.decode(errors="replace"))
+                elif natural and result.stdout != before_https:
+                    failures.append(f"HTTPS 状态码改变：{result.stdout!r}")
             except subprocess.TimeoutExpired:
                 failures.append("HTTPS 业务观测超时")
-            polling.wait(0.1)
+            polling.wait(1 if natural else 0.1)
 
     thread = threading.Thread(target=probe, daemon=True)
     phase = f"{scope}-production-renewal-run"
     thread.start()
     try:
-        cli(member, "acme", "auto-renew")
+        if natural:
+            # 先验收灾备生成的原始时间表。只在隔离 crontab 加速到下一个可用分钟，保留原命令。
+            saved = command(["crontab", "-l"])
+            job, = (line for line in saved.decode().splitlines() if " acme auto-renew " in line)
+            cadence = "17 3,9,15,21 * * * "
+            assert job.startswith(cadence) and job.endswith(f"# padm-docker TLS 自动续期 root={deployed}")
+            invocation = job[len(cadence):].split(" #", 1)[0]
+            target = (datetime.now().astimezone() + timedelta(seconds=70)).replace(second=0, microsecond=0)
+            started, status = path / "private/cron-start", path / "private/cron-status"
+            names = ("PATH", "HOME", "TMPDIR", "DOCKER_HOST", "PADM_DOCKER_BIN_DIR", "PADM_DOCKER_SKIP_CHOWN",
+                     "PYTHONDONTWRITEBYTECODE", "PADM_TEST_REAL_DOCKER", "PADM_TEST_RECOVERY_IMAGES",
+                     "PADM_REAL_ACME_NETWORK", "PADM_REAL_ACME_CA", "PADM_REAL_ACME_CA_FILE", "PADM_REAL_ACME_ARI")
+            settings = "".join(f"{key}={environment[key]}\n" for key in names)
+            line = (f"{target.minute} {target.hour} * * * date -u -Iseconds >{started}; "
+                    f"{invocation} >>{path}/cli.log 2>&1; echo $? >{status}\n")
+            command(["crontab", "-"], content=(settings + line).encode())
+            cron.send_signal(signal.SIGCONT)
+            try:
+                wait_ready(lambda: started.stat().st_size > 0, 80)
+                renew_at = datetime.fromisoformat(started.read_text().strip())
+                wall_wait_seconds = time.monotonic() - wait_started
+                assert window_end < renew_at < not_after and 0 <= (renew_at - target).total_seconds() < 60
+                wait_ready(lambda: status.stat().st_size > 0, 100)
+                assert status.read_text().strip() == "0", "cron 调用生产续期失败"
+            finally:
+                cron.send_signal(signal.SIGSTOP)
+                command(["crontab", "-"], content=saved)
+            assert command(["crontab", "-l"]) == saved
+        else:
+            cli(member, "acme", "auto-renew")
     finally:
         polling.set()
         thread.join(timeout=5)
@@ -639,6 +764,11 @@ dockerInstallCli
         assert command(https_check) == before_https, "ALPN 续期后 HTTPS 响应改变"
     after_serial = command(["openssl", "x509", "-in", str(certificate), "-noout", "-serial"])
     assert after_serial != serial and after_serial.strip(), "生产续期未更换真实证书"
+    if webroot:
+        assert online_serial() == after_serial, "消费者未切换到 ARI 续期后的证书"
+    if natural:
+        replaced_at = datetime.now(timezone.utc)
+        assert renew_at < replaced_at < not_after, "原证书到期后才完成换证"
     assert control["state"](member) == before
     actual = json.loads(ledger_path.read_text())["accounts"]
     assert all(actual[key][field] >= value[field] for key, value in before_renewal_totals.items()
@@ -673,7 +803,16 @@ dockerInstallCli
     assert ca_log.count(b"set VALID by completed challenge") >= (3 if scope == "alpn" else 2)
     if webroot:
         assert ca_log.count(f"http://{domain}:{http_port}/.well-known/acme-challenge/".encode()) >= 6
-        challenge_proof = {"webroot": acme.WEBROOT, "nginx_uninterrupted": True}
+        assert ca_log.count(ari_get) > after_skip_ca_log.count(ari_get), "到期续期未请求 CA 的 ARI"
+        assert ca_log.count(ari_replacement) > after_skip_ca_log.count(ari_replacement), "CA 未接受 ARI 替换订单"
+        challenge_proof = {"webroot": acme.WEBROOT, "nginx_uninterrupted": True, "ari": {
+            "future_window_skipped": True, "elapsed_window_renewed": True, "replacement_order": True,
+            "new_online_serial": True}}
+        if natural:
+            challenge_proof["ari"].update(natural_wait_seconds=round(wall_wait_seconds, 3),
+                                          trigger="cron-accelerated", http_status=before_https.decode(),
+                                          renew_at=renew_at.isoformat(), replaced_at=replaced_at.isoformat(),
+                                          new_serial=after_serial.decode().strip(), replaced_before_expiry=True)
     elif scope == "alpn":
         assert ca_log.count(b"Starting 3 validations.") >= 4
         assert b"set INVALID by completed challenge" in ca_log
@@ -694,11 +833,12 @@ dockerInstallCli
                            "authoritative_dns": True, "txt_changed": True,
                            "credentials_bound_preserved_private": True, "nginx_uninterrupted": True}
     print(f"docker-acme-{scope}-recovery-real=" + json.dumps({
-        "acme_version": "3.1.6", "release_trust": "fixture", **challenge_proof,
+        "acme_version": current_acme, "release_trust": "fixture", **challenge_proof,
         "empty_target_restore": True, "production_renewal_run": True,
-        "forced_due": {"Le_NextRenewTime": 1, "NO_ARI": "1"},
+        **({} if webroot else {"forced_due": {"Le_NextRenewTime": 1, "NO_ARI": "1"}}),
         "serial_changed": True, "https_requests": len(observed_requests),
-        "new_certificate_consumer_failure_rollback": ["issue", "auto-renew"] if webroot or scope == "alpn" else [],
+        "new_certificate_consumer_failure_rollback": ["issue", "auto-renew"]
+        if (webroot or scope == "alpn") and not natural else [],
         "account_domain_key_identity_preserved": True, "traffic_preserved": True,
         "challenge_cleaned": True, "network": "internal",
     }), flush=True)
@@ -719,17 +859,19 @@ with (node / "daemon.log").open("wb") as daemon_log:
             assert re.fullmatch(r"sha256:[0-9a-f]{64}", item["image_id"])
             observed = json.loads(command(docker + ["image", "inspect", item["image_id"]]))[0]
             assert observed["Id"] == item["image_id"]
-        for name in ("ops", "acme"):
+        for name, version in (("ops", current_acme), ("acme", legacy_acme)):
+            if name not in inputs:
+                continue
             phase = "fixed-client"
             proof = run(docker + [
                 "run", "--rm", "--pull=never", "--network", "none", "--read-only",
                 "--entrypoint", "python3", inputs[name]["image_id"], "-c",
                 'import hashlib, pathlib, subprocess; '
                 'p=pathlib.Path("/opt/acme/acme.sh"); '
-                f'assert hashlib.sha256(p.read_bytes()).hexdigest()=="{expected_acme}"; '
-                'assert b"v3.1.6" in subprocess.check_output([str(p),"--version"]); '
-                'print("acme.sh-3.1.6-fixed")'])
-            assert proof.strip() == b"acme.sh-3.1.6-fixed"
+                f'assert hashlib.sha256(p.read_bytes()).hexdigest()=="{acme_digests[version]}"; '
+                f'assert b"v{version}" in subprocess.check_output([str(p),"--version"]); '
+                f'print("acme.sh-{version}-fixed")'])
+            assert proof.strip() == f"acme.sh-{version}-fixed".encode()
 
         phase = "local-ca"
         command(docker + ["network", "create", "--internal", "--label",
@@ -752,6 +894,11 @@ with (node / "daemon.log").open("wb") as daemon_log:
             "certificate": "/ca/pebble.crt", "privateKey": "/ca/pebble.key",
             "httpPort": http_port, "tlsPort": 8443,
             "externalAccountBindingRequired": False}}
+        if natural:
+            pebble_config["pebble"]["profiles"] = {"default": {
+                "description": "Short-lived certificate for natural renewal testing",
+                "validityPeriod": natural_validity_seconds,
+            }}
         (ca_path / "pebble.json").write_text(json.dumps(pebble_config))
         os.chown(ca_path / "pebble.json", 10001, 10001)
         run(docker + [
@@ -772,7 +919,7 @@ with (node / "daemon.log").open("wb") as daemon_log:
             inputs["pebble"]["image_id"],
             "-config", "/ca/pebble.json", "-strict",
             *(["-dnsserver", resolver_address + ":53"] if scope == "dns" else [])])
-        start_client(client, source_volume, output_volume, ca_volume)
+        start_client(client, source_volume, output_volume, ca_volume, image="acme" if scope == "standalone" else "ops")
         dns_environment = dns_fixture() if scope == "dns" else []
         readiness = (
             'import ssl, urllib.request; '
@@ -799,7 +946,7 @@ with (node / "daemon.log").open("wb") as daemon_log:
         }[scope]
         run(docker + [
             "exec", *dns_environment, client, "/opt/acme/acme.sh", "--home", "/var/lib/padm/acme",
-            "--issue", *validation, "--keylength", "ec-256",
+            "--issue", *validation, "--keylength", initial_keylength,
             "-d", domain, "--accountemail", email, "--server", api,
             "--ca-bundle", "/ca/pebble.crt"], timeout=120)
         run(docker + [
@@ -878,7 +1025,7 @@ with (node / "daemon.log").open("wb") as daemon_log:
         for name in ("data/acme", "secrets/tls"):
             (candidate / name).mkdir(mode=0o700, parents=True)
         summary = recovery.acme_inputs(str(stage), str(candidate))
-        assert summary["acme_files"] == 9 and summary["acme_summary"]["acme_version"] == "3.1.6"
+        assert summary["acme_files"] == 9 and summary["acme_summary"]["key_type"] == "EC-P256"
         assert recovery.renewal_inputs(str(stage), str(candidate)) == {"renewal_registrations": 1}
         candidate_tls = candidate / "secrets/tls"
         for suffix in (".key", ".crt"):
@@ -892,6 +1039,9 @@ with (node / "daemon.log").open("wb") as daemon_log:
         ca_config_path = restored_home / "ca/pebble/dir/ca.conf"
         account_key_path = restored_home / "ca/pebble/dir/account.key"
         before_key = account_key_path.read_bytes()
+        domain_key_path = restored_home / f"{domain}_ecc/{domain}.key"
+        before_domain_key = domain_key_path.read_bytes()
+        assert key_curve(account_key_path) == key_curve(domain_key_path) == "P-256"
         before_ca = acme.assignments(ca_config_path.read_bytes(),
                                      {"CA_EMAIL", "ACCOUNT_URL", "CA_KEY_HASH"})
         assert before_ca["CA_KEY_HASH"] == base64.b64encode(
@@ -907,7 +1057,7 @@ with (node / "daemon.log").open("wb") as daemon_log:
                                 {"USER_PATH", "CA_BUNDLE"})["CA_BUNDLE"] == ""
 
         phase = "forced-renew"
-        start_client(restored, restored_home, candidate_tls, ca_volume)
+        start_client(restored, restored_home, candidate_tls, ca_volume, image="ops")
         run(docker + [
             "exec", restored, "curl", "--fail", "--silent", "--show-error",
             "--connect-timeout", "2", "--max-time", "5", api], timeout=10)
@@ -934,6 +1084,8 @@ with (node / "daemon.log").open("wb") as daemon_log:
             "-CAfile", "/source/root.crt", "-untrusted", f"/home/{domain}_ecc/ca.cer",
             f"/home/{domain}_ecc/{domain}.cer"])
         assert account_key_path.read_bytes() == before_key
+        assert domain_key_path.read_bytes() != before_domain_key
+        assert key_curve(domain_key_path) == "P-384"
         after_ca = acme.assignments(ca_config_path.read_bytes(),
                                     {"CA_EMAIL", "ACCOUNT_URL", "CA_KEY_HASH"})
         assert after_ca == before_ca
@@ -946,15 +1098,38 @@ with (node / "daemon.log").open("wb") as daemon_log:
             "USER_PATH": acme.TRUSTED_PATH, "CA_BUNDLE": ""}))
         phase = "renewed-production-material-check"
         production_check(specification, candidate)
+        phase = "renewed-archive-and-restore"
+        # 使用已续期的材料重新导出，检查 P-384 域名密钥与旧账户能一起恢复。
+        shutil.copytree(candidate / "data/acme", source_acme, dirs_exist_ok=True)
+        for suffix in (".key", ".crt"):
+            shutil.copyfile(candidate_tls / (domain + suffix), tls / (domain + suffix))
+        private_tree(source)
+        renewed_archive, renewed_stage = node / "renewed.tar", node / "renewed-stage"
+        recovery.export_archive(str(source), str(renewed_archive))
+        renewed_stage.mkdir(mode=0o700)
+        recovery.extract_archive(str(renewed_archive), str(renewed_stage))
+        renewed_candidate = node / "renewed-candidate"
+        renewed_home = renewed_candidate / "data/acme"
+        renewed_home.mkdir(mode=0o700, parents=True)
+        (renewed_candidate / "secrets").mkdir(mode=0o700)
+        renewed_summary = recovery.acme_inputs(str(renewed_stage), str(renewed_candidate))
+        assert renewed_summary["acme_files"] == 9 and renewed_summary["acme_summary"]["key_type"] == "EC-P384"
+        assert recovery.renewal_inputs(str(renewed_stage), str(renewed_candidate)) == {"renewal_registrations": 1}
+        assert (renewed_home / "ca/pebble/dir/account.key").read_bytes() == before_key
+        assert acme.assignments((renewed_home / "ca/pebble/dir/ca.conf").read_bytes(),
+                                {"CA_EMAIL", "ACCOUNT_URL", "CA_KEY_HASH"}) == before_ca
+        assert (renewed_home / f"{domain}_ecc/{domain}.key").read_bytes() == domain_key_path.read_bytes()
+        assert (renewed_candidate / request_path.relative_to(source)).read_bytes() == request_path.read_bytes()
         server_result = subprocess.run(docker + ["logs", server], capture_output=True, timeout=10)
         assert server_result.returncode == 0
         server_log = server_result.stdout + server_result.stderr
         assert server_log.count(b"set VALID by completed challenge") >= 2, "未观察到两次实际授权"
         assert server_log.count(b"Attempting to validate w/ HTTP:") >= 6, "未观察到两次 HTTP-01 验证"
         print("docker-acme-recovery-real=" + json.dumps({
-            "acme_version": "3.1.6", "acme_files": 9,
+            "acme_version": current_acme, "initial_acme_version": initial_acme, "acme_files": 9,
             "production_material_check": True, "forced_renew": True, "serial_changed": True,
             "account_key_hash_url_preserved": True, "renewal_enabled": True,
+            "domain_key_migrated": "P-256 -> P-384", "renewed_archive_restored": True,
             "fixture_ca_bundle_cleared": True, "network": "internal"}), flush=True)
     finally:
         active_error = sys.exc_info()[0] is not None and not (

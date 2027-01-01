@@ -228,14 +228,15 @@ dockerAcmeRun() {
     printf '%s\n' "${*:5}" >>"${TEST_ROOT}/acme.args"
     if [[ "${action}" == --issue ]]; then
         if [[ -f "${PADM_DOCKER_INSTALL_DIR}/data/acme/${DOMAIN}/${DOMAIN}.conf" ]]; then
-            [[ " ${*:5} " == *' --keylength 2048 '* && " ${*:5} " != *' --keylength ec-256 '* ]] ||
+            [[ " ${*:5} " == *' --keylength 2048 '* && " ${*:5} " != *' --keylength ec-384 '* ]] ||
                 fail '已有 RSA 申请没有明确保持 2048 位密钥'
         else
-            [[ " ${*:5} " == *' --keylength ec-256 '* && " ${*:5} " != *' --keylength 2048 '* ]] ||
-                fail '新 ACME 申请没有明确使用默认 ECC 密钥'
+            [[ " ${*:5} " == *' --keylength ec-384 '* && " ${*:5} " != *' --keylength 2048 '* ]] ||
+                fail '新 ACME 申请没有明确使用 P-384 密钥'
             configDir=${DOMAIN}_ecc
         fi
     elif [[ "${action}" == --renew || "${action}" == --install-cert ]]; then
+        [[ " ${*:5} " != *' --keylength '* ]] || fail '续期或导出不应覆盖已有密钥参数'
         if [[ -f "${account}/${DOMAIN}/${DOMAIN}.conf" ]]; then
             [[ " ${*:5} " != *' --ecc '* ]] || fail '已有 RSA 账户被误用 ECC 续期或导出'
         elif [[ -f "${account}/${DOMAIN}_ecc/${DOMAIN}.conf" ]]; then
@@ -872,7 +873,7 @@ for CHALLENGE_PROVIDER in standalone alpn; do
     [[ "$(<"${TEST_ROOT}/challenge.log")" == "rm -f ${CHALLENGE_ID}" && ! -s "${TEST_ROOT}/compose.log" ]] ||
         fail '成功挑战启动或重载了原本已停止的消费者'
     [[ -f "${PADM_DOCKER_INSTALL_DIR}/data/acme/${DOMAIN}_ecc/${DOMAIN}.conf" ]] &&
-        grep -Eq '^--issue .* --keylength ec-256( |$)' "${TEST_ROOT}/acme.args" &&
+        grep -Eq '^--issue .* --keylength ec-384( |$)' "${TEST_ROOT}/acme.args" &&
         grep -Eq '^--install-cert .* --ecc( |$)' "${TEST_ROOT}/acme.args" ||
         fail '新域名没有保存 ECC 账户或申请/导出密钥参数不一致'
     if [[ "${CHALLENGE_PROVIDER}" == alpn ]]; then

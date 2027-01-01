@@ -371,11 +371,13 @@ dockerRenewalScheduleCommit() {
 }
 
 dockerRenewalScheduleApply() {
-    dockerMaintenanceScheduleApply "$1" renewal
+    local action=$1
+    shift
+    dockerMaintenanceScheduleApply "${action}" renewal "$@"
 }
 
 dockerRenewalScheduleInstall() {
-    local root
+    local root scheduleVersion=${1:-${PADM_DOCKER_RENEWAL_SCHEDULE_VERSION}}
     root=$(dockerInstallRoot) || return 1
     if [[ ! -e "${root}/secrets/renewal" && ! -L "${root}/secrets/renewal" ]]; then
         dockerRenewalScheduleRemove
@@ -384,7 +386,7 @@ dockerRenewalScheduleInstall() {
     dockerTrafficSafePath "${root}" "${root}/secrets/renewal" &&
         dockerRenewalRegistryValidate "${root}/secrets/renewal" || return 1
     if dockerRenewalEnabled "${root}/secrets/renewal"; then
-        dockerRenewalScheduleApply install
+        dockerRenewalScheduleApply install "${scheduleVersion}"
     else
         [[ "$?" == 1 ]] || return 1
         dockerRenewalScheduleRemove
@@ -393,13 +395,22 @@ dockerRenewalScheduleInstall() {
 
 dockerRenewalScheduleRemove() {
     local unitDir=${PADM_DOCKER_SYSTEMD_DIR:-/etc/systemd/system} content
+    [[ "$#" == 0 || ( "$#" == 1 && "$1" == check ) ]] || return 1
     if [[ ! -e "${unitDir}/padm-docker-renewal.service" && ! -L "${unitDir}/padm-docker-renewal.service" &&
         ! -e "${unitDir}/padm-docker-renewal.timer" && ! -L "${unitDir}/padm-docker-renewal.timer" ]]; then
         command -v crontab >/dev/null 2>&1 || return 0
         content=$(dockerTrafficReadCrontab) || return 1
         [[ "${content}" == *'# padm-docker TLS 自动续期'* ]] || return 0
     fi
-    dockerRenewalScheduleApply remove
+    # 无登记时也可能残留续期任务，预检和实际移除必须匹配同一组任务。
+    if [[ "${1:-}" == check ]]; then
+        dockerRenewalScheduleApply check >/dev/null || {
+            dockerError '无法核对待移除的续期任务，请检查 systemd 覆盖项或同名 cron 任务'
+            return 1
+        }
+    else
+        dockerRenewalScheduleApply remove
+    fi
 }
 
 dockerTrafficBeforeChange() {
@@ -2745,7 +2756,7 @@ dockerAssessCommand() {
 }
 
 dockerUpdateCommand() {
-    local manifest= bundle= controlBundle= candidate backup root sshPresent sshInput
+    local manifest= bundle= controlBundle= candidate backup root sshPresent sshInput renewalScheduleVersion
     local -a updateArguments=("$@")
     # 升级失败恢复仍须重新挑战，只复用本次预期来源。
     # shellcheck disable=SC2034
@@ -2814,6 +2825,8 @@ dockerUpdateCommand() {
         return "${PADM_DOCKER_RC_BUNDLE}"
     }
     dockerRenewalBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
+    renewalScheduleVersion=$(dockerRenewalScheduleBundleVersion "${DOCKER_STAGED_BUNDLE_PATH}") ||
+        return "${PADM_DOCKER_RC_BUNDLE}"
     dockerGeoBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerControlLogScheduleBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
     dockerControlSyncScheduleBundleCheck "${DOCKER_STAGED_BUNDLE_PATH}" || return "${PADM_DOCKER_RC_BUNDLE}"
@@ -2852,7 +2865,7 @@ dockerUpdateCommand() {
         ! dockerPortHoppingSupervisorChangeCheck ||
         ! dockerComposeRun up -d --force-recreate --wait --wait-timeout "${PADM_DOCKER_HEALTH_TIMEOUT:-60}" ||
         ! dockerTrafficScheduleInstall ||
-        ! dockerRenewalScheduleInstall ||
+        ! dockerRenewalScheduleInstall "${renewalScheduleVersion}" ||
         ! dockerGeoScheduleInstall ||
         ! dockerControlLogScheduleInstall ||
         ! dockerControlSyncScheduleInstall ||
@@ -3102,6 +3115,7 @@ dockerRollbackCommand() {
         dockerRenewalBundleCheck "${bundlePath}" || return "${PADM_DOCKER_RC_BUNDLE}"
     else
         [[ "$?" == 1 ]] || return "${PADM_DOCKER_RC_STATE}"
+        dockerRenewalScheduleRemove check || return "${PADM_DOCKER_RC_STATE}"
     fi
     dockerTrafficRollbackCheck "${backup}" || return "${PADM_DOCKER_RC_STATE}"
     dockerTrafficRuntimeCheck "$(jq -r '.core.type, (.core.secondary_type // empty)' "${backup}/deployment.json")" ||
@@ -3427,7 +3441,7 @@ dockerRecoveryInputsPrepare() {
     }
     python3 -B "${DOCKER_LIB_DIR}/recovery.py" acme-inputs --directory "${input}" \
         >"${draft}/acme-counts.json" || {
-        dockerError 'ACME 执行配置仅接受单域名 EC-P256 standalone，或已有 Nginx TLS、HTTP-01 与固定挑战目录的 webroot 安全重建及对应续期登记'
+        dockerError '无法安全重建 ACME 执行配置。仅支持单域名 EC-P256 或 EC-P384 密钥，挑战配置和续期登记必须匹配'
         return 1
     }
     if jq -e '.geo_files > 0' "${draft}/geo-counts.json" >/dev/null; then

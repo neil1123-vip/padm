@@ -93,18 +93,29 @@ dockerRenewalBundleCheck() {
     registry="${root}/secrets/renewal"
     dockerTrafficSafePath "${root}" "${registry}" &&
         dockerRenewalRegistryValidate "${registry}" || return 1
-    [[ -d "${registry}" ]] || return 0
+    if [[ ! -d "${registry}" ]]; then
+        dockerRenewalScheduleRemove check
+        return $?
+    fi
     requests=$(find "${registry}" -mindepth 2 -maxdepth 2 -name request.json -print) || return 1
     while IFS= read -r request; do
         [[ -n "${request}" ]] || continue
         enabledSchema=$(jq -r 'if .enabled == true then .schema_version else 0 end' "${request}") || return 1
         [[ "${enabledSchema}" -le "${schema}" ]] || schema=${enabledSchema}
     done <<<"${requests}"
-    [[ "${schema}" != 0 ]] || return 0
+    if [[ "${schema}" == 0 ]]; then
+        dockerRenewalScheduleRemove check
+        return $?
+    fi
     [[ -f "${bundle}/docker/lib/renewal.sh" && ! -L "${bundle}/docker/lib/renewal.sh" ]] &&
         bundleSchema=$(sed -nE 's/^readonly PADM_DOCKER_RENEWAL_SCHEMA=([1-9][0-9]{0,5})$/\1/p' "${bundle}/docker/lib/renewal.sh") &&
         [[ "${bundleSchema}" =~ ^[1-9][0-9]{0,5}$ && "${bundleSchema}" -ge "${schema}" ]] || {
         dockerError '目标控制 bundle 不支持已启用的续期输入，请先停用自动续期或选择兼容版本'
+        return 1
+    }
+    # 切换版本前先确认旧任务归属，避免在服务重建后才发现外部覆盖。
+    dockerMaintenanceScheduleApply check renewal >/dev/null || {
+        dockerError '无法核对现有续期调度，请检查 systemd 覆盖项或同名 cron 任务'
         return 1
     }
 }

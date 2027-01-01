@@ -22,7 +22,7 @@ UNIT_DIR=${PADM_DOCKER_SYSTEMD_DIR}
 TIMER=padm-docker-renewal.timer
 SERVICE=padm-docker-renewal.service
 EXTERNAL='0 0 * * * /bin/true # renewal-real-external'
-CRON_LINE="17 3 * * * PADM_DOCKER_INSTALL_DIR=${PADM_DOCKER_INSTALL_DIR} $(command -v bash) ${PADM_DOCKER_BIN_DIR}/padm-docker acme auto-renew # padm-docker TLS 自动续期 root=${PADM_DOCKER_INSTALL_DIR}"
+CRON_LINE="17 3,9,15,21 * * * PADM_DOCKER_INSTALL_DIR=${PADM_DOCKER_INSTALL_DIR} $(command -v bash) ${PADM_DOCKER_BIN_DIR}/padm-docker acme auto-renew # padm-docker TLS 自动续期 root=${PADM_DOCKER_INSTALL_DIR}"
 trap 'dockerRenewalScheduleInterrupted || true' EXIT
 
 fail() { printf 'renewal-real-fail: %s\n' "$*" >&2; exit 1; }
@@ -64,7 +64,7 @@ assertSystemd() {
     [[ "$(systemctl show --property=FragmentPath --value "${TIMER}")" == "${UNIT_DIR}/${TIMER}" ]]
     grep -qxF "ExecStart=$(command -v bash) ${PADM_DOCKER_BIN_DIR}/padm-docker acme auto-renew" "${UNIT_DIR}/${SERVICE}"
     grep -qxF "Environment=PADM_DOCKER_INSTALL_DIR=${PADM_DOCKER_INSTALL_DIR}" "${UNIT_DIR}/${SERVICE}"
-    grep -qxF 'OnCalendar=*-*-* 03:17:00' "${UNIT_DIR}/${TIMER}"
+    grep -qxF 'OnCalendar=*-*-* 03,09,15,21:17:00' "${UNIT_DIR}/${TIMER}"
     grep -qxF 'Persistent=true' "${UNIT_DIR}/${TIMER}"
     [[ "$(stat -c '%a %u %g' "${UNIT_DIR}/${SERVICE}")" == '644 0 0' ]]
     [[ "$(stat -c '%a %u %g' "${UNIT_DIR}/${TIMER}")" == '644 0 0' ]]
@@ -100,7 +100,7 @@ toggleBoth() {
     "${assert}"
 }
 accelerateSystemd() {
-    # 仅加速隔离夹具的触发时间，生产 unit 的每日时间与参数保持原样。
+    # 仅加速隔离夹具的触发时间，生产 unit 的时间与参数保持原样。
     mkdir -p "${UNIT_DIR}/${TIMER}.d"
     printf '[Timer]\nOnCalendar=\nOnActiveSec=1s\nRandomizedDelaySec=0\nAccuracySec=1us\n' \
         >"${UNIT_DIR}/${TIMER}.d/probe.conf"
@@ -116,8 +116,8 @@ restoreSystemd() {
 }
 accelerateCron() {
     # 只替换五个时间字段；环境、可执行路径及参数仍由生产模块生成。
-    crontab -l >"${TEST_ROOT}/daily.crontab"
-    sed 's/^17 3 \* \* \*/\* \* \* \* \*/' "${TEST_ROOT}/daily.crontab" | crontab -
+    crontab -l >"${TEST_ROOT}/renewal.crontab"
+    sed 's/^17 3,9,15,21 \* \* \*/\* \* \* \* \*/' "${TEST_ROOT}/renewal.crontab" | crontab -
 }
 
 case "$1" in
@@ -198,7 +198,7 @@ cron-resume)
     systemctl show-environment >/dev/null 2>&1 && fail 'cron fixture still has live systemd'
     pgrep -x cron >/dev/null
     waitProbe "$(<"${TEST_ROOT}/before-reboot")" "$(pid1Start)"
-    crontab - <"${TEST_ROOT}/daily.crontab"
+    crontab - <"${TEST_ROOT}/renewal.crontab"
     dockerRenewalScheduleInstall
     assertCron
     ;;

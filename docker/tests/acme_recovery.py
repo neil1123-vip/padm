@@ -165,7 +165,7 @@ class NormalizationTests(unittest.TestCase):
             ("Le_Webroot", acme.WEBROOT + "/../outside"), ("Le_Webroot", "no"),
             ("Le_Webroot", "alpn"), ("Le_Webroot", "dns_cf"),
             ("Le_Domain", "foreign.example.test"), ("Le_Alt", "extra.example.test"),
-            ("Le_Keylength", "ec-384"), ("Le_ReloadCmd", "encoded-command"),
+            ("Le_Keylength", "ec-521"), ("Le_ReloadCmd", "encoded-command"),
             ("Le_RealKeyPath", "/tmp/foreign"),
         ):
             with self.subTest(field=field, value=value):
@@ -313,7 +313,8 @@ class NormalizationTests(unittest.TestCase):
     def test_only_fixed_standalone_shape_is_accepted(self):
         for field, value in (
             ("Le_Domain", "foreign.example.test"), ("Le_Alt", "alt.example.test"),
-            ("Le_Webroot", "/var/www"), ("Le_HTTPPort", "80"), ("Le_Keylength", "ec-384"),
+            ("Le_Webroot", "/var/www"), ("Le_HTTPPort", "80"), ("Le_Keylength", "ec-521"),
+            ("Le_Keylength", "2048"), ("Le_NextKeylength", "ec-384"),
         ):
             with self.subTest(field=field):
                 files = dict(self.files)
@@ -323,6 +324,16 @@ class NormalizationTests(unittest.TestCase):
                        "127.0.0.1", "local", "-bad.example.test", "a." + "x" * 64):
             with self.subTest(domain=domain):
                 self.rejected(domain=domain)
+
+    def test_domain_curve_and_legacy_pin(self):
+        config(self.files, CONF, Le_KeepKeylength="1")
+        normalized, summary = acme.normalize_acme_home(self.files, DOMAIN, EMAIL)
+        self.assertEqual(summary["key_type"], "EC-P256")
+        self.assertIn(b"Le_KeepKeylength='1'", normalized[CONF])
+        for length, flag in (("ec-256", "0"), ("ec-384", "1")):
+            with self.subTest(length=length, flag=flag):
+                config(self.files, CONF, Le_Keylength=length, Le_KeepKeylength=flag)
+                self.rejected()
 
     def test_account_execution_settings_are_rejected(self):
         for suffix in (
@@ -449,11 +460,13 @@ class NormalizationTests(unittest.TestCase):
             with self.subTest(account=account):
                 self.rejected({**self.files, CA + "/account.json": json.dumps(account).encode()})
 
-    def test_jwk_must_be_canonical_p256_public_data(self):
+    def test_jwk_must_be_canonical_public_data(self):
         jwk = {"kty": "EC", "crv": "P-256", "x": "A" * 43, "y": "A" * 43}
-        self.assertEqual(len(acme.jwk_public(jwk)), len(acme.P256_SPKI) + 64)
+        self.assertEqual(len(acme.jwk_public(jwk)), 91)
+        self.assertEqual(len(acme.jwk_public({**jwk, "crv": "P-384", "x": "A" * 64, "y": "A" * 64})), 120)
         for changes in (
-            {"kty": "RSA"}, {"crv": "P-384"}, {"x": "A" * 42}, {"x": "A" * 43 + "="},
+            {"kty": "RSA"}, {"crv": "P-384"}, {"crv": "P-521"}, {"crv": []},
+            {"x": "A" * 42}, {"x": "A" * 43 + "="},
             {"x": "A" * 42 + "B"}, {"x": "/" * 43}, {"d": "secret"},
         ):
             with self.subTest(changes=changes):
@@ -486,21 +499,24 @@ class MaterialTests(unittest.TestCase):
         cls.ca_path.write_bytes(cls.ca_cert)
         cls.leaf = cls.issue_certificate(DOMAIN, cls.domain_key)
         cls.files = fixture()
-        cls.files[CA + "/account.key"] = cls.account_key
-        config(cls.files, CA + "/ca.conf",
-               CA_KEY_HASH=base64.b64encode(hashlib.sha256(cls.account_key).digest()).decode())
         cls.files[KEY] = cls.domain_key
         cls.files[LEAF] = cls.leaf
         cls.files[ROOT] = cls.ca_cert
         cls.files[CHAIN] = cls.leaf + cls.ca_cert
-        account = json.loads(cls.files[CA + "/account.json"])
-        public = run("pkey", "-pubout", "-outform", "DER", data=cls.account_key)
+        cls.bind_account(cls.files, cls.account_key, "P-256", 32)
+
+    @classmethod
+    def bind_account(cls, files, key, curve, size):
+        public = cls.run_openssl("pkey", "-pubout", "-outform", "DER", data=key)
+        account = json.loads(files[CA + "/account.json"])
         account["key"] = {
-            "kty": "EC", "crv": "P-256",
-            "x": base64.urlsafe_b64encode(public[-64:-32]).decode().rstrip("="),
-            "y": base64.urlsafe_b64encode(public[-32:]).decode().rstrip("="),
+            "kty": "EC", "crv": curve,
+            "x": base64.urlsafe_b64encode(public[-2 * size:-size]).decode().rstrip("="),
+            "y": base64.urlsafe_b64encode(public[-size:]).decode().rstrip("="),
         }
-        cls.files[CA + "/account.json"] = json.dumps(account).encode()
+        files[CA + "/account.json"] = json.dumps(account).encode()
+        files[CA + "/account.key"] = key
+        config(files, CA + "/ca.conf", CA_KEY_HASH=base64.b64encode(hashlib.sha256(key).digest()).decode())
 
     @classmethod
     def issue_certificate(cls, domain, key, additional_san=None, days="1", critical=False):
@@ -566,6 +582,26 @@ class MaterialTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.verify(files, tls_key=key, validation="dns-01", credentials=credentials)
 
+    def test_p384_domain_and_account_keys_are_checked_independently(self):
+        domain_key = self.run_openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384")
+        leaf = self.issue_certificate(DOMAIN, domain_key)
+        files = {**self.files, KEY: domain_key, LEAF: leaf, CHAIN: leaf + self.ca_cert}
+        with self.assertRaises(ValueError):
+            self.verify(files, tls_key=domain_key, tls_fullchain=files[CHAIN])
+        config(files, CONF, Le_Keylength="ec-384")
+        self.assertEqual(self.verify(files, tls_key=domain_key, tls_fullchain=files[CHAIN]),
+                         {"account_key": "EC-P256", "tls_key": "EC-P384", "certificates": 2})
+
+        account_key = self.run_openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384")
+        self.bind_account(files, account_key, "P-384", 48)
+        self.assertEqual(self.verify(files, tls_key=domain_key, tls_fullchain=files[CHAIN]),
+                         {"account_key": "EC-P384", "tls_key": "EC-P384", "certificates": 2})
+        account = json.loads(files[CA + "/account.json"])
+        account["key"]["x"] = "A" * 64
+        files[CA + "/account.json"] = json.dumps(account).encode()
+        with self.assertRaises(ValueError):
+            self.verify(files, tls_key=domain_key, tls_fullchain=files[CHAIN])
+
     def test_jwk_must_match_account_key_and_be_a_curve_point(self):
         for coordinates in ("foreign", "zero"):
             with self.subTest(coordinates=coordinates):
@@ -591,7 +627,7 @@ class MaterialTests(unittest.TestCase):
 
     def test_wrong_key_type_and_curve_are_rejected(self):
         for arguments in (
-            ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"),
+            ("-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-521"),
             ("-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"),
         ):
             with self.subTest(algorithm=arguments):

@@ -620,16 +620,31 @@ EOF
     )
 
     (
+        # 各 DNS 提供商的新签发参数都要符合 acme.sh 3.1.8 的密钥要求。
+        local PADM_TLS_DIR="${root}/issue-dns" tlsDomain=issue.example.com sslType=letsencrypt
+        local dnsAPIType dnsAPIStatus=y dnsTLSDomain=example.com sslIPv6=
+        local cfAPIToken=fixture cfZoneID=zone aliKey=fixture aliSecret=fixture provider
+        acmeExecutable() { printf 'tlsIssueTool\n'; }
+        tlsIssueTool() { printf '%s\n' "$*"; }
+        for provider in dns_cf dns_ali; do
+            dnsAPIType=cloudflare
+            [[ "${provider}" != dns_ali ]] || dnsAPIType=aliyun
+            acmeInstallSSL
+            grep -Fxq -- "--issue -d *.example.com -d example.com --dns ${provider} -k ec-384 --server letsencrypt" "$(tlsAcmeLogFile)"
+        done
+    )
+
+    (
         # 邮箱纠错必须重新签发一次，其他错误和用户取消不能重试或读取半份证书。
         local PADM_TLS_DIR="${root}/issue-retry" tlsDomain=retry.example.com sslType=zerossl
-        local ipType=4 dnsAPIType= dnsAPIStatus=n installedDNSAPIStatus=saved
+        local ipType=4 dnsAPIType= dnsAPIStatus=n installedDNSAPIStatus=saved sslIPv6=
         local issueLog="${root}/issue-retry.calls" issueMode attempts corrections reads
         mkdir -p "${PADM_TLS_DIR}"
         acmeExecutable() { printf '/bin/false\n'; }
         allowPort() { return 0; }
         handleNginx() { return 0; }
         sudo() {
-            [[ "$2" == --issue ]] || return 1
+            [[ "${*:2}" == '--issue -d retry.example.com --standalone -k ec-384 --server zerossl' ]] || return 1
             printf 'issue\n' >>"${issueLog}"
             if [[ "${issueMode}" == other ]]; then
                 printf 'unrelated issuance error\n'

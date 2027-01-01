@@ -53,7 +53,19 @@ dockerEntryCleanup() { :; }
 systemctl() {
     printf '%s\n' "$*" >>"${TEST_ROOT}/schedule.log"
     if [[ "$1" == show-environment ]]; then [[ "${BACKEND}" == systemd ]]; return $?; fi
-    if [[ "$1" == show ]]; then printf '%s\n' "${FRAGMENT_OVERRIDE}"; return 0; fi
+    if [[ "$1" == show && "$2" == --property=DropInPaths ]]; then
+        [[ "${MODE}" != loaded-drop-in ]] || printf '/run/systemd/system/%s.d/override.conf\n' "${!#}"
+        return 0
+    fi
+    if [[ "$1" == show && "$2" == --property=NeedDaemonReload ]]; then
+        if [[ "${MODE}" == "stale-${!#}" ]]; then printf 'yes\n'; else printf 'no\n'; fi
+        return 0
+    fi
+    if [[ "$1" == show && "$2" == --property=FragmentPath ]]; then
+        [[ ! -f "${PADM_DOCKER_SYSTEMD_DIR}/${!#}" ]] ||
+            printf '%s\n' "${FRAGMENT_OVERRIDE:-${PADM_DOCKER_SYSTEMD_DIR}/${!#}}"
+        return 0
+    fi
     if [[ "${MODE}" == schedule-fail && ( "$1" == enable || "$1" == disable ) &&
         ! -e "${TEST_ROOT}/schedule-failed" ]]; then
         : >"${TEST_ROOT}/schedule-failed"
@@ -275,9 +287,15 @@ for BACKEND in systemd cron; do
             fail 'DNS 登记不再兼容旧 schema 1'
     done
     if [[ "${BACKEND}" == systemd ]]; then
-        [[ "$(find "${PADM_DOCKER_SYSTEMD_DIR}" -name '*.timer' | wc -l)" == 1 ]] || fail '安装了多个续期 timer'
+        [[ "$(find "${PADM_DOCKER_SYSTEMD_DIR}" -name '*.timer' | wc -l)" == 1 ]] &&
+            grep -qxF 'OnCalendar=*-*-* 03,09,15,21:17:00' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" &&
+            grep -qxF 'Persistent=true' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" &&
+            grep -qxF 'RandomizedDelaySec=300' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" ||
+            fail 'systemd 续期调度次数或持久触发参数错误'
     else
-        [[ "$(grep -c 'padm-docker.*renew' "${TEST_ROOT}/crontab")" == 1 ]] || fail '安装了多个续期 cron'
+        [[ "$(grep -c 'padm-docker.*renew' "${TEST_ROOT}/crontab")" == 1 ]] &&
+            grep -qF '17 3,9,15,21 * * * PADM_DOCKER_INSTALL_DIR=' "${TEST_ROOT}/crontab" ||
+            fail 'cron 续期调度次数或频率错误'
     fi
     runControl 0 acme schedule status
     grep -q 'a.example.com' "${TEST_ROOT}/control.log" || fail '状态没有启用域名'
@@ -289,6 +307,43 @@ for BACKEND in systemd cron; do
     if dockerRenewalEnabled "$(registry)"; then fail '全部禁用后仍显示启用'; fi
     [[ ! -e "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" &&
         "$(grep -c 'padm-docker.*renew' "${TEST_ROOT}/crontab" || true)" == 0 ]] || fail '全部停用后仍残留续期任务'
+    # 全部停用和登记缺失时，升级、回滚仍要在切换前识别无法移除的残留调度。
+    dockerRenewalScheduleApply install 1
+    before=$(registryAndJobs)
+    dockerRenewalBundleCheck "${PROJECT_ROOT}" && [[ "$(registryAndJobs)" == "${before}" ]] ||
+        fail '预检删除了可识别的旧续期任务'
+    if [[ "${BACKEND}" == systemd ]]; then
+        mkdir "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer.d"
+    else
+        printf '1 2 * * * external # padm-docker TLS 自动续期 root=/outside\n' >>"${TEST_ROOT}/crontab"
+    fi
+    reject dockerRenewalBundleCheck "${PROJECT_ROOT}"
+    mv -- "$(registry)" "${TEST_ROOT}/${BACKEND}-disabled"
+    reject dockerRenewalBundleCheck "${PROJECT_ROOT}"
+    reject dockerRenewalScheduleRemove check
+done
+
+mkdir -p "${TEST_ROOT}/daily-bundle/docker/lib"
+printf "calendar='*-*-* 03:17:00'\n" >"${TEST_ROOT}/daily-bundle/docker/lib/schedule.sh"
+oldScheduleVersion=$(dockerRenewalScheduleBundleVersion "${TEST_ROOT}/daily-bundle")
+newScheduleVersion=$(dockerRenewalScheduleBundleVersion "${PROJECT_ROOT}")
+[[ "${oldScheduleVersion}:${newScheduleVersion}" == 1:2 ]] || fail '没有识别目标 bundle 的续期模板版本'
+for BACKEND in systemd cron; do
+    newState "${BACKEND}-cadence-migration"
+    enableDomain a.example.com
+    newSchedule=$(registryAndJobs)
+    dockerRenewalScheduleInstall "${oldScheduleVersion}" || fail '不能重装旧版可识别的每日任务'
+    if [[ "${BACKEND}" == systemd ]]; then
+        timer="${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer"
+        grep -qxF 'OnCalendar=*-*-* 03:17:00' "${timer}" &&
+            grep -qxF 'Description=Renew padm Docker TLS daily' "${timer}" || fail '未恢复旧 systemd 模板'
+    else
+        oldCron="17 3 * * * PADM_DOCKER_INSTALL_DIR=${PADM_DOCKER_INSTALL_DIR} $(command -v bash) ${PADM_DOCKER_BIN_DIR:-/usr/local/bin}/padm-docker acme auto-renew # padm-docker TLS 自动续期 root=${PADM_DOCKER_INSTALL_DIR}"
+        [[ "$(grep -c 'acme auto-renew' "${TEST_ROOT}/crontab")" == 1 ]] &&
+            grep -qxF "${oldCron}" "${TEST_ROOT}/crontab" || fail '未恢复旧版能识别的完整 cron 行'
+    fi
+    dockerRenewalScheduleInstall "${newScheduleVersion}" || fail '旧每日任务不能升级到六小时'
+    [[ "$(registryAndJobs)" == "${newSchedule}" ]] || fail '迁移改变了六小时模板、其他任务或原登记'
 done
 
 for BACKEND in systemd cron; do
@@ -336,15 +391,21 @@ for BACKEND in systemd cron; do
 done
 
 BACKEND=systemd
-for CONFLICT in root exec loaded-path; do
+for CONFLICT in root exec loaded-path calendar extra-command drop-in loaded-drop-in stale-service stale-timer; do
     newState "systemd-ownership-${CONFLICT}"
     enableDomain a.example.com
     case "${CONFLICT}" in
     root) sed -i 's|^# padm-docker root=.*|# padm-docker root=/outside|' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.service" ;;
     exec) sed -i 's|^ExecStart=.*|ExecStart=/outside/padm-docker acme auto-renew|' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.service" ;;
     loaded-path) FRAGMENT_OVERRIDE=/outside/padm-docker-renewal.service ;;
+    calendar) sed -i 's/^OnCalendar=.*/OnCalendar=hourly/' "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer" ;;
+    extra-command) printf 'ExecStartPost=/bin/true\n' >>"${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.service" ;;
+    drop-in) mkdir "${PADM_DOCKER_SYSTEMD_DIR}/padm-docker-renewal.timer.d" ;;
+    loaded-drop-in) MODE=loaded-drop-in ;;
+    stale-*) MODE="stale-padm-docker-renewal.${CONFLICT#stale-}" ;;
     esac
     before=$(registryAndJobs)
+    reject dockerRenewalBundleCheck "${PROJECT_ROOT}"
     runControl failure acme schedule enable --domain b.example.com --email admin@example.com --dns dns_test --credentials "${CREDENTIALS}"
     [[ "$(registryAndJobs)" == "${before}" ]] || fail "${CONFLICT}: 修改了外部 unit 或原续期登记"
 done

@@ -500,7 +500,7 @@ dockerSetupStageCertificate() {
         fi
         if [[ ! -f "${candidate}/acme/${domain}/${domain}.conf" ]]; then
             keyArgs=(--ecc)
-            issueKeyArgs=(--keylength ec-256)
+            issueKeyArgs=(--keylength ec-384)
         fi
         if dockerAcmeRun "${opsImage}" "${credentials}" "${candidate}/acme" "${candidate}/tls" \
             --issue "${challengeArgs[@]}" "${issueKeyArgs[@]}" -d "${domain}" --accountemail "${email}" >/dev/null 2>&1; then

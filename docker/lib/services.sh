@@ -7808,7 +7808,8 @@ dockerEnsureRuntimeDataPermissions() {
 dockerRestoreConfiguration() {
     local root backup=${DOCKER_CONFIG_BACKUP:-} relative core bundleTarget= savedTraffic currentTraffic restoredTraffic includeStatic=0
     local alpnListener=${DOCKER_CONFIG_RESTORE_ALPN_LISTENER:-} alpnTemporary= ipv6Cleanup=0
-    local legacyCompose=0 expectedCompose= parent bundlePath= mode=${1:-} profile profiles
+    local legacyCompose=0 expectedCompose= parent bundlePath= mode=${1:-} profile profiles tunTargetLayout=
+    local renewalScheduleVersion=${PADM_DOCKER_RENEWAL_SCHEDULE_VERSION}
     local DOCKER_WIREGUARD_INPUT=
     local -a restorePaths=() restoreParents=() backupCompose=()
     if [[ "${DOCKER_CONFIG_SWITCHED:-0}" == client ]]; then
@@ -7839,6 +7840,7 @@ dockerRestoreConfiguration() {
         [[ -f "${backup}/bundle.target" && ! -L "${backup}/bundle.target" && -O "${backup}/bundle.target" ]] || return 1
         bundleTarget=$(<"${backup}/bundle.target")
         bundlePath=$(dockerBundlePathForTarget "${bundleTarget}") || return 1
+        renewalScheduleVersion=$(dockerRenewalScheduleBundleVersion "${bundlePath}") || return 1
     fi
     # 已配置快照须先验证完整输入，损坏恢复点不能先停止现有服务。
     if [[ "${mode}" == monitor-recovery || -e "${backup}/deployment.json" || -L "${backup}/deployment.json" ]] ||
@@ -8061,7 +8063,7 @@ dockerRestoreConfiguration() {
     fi
     # 中继恢复可能只停止部分服务；关闭 IPv6 后再清理已无容器的受管网络。
     [[ "${ipv6Cleanup}" != 1 ]] || dockerIPv6NetworkManage cleanup || return 1
-    dockerRenewalScheduleInstall && dockerGeoScheduleInstall &&
+    dockerRenewalScheduleInstall "${renewalScheduleVersion}" && dockerGeoScheduleInstall &&
         dockerControlLogScheduleInstall && dockerControlSyncScheduleInstall || return 1
     DOCKER_CONFIG_SWITCHED=0
     DOCKER_CONFIG_STREAM_TRANSITION=0
@@ -9948,7 +9950,7 @@ dockerAcmeApply() {
     fi
     if [[ "${action}" == issue && ! -f "${root}/data/acme/${domain}/${domain}.conf" ]]; then
         keyArgs=(--ecc)
-        issueKeyArgs=(--keylength ec-256)
+        issueKeyArgs=(--keylength ec-384)
     fi
     dockerCreateTlsCandidate || return "${PADM_DOCKER_RC_STATE}"
     candidate=${DOCKER_TLS_CANDIDATE}
