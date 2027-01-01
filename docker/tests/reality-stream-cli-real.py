@@ -17,7 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 DOMAIN = "site.padm.test"
-HOST_DOMAIN = "host.site.padm.test"
+# 覆盖受管 SNI 的 253 字节上限，避免测试结果取决于宿主缓存行大小。
+HOST_DOMAIN = ".".join(("host", "a" * 63, "b" * 63, "c" * 63, "d" * 56))
 TARGET = "reality.target.test"
 GATEWAY = "172.31.0.1"
 ORIGIN = "192.0.0.33"
@@ -370,7 +371,7 @@ os.execv(real, [real, *args])
 '''
 
 
-SITE = r'''
+SITE = rf'''
 import http.server
 import ssl
 import threading
@@ -385,7 +386,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 def sni(sock, name, context):
-    if name not in ("site.padm.test", "host.site.padm.test", "reality.target.test"):
+    if name not in ("{DOMAIN}", "{HOST_DOMAIN}", "{TARGET}"):
         return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
     sock.padm_sni = name
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

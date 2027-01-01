@@ -1715,13 +1715,13 @@ dockerEditBaselineValidate() {
             done
         else
             if [[ "${directory}" == config/nginx && -n "${nginxRepairListener}" ]]; then
-                # 私有基线只接纳顶层正文差异，其余 Nginx 文件仍须逐一精确一致。
+                # 仅忽略被修复的顶层正文，其余文件仍须符合已知生成结果。
                 if [[ -f "${root}/${directory}/default.conf" ]]; then
                     cp -- "${root}/${directory}/default.conf" "${baseline}/${directory}/default.conf" || return 1
                 else
                     rm -f -- "${baseline}/${directory}/default.conf" || return 1
                 fi
-                diff -qr -- "${baseline}/${directory}" "${root}/${directory}" >/dev/null 2>&1
+                dockerNginxDirectoryMatches "${specFile}" "${baseline}/${directory}" "${root}/${directory}"
             elif [[ "${directory}" == config/nginx ]]; then
                 dockerNginxDirectoryMatches "${specFile}" "${baseline}/${directory}" "${root}/${directory}"
             elif [[ "${directory}" == data/subscription ]] &&
@@ -3684,13 +3684,22 @@ dockerNginxDirectoryMatches() {
     local specFile=$1 expected=$2 actual=$3
     diff -qr -- "${expected}" "${actual}" >/dev/null 2>&1 && return 0
     # 只在私有校验草稿复用已精确核验的旧正文，其余文件仍逐一比较。
-    dockerNginxConfigMatches "${specFile}" "${actual}/default.conf" &&
-        cp -- "${actual}/default.conf" "${expected}/default.conf" &&
-        diff -qr -- "${expected}" "${actual}" >/dev/null 2>&1
+    if [[ -f "${expected}/default.conf" ]] &&
+        ! cmp -s -- "${actual}/default.conf" "${expected}/default.conf"; then
+        dockerNginxConfigMatches "${specFile}" "${actual}/default.conf" &&
+            cp -- "${actual}/default.conf" "${expected}/default.conf" || return 1
+    fi
+    if [[ -f "${expected}/stream/reality.conf" ]] &&
+        ! cmp -s -- "${actual}/stream/reality.conf" "${expected}/stream/reality.conf"; then
+        dockerRealityStreamConfigMatches "${specFile}" "${actual}/stream/reality.conf" &&
+            cp -- "${actual}/stream/reality.conf" "${expected}/stream/reality.conf" || return 1
+    fi
+    diff -qr -- "${expected}" "${actual}" >/dev/null 2>&1
 }
 
 dockerGenerateRealityStreamConfig() {
-    local specFile=$1 target=$2 domains address tlsPort realityPort domain backend=xray listenPort=15443 families
+    local specFile=$1 target=$2 mode=${3:-current}
+    local domains address tlsPort realityPort domain backend=xray listenPort=15443 families
     jq -e '.reality_stream != null' "${specFile}" >/dev/null || return 0
     IFS=$'\t' read -r domains address tlsPort realityPort < <(jq -er '
       .reality_stream as $split |
@@ -3706,8 +3715,12 @@ dockerGenerateRealityStreamConfig() {
         backend=127.0.0.1 realityPort=15443 listenPort=443
     fi
     mkdir -p -- "$(dirname -- "${target}")" || return 1
-    cat >"${target}" <<EOF
-stream {
+    printf 'stream {\n' >"${target}" || return 1
+    # 给最长 253 字节的 SNI 及哈希项开销预留空间，避免依赖宿主缓存行大小。
+    if [[ "${mode}" != legacy ]]; then
+        printf '    map_hash_bucket_size 512;\n' >>"${target}" || return 1
+    fi
+    cat >>"${target}" <<EOF
     upstream padm_website {
         server ${address}:${tlsPort};
     }
@@ -3744,6 +3757,13 @@ EOF
     }
 }
 EOF
+}
+
+dockerRealityStreamConfigMatches() {
+    local specFile=$1 actual=$2
+    [[ -s "${actual}" ]] &&
+        { cmp -s -- "${actual}" <(dockerGenerateRealityStreamConfig "${specFile}" /dev/stdout) ||
+            cmp -s -- "${actual}" <(dockerGenerateRealityStreamConfig "${specFile}" /dev/stdout legacy); }
 }
 
 dockerGenerateRealityStreamMain() {
@@ -9287,8 +9307,7 @@ dockerTlsConsumers() {
             [[ -z "${unsafe}" ]] &&
             cmp -s -- "${root}/config/nginx/stream/host-main" \
                 <(dockerGenerateRealityStreamMain "${specFile}" /dev/stdout) &&
-            cmp -s -- "${root}/config/nginx/stream/reality.conf" \
-                <(dockerGenerateRealityStreamConfig "${specFile}" /dev/stdout) &&
+            dockerRealityStreamConfigMatches "${specFile}" "${root}/config/nginx/stream/reality.conf" &&
             jq -e --slurpfile expected <(dockerGenerateCompose "${specFile}" /dev/stdout "${root}") '
               def stream: .services["nginx-stream"] | .labels |= del(."io.padm.release");
               stream == ($expected[0] | stream) and
@@ -9319,8 +9338,7 @@ dockerTlsConsumers() {
             unsafe=$(find "${root}/config/nginx" -name '*.conf' ! -name default.conf \
                 ! -path "${root}/config/nginx/stream/reality.conf" -print -quit) &&
             [[ -z "${unsafe}" ]] &&
-                cmp -s -- "${root}/config/nginx/stream/reality.conf" \
-                    <(dockerGenerateRealityStreamConfig "${specFile}" /dev/stdout) &&
+                dockerRealityStreamConfigMatches "${specFile}" "${root}/config/nginx/stream/reality.conf" &&
                 dockerNginxConfigMatches "${specFile}" "${root}/config/nginx/default.conf" &&
                 jq -e --slurpfile expected <(dockerGenerateCompose "${specFile}" /dev/stdout "${root}") '
                   (.services.nginx.volumes | sort_by(.target)) ==

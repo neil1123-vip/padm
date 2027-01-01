@@ -746,6 +746,15 @@ dockerRealityStreamContractChecks() {
     done
     runRead 0 stream-host-no-tls-consumer dockerTlsConsumers site.example.com
     [[ "$(<"${STDOUT}")" == '[]' ]] || fail '宿主网站被误识别为容器证书消费者'
+    cp -- "${streamFile}" "${TEST_ROOT}/stream-bucket.saved"
+    grep -Fxq '    map_hash_bucket_size 512;' "${streamFile}" ||
+        fail 'bridge 分流未生成显式桶大小'
+    sed '/^    map_hash_bucket_size 512;$/d' "${TEST_ROOT}/stream-bucket.saved" >"${streamFile}"
+    runRead 0 stream-host-legacy-tls-consumer dockerTlsConsumers site.example.com
+    sed 's/map_hash_bucket_size 512;/map_hash_bucket_size 64;/' \
+        "${TEST_ROOT}/stream-bucket.saved" >"${streamFile}"
+    runRead 1 stream-host-bucket-drift dockerTlsConsumers site.example.com
+    cp -- "${TEST_ROOT}/stream-bucket.saved" "${streamFile}"
     cp "${PADM_DOCKER_INSTALL_DIR}/compose.json" "${TEST_ROOT}/stream-host-compose.saved"
     for mutation in '.services.nginx.extra_hosts = []' '.services.nginx.network_mode = "host"'; do
         jq "${mutation}" "${TEST_ROOT}/stream-host-compose.saved" \
@@ -976,6 +985,25 @@ dockerRealityStreamContractChecks() {
         fail '回环 stream 改写了其它协议、受管 Nginx 或订阅 bridge 网络'
     runRead 0 stream-loopback-managed-tls dockerTlsConsumers ws.example.com
     [[ "$(<"${STDOUT}")" == '["nginx"]' ]] || fail '回环混合部署误改受管网站 TLS 消费者'
+    streamFile="${PADM_DOCKER_INSTALL_DIR}/config/nginx/stream/reality.conf"
+    cp -- "${streamFile}" "${TEST_ROOT}/stream-bucket.saved"
+    cp -a -- "${PADM_DOCKER_INSTALL_DIR}/config/nginx" "${TEST_ROOT}/nginx-legacy-stream"
+    grep -Fxq '    map_hash_bucket_size 512;' "${streamFile}" ||
+        fail 'host 分流未生成显式桶大小'
+    sed '/^    map_hash_bucket_size 512;$/d' "${TEST_ROOT}/stream-bucket.saved" >"${streamFile}"
+    runRead 0 stream-loopback-legacy-tls dockerTlsConsumers ws.example.com
+    dockerNginxDirectoryMatches "${loopback}" "${TEST_ROOT}/nginx-legacy-stream" \
+        "${PADM_DOCKER_INSTALL_DIR}/config/nginx" || fail '配置基线拒绝已知旧 stream 配置'
+    mv -- "${PADM_DOCKER_INSTALL_DIR}/config/nginx/default.conf" "${TEST_ROOT}/legacy-stream-site.saved"
+    runRead 0 stream-loopback-legacy-nginx-repair streamEditContractRead "${capture}" \
+        --protocol-rebuild vless-ws --repair-nginx --preview
+    sed 's/map_hash_bucket_size 512;/map_hash_bucket_size 64;/' \
+        "${TEST_ROOT}/stream-bucket.saved" >"${streamFile}"
+    runRead 15 stream-loopback-nginx-repair-drift streamEditContractRead "${capture}" \
+        --protocol-rebuild vless-ws --repair-nginx --preview
+    mv -- "${TEST_ROOT}/legacy-stream-site.saved" "${PADM_DOCKER_INSTALL_DIR}/config/nginx/default.conf"
+    runRead 1 stream-loopback-bucket-drift dockerTlsConsumers ws.example.com
+    cp -- "${TEST_ROOT}/stream-bucket.saved" "${streamFile}"
     cp "${PADM_DOCKER_INSTALL_DIR}/config/nginx/stream/host-main" "${TEST_ROOT}/stream-loop-main.saved"
     printf '\nhttp { server { listen 8080; } }\n' >>"${PADM_DOCKER_INSTALL_DIR}/config/nginx/stream/host-main"
     runRead 1 stream-loopback-tls-main-drift dockerTlsConsumers ws.example.com
