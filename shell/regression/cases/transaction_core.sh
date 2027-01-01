@@ -2024,6 +2024,7 @@ runCoreUpgradePendingStartRollbackRegression() (
         local socksConfig="${PADM_XRAY_CONF_DIR}/socks5_outbound.json"
         local legacy='{"outbounds":[{"protocol":"socks","tag":"socks5_outbound","settings":{"servers":[{"address":"127.0.0.1","port":1080,"users":[{"user":"user","pass":"pass"}]}]}}]}'
         local outcome running=true stopped=0 retainedBackups=0 edited=${legacy/1080/1081}
+        local displaced REGRESSION_ERROR_CARD_LOG signalStatus actualStatus expectedSocks signalServiceLog started captures
         eval "$(declare -f commitStagedCoreInstallFile | sed '1s/^commitStagedCoreInstallFile/xraySocksCommitInstallFile/')"
         commitStagedCoreInstallFile() {
             xraySocksCommitInstallFile "$@" || return 1
@@ -2033,8 +2034,41 @@ runCoreUpgradePendingStartRollbackRegression() (
             fi
         }
         mv() {
-            command mv "$@" || return 1
-            if [[ "$1" == -fT && "${3:-}" == "${socksConfig%/*}/.${socksConfig##*/}.install."* && "${!#}" == "${socksConfig}" ]]; then
+            # 在最后一次活跃分片核对之后、真正移存之前模拟编辑器替换。
+            if [[ "$1" == -fT && "${3:-}" == "${socksConfig}" &&
+                "${!#}" == "${socksConfig%/*}/.${socksConfig##*/}.displaced."* ]]; then
+                captures=$((captures + 1))
+                if [[ "${outcome}" == changed-at-publish || ( "${outcome}" == interrupted-mv-* && "${stopped}" == 1 ) ||
+                    ( "${outcome}" == changed-at-restore && "${stopped}" == 2 ) ]]; then
+                    command mv -fT -- "${candidateDir}/late-edit" "${socksConfig}" || return 1
+                fi
+                if [[ "${outcome}" == interrupted-mv-* && "${stopped}" == 1 ]]; then
+                    command mv "$@" || return 1
+                    kill -s "${outcome##*-}" "${BASHPID}"
+                    [[ "${outcome}" != *-TERM ]]
+                    return
+                fi
+            fi
+            command mv "$@"
+        }
+        ln() {
+            local installPath="${socksConfig%/*}/.${socksConfig##*/}.install."
+            local restorePath="${socksConfig%/*}/.${socksConfig##*/}.restore."
+            if [[ "$1" == -fT && "${3:-}" == "${installPath}"* && "${outcome}" == no-hardlink ]]; then
+                return 1
+            fi
+            if [[ "$1" == -T && "${!#}" == "${socksConfig}" ]] &&
+                { [[ "${3:-}" == "${installPath}"* && "${outcome}" == changed-after-publish-capture ]] ||
+                    [[ "${3:-}" == "${restorePath}"* && "${outcome}" == changed-after-restore-capture ]]; }; then
+                # 移存后新的编辑已占用正式路径，必须保留两份分片。
+                (umask 027; printf '%s\n' "${edited}" >"${socksConfig}") || return 1
+            fi
+            command ln "$@" || return 1
+            if [[ "$1" == -T && "${3:-}" == "${installPath}"* && "${!#}" == "${socksConfig}" ]]; then
+                if [[ "${outcome}" == interrupted-ln-* ]]; then
+                    kill -s "${outcome##*-}" "${BASHPID}"
+                    return
+                fi
                 [[ "${outcome}" != socks-publish-failure ]]
             fi
         }
@@ -2047,6 +2081,7 @@ runCoreUpgradePendingStartRollbackRegression() (
         xrayConfigInstalled() { return 0; }
         xrayRunning() { [[ "${running}" == true ]]; }
         handleXray() {
+            [[ "${outcome}" != interrupted-* ]] || printf '%s\n' "$1" >>"${signalServiceLog}"
             case "$1" in
             stop)
                 running=false
@@ -2056,13 +2091,15 @@ runCoreUpgradePendingStartRollbackRegression() (
                 fi
                 ;;
             start)
+                started=$((started + 1))
                 if [[ "$(coreXrayCurrentVersion)" == v26.12.31 ]]; then
                     jq -e '.outbounds[0].settings.user == "user"' "${socksConfig}" >/dev/null || return 1
                     if [[ "${outcome}" == changed-after-publish ]]; then
                         printf '%s\n' "${edited}" >"${socksConfig}"
                     fi
                     [[ "${outcome}" == success ]] || return 1
-                elif [[ "${outcome}" == changed-at-stop || "${outcome}" == changed-at-binary-* ]]; then
+                elif [[ "${outcome}" == changed-at-stop || "${outcome}" == changed-at-binary-* ||
+                    "${outcome}" == changed-at-publish || "${outcome}" == interrupted-mv-* ]]; then
                     [[ "$(<"${socksConfig}")" == "${edited}" ]] || return 1
                 else
                     [[ "$(<"${socksConfig}")" == "${legacy}" ]] || return 1
@@ -2073,17 +2110,24 @@ runCoreUpgradePendingStartRollbackRegression() (
         }
         mkdir -p "${PADM_XRAY_CONF_DIR}" "${PADM_XRAY_BINARY%/*}"
         for outcome in changed-at-validation changed-at-stop changed-at-binary-success changed-at-binary-failure \
-            socks-publish-failure failure success changed-after-publish changed-during-restore; do
+            changed-at-publish no-hardlink socks-publish-failure failure success \
+            interrupted-mv-INT interrupted-mv-TERM interrupted-ln-INT interrupted-ln-TERM \
+            changed-after-publish changed-during-restore changed-at-restore \
+            changed-after-publish-capture changed-after-restore-capture; do
             printf '#!/usr/bin/env bash\nprintf "Xray 25.9.11\\n"\n' >"${PADM_XRAY_BINARY}"
             chmod 0755 "${PADM_XRAY_BINARY}"
             printf '%s\n' "${legacy}" >"${socksConfig}"
             chmod 0640 "${socksConfig}"
-            stopped=0
+            running=true stopped=0 started=0 captures=0
             candidateDir="${caseRoot}/${outcome}"
             mkdir -p "${candidateDir}"
-            if [[ "${outcome}" == changed-at-* ]]; then
-                local editPhase=${outcome#changed-at-}
-                local editFile="${candidateDir}/${editPhase%%-*}-edit"
+            REGRESSION_ERROR_CARD_LOG="${caseRoot}/${outcome}.errors"
+            local editFile=
+            case "${outcome}" in
+                changed-at-publish | changed-at-restore | interrupted-mv-*) editFile="${candidateDir}/late-edit" ;;
+                changed-at-*) local editPhase=${outcome#changed-at-}; editFile="${candidateDir}/${editPhase%%-*}-edit" ;;
+            esac
+            if [[ -n "${editFile}" ]]; then
                 printf '%s\n' "${edited}" >"${editFile}"
                 chmod 0640 "${editFile}"
             fi
@@ -2101,7 +2145,7 @@ fi
 BASH
             chmod 0755 "${candidateDir}/xray"
             case "${outcome}" in
-            changed-at-validation | changed-at-stop | changed-at-binary-*)
+            changed-at-validation | changed-at-stop | changed-at-binary-* | changed-at-publish)
                 regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
                 [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${edited}" ]] || return 1
                 if [[ "${outcome}" == changed-at-validation ]]; then
@@ -2112,26 +2156,56 @@ BASH
                     [[ "${stopped}" == 2 ]] || return 1
                 fi
                 ;;
-            failure | socks-publish-failure)
+            failure | socks-publish-failure | no-hardlink)
                 regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
                 [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${legacy}" ]] || return 1
+                [[ "${outcome}" != no-hardlink || "${captures}" == 0 ]] || return 1
                 ;;
             success)
                 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
                 [[ "$(coreXrayCurrentVersion)" == v26.12.31 ]] || return 1
                 ;;
-            changed-after-publish | changed-during-restore)
+            interrupted-*)
+                signalStatus=130 actualStatus=0 expectedSocks=${legacy}
+                [[ "${outcome}" != *-TERM ]] || signalStatus=143
+                [[ "${outcome}" != interrupted-mv-* ]] || expectedSocks=${edited}
+                signalServiceLog="${caseRoot}/${outcome}.service"
+                (
+                    local PADM_CLEANUP_TRAP_INSTALLED='' PADM_CLEANUP_PATHS=()
+                    local PADM_EXIT_ROLLBACK_OWNER='' PADM_EXIT_ROLLBACKS=()
+                    padmRegisterCleanupPath "${candidateDir}"
+                    installDownloadedXrayBinary v26.12.31 "${candidateDir}"
+                ) || actualStatus=$?
+                [[ "${actualStatus}" == "${signalStatus}" ]] || return 1
+                [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${expectedSocks}" &&
+                    "$(<"${signalServiceLog}")" == $'stop\nstop\nstart' && ! -e "${candidateDir}" ]] || return 1
+                ;;
+            changed-after-publish | changed-during-restore | changed-at-restore | changed-after-*-capture)
                 regressionExpectStatus 1 installDownloadedXrayBinary v26.12.31 "${candidateDir}" || return 1
                 [[ "$(coreXrayCurrentVersion)" == v25.9.11 && "$(<"${socksConfig}")" == "${edited}" &&
                     "${running}" == false && "$(stat -c %a "${socksConfig}")" == 640 ]] || return 1
+                if [[ "${outcome}" == changed-after-publish-capture ]]; then
+                    [[ "${started}" == 0 ]] || return 1
+                else
+                    [[ "${started}" == 1 ]] || return 1
+                fi
                 retainedBackups=$((retainedBackups + 1))
                 [[ "$(compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.bak.*" | wc -l)" -eq "${retainedBackups}" ]] || return 1
                 ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.restore.*" >/dev/null || return 1
+                if [[ "${outcome}" == changed-after-*-capture ]]; then
+                    displaced=$(compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.displaced.*") || return 1
+                    jq -e '.outbounds[0].settings | (.servers[0].port // .port) == 1080' "${displaced}" >/dev/null || return 1
+                    grep -Fq "${displaced}" "${REGRESSION_ERROR_CARD_LOG}" || return 1
+                    command mv -- "${displaced}" "${caseRoot}/${outcome}.displaced" || return 1
+                else
+                    ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.displaced.*" >/dev/null || return 1
+                fi
                 continue
                 ;;
             esac
             [[ "${running}" == true && "$(stat -c %a "${socksConfig}")" == 640 ]] || return 1
             ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.bak.*" >/dev/null || return 1
+            ! compgen -G "${PADM_XRAY_CONF_DIR}/.socks5_outbound.json.displaced.*" >/dev/null || return 1
         done
     ) || return 1
     (

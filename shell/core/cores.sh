@@ -1809,6 +1809,66 @@ xraySocksConfigState() {
     fi
 }
 
+xrayReplaceSocksConfig() {
+    local staged=$1 target=$2 expected=$3 publishing=${4:-false}
+    local displaced signal='' intTrap termTrap status=1 captured=false installed=false keep=false
+    padmCreateTempFileForTarget displaced "${target}" displaced || return 1
+    # 先验证同目录允许硬链接，失败时正式分片尚未移动。
+    if ! ln -fT -- "${staged}" "${displaced}"; then
+        padmRemoveCleanupPath "${displaced}"
+        return 1
+    fi
+
+    if [[ "${publishing}" == true ]]; then
+        # 等分片就位和事务状态明确后，再让退出回滚接手。
+        intTrap=$(trap -p INT)
+        termTrap=$(trap -p TERM)
+        trap 'signal=INT' INT
+        trap 'signal=TERM' TERM
+    fi
+    if [[ "$(xraySocksConfigState "${target}")" != "${expected}" ]]; then
+        status=2
+    elif mv -fT -- "${target}" "${displaced}"; then
+        captured=true
+        # 移存后核对实际取走的分片，再用硬链接发布，避免覆盖新到达的编辑。
+        if [[ "$(xraySocksConfigState "${displaced}")" != "${expected}" ]]; then
+            status=2
+        elif [[ -z "${signal}" ]] && ln -T -- "${staged}" "${target}"; then
+            status=0
+            installed=true
+        elif [[ ! -L "${target}" && "${target}" -ef "${staged}" ]]; then
+            # 命令可能在链接成功后被中断，仍须回滚已发布的分片。
+            installed=true
+        fi
+    elif [[ -L "${displaced}" || ( -e "${displaced}" && ! "${displaced}" -ef "${staged}" ) ]]; then
+        captured=true
+    elif [[ "$(xraySocksConfigState "${target}")" != "${expected}" ]]; then
+        status=2
+    fi
+    if [[ "${installed}" == true ]]; then
+        [[ "${publishing}" != true ]] || PADM_CORE_BINARY_INSTALL[socksPublished]=true
+        if [[ "$(xraySocksConfigState "${displaced}")" != "${expected}" ]]; then
+            keep=true
+        fi
+    elif [[ "${captured}" == true ]] && ! ln -T -- "${displaced}" "${target}"; then
+        keep=true
+    fi
+    if [[ "${keep}" == true ]]; then
+        padmForgetCleanupPath "${displaced}"
+        errorCard "无法将 SOCKS 分片安全放回原路径，已保留移存分片: ${displaced}"
+        [[ "${publishing}" != true ]] || PADM_CORE_BINARY_INSTALL[socksConflict]=true
+        status=3
+    else
+        padmRemoveCleanupPath "${displaced}" || status=1
+    fi
+    if [[ "${publishing}" == true ]]; then
+        eval "${intTrap:-trap - INT}"
+        eval "${termTrap:-trap - TERM}"
+        [[ -z "${signal}" ]] || kill -s "${signal}" "${BASHPID}"
+    fi
+    return "${status}"
+}
+
 xrayCompatibilityAuditScanJsonFile() {
     local file=$1
     local statusFile=$2
@@ -2166,7 +2226,7 @@ restoreCoreOptionalFileBackup() {
 rollbackDownloadedCoreBinaryInstallOnExit() {
     [[ "${PADM_CORE_BINARY_INSTALL[active]:-false}" == true ]] || return 0
     PADM_CORE_BINARY_INSTALL[active]=false
-    local status=0 backup socksStage=${PADM_CORE_BINARY_INSTALL[socksStage]:-}
+    local status=0 backup
 
     # 未替换核心时只恢复配置和原运行态，不触碰运行中的旧文件。
     if [[ "${PADM_CORE_BINARY_INSTALL[prepared]:-true}" != true ]]; then
@@ -2179,8 +2239,7 @@ rollbackDownloadedCoreBinaryInstallOnExit() {
         fi
     elif runCoreServiceActionAllowFailure "${PADM_CORE_BINARY_INSTALL[action]}" stop; then
         # 新服务含待启动任务必须先停止，之后才允许恢复旧文件。
-        # 同目录重命名成功后暂存文件才会消失，包含重命名后命令中断的情况。
-        if [[ -n "${socksStage}" && ! -e "${socksStage}" && ! -L "${socksStage}" ]]; then
+        if [[ "${PADM_CORE_BINARY_INSTALL[socksPublished]:-false}" == true ]]; then
             local socksConfig=${PADM_CORE_BINARY_INSTALL[socksConfig]}
             local socksBackup=${PADM_CORE_BINARY_INSTALL[socksBackup]} socksRestore=
             if [[ ! -f "${socksBackup}" || -L "${socksBackup}" ]] ||
@@ -2188,14 +2247,13 @@ rollbackDownloadedCoreBinaryInstallOnExit() {
                 ! cp -p -- "${socksBackup}" "${socksRestore}" ||
                 ! chmod "${PADM_CORE_BINARY_INSTALL[socksMode]}" "${socksRestore}"; then
                 status=1
-            elif [[ "$(xraySocksConfigState "${socksConfig}")" != "${PADM_CORE_BINARY_INSTALL[socksStageState]}" ]]; then
-                errorCard "SOCKS 配置在替换后发生变化，已保留现场分片和备份"
-                status=1
-            elif ! mv -fT -- "${socksRestore}" "${socksConfig}"; then
+            elif ! xrayReplaceSocksConfig "${socksRestore}" "${socksConfig}" "${PADM_CORE_BINARY_INSTALL[socksStageState]}"; then
+                errorCard "无法安全恢复 SOCKS 分片，已保留现场和备份"
                 status=1
             fi
             [[ -z "${socksRestore}" ]] || padmRemoveCleanupPath "${socksRestore}" || status=1
         fi
+        [[ "${PADM_CORE_BINARY_INSTALL[socksConflict]:-false}" != true ]] || status=1
         if [[ -n "${PADM_CORE_BINARY_INSTALL[migrationBackup]:-}" ]]; then
             if ! checkLogBackupRestore "${PADM_CORE_BINARY_INSTALL[migrationBackup]}"; then
                 status=1
@@ -2362,12 +2420,14 @@ installDownloadedXrayBinary() {
         commitError="SOCKS 配置在替换核心期间发生变化，请重试"
     elif [[ -n "${socksStage}" ]]; then
         PADM_CORE_BINARY_INSTALL[socksStageState]=${socksStageState}
-        PADM_CORE_BINARY_INSTALL[socksStage]=${socksStage}
-        if mv -fT -- "${socksStage}" "${socksConfig}"; then
-            padmForgetCleanupPath "${socksStage}"
-        else
-            commitError="SOCKS 配置提交失败"
-        fi
+        rc=0
+        xrayReplaceSocksConfig "${socksStage}" "${socksConfig}" "${socksState}" true || rc=$?
+        case "${rc}" in
+            0) padmRemoveCleanupPath "${socksStage}" || commitError="SOCKS 暂存分片清理失败" ;;
+            2) commitError="SOCKS 配置在发布期间发生变化，已保留编辑，请重试" ;;
+            3) commitError="SOCKS 配置发布冲突，已保留分片和备份，请手动检查服务" ;;
+            *) commitError="SOCKS 配置提交失败" ;;
+        esac
     fi
     if [[ -n "${commitError}" ]]; then
         padmRunRollback rollbackDownloadedCoreBinaryInstallOnExit || true
