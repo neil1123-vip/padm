@@ -1,4 +1,59 @@
 #!/usr/bin/env bash
+# 普通回归和原生重启测试共用同一份受管 TUN 规格。
+tunFixtureSeed() {
+    local testRoot=$1 singImage=$2 netImage=$3 keepBase=${4:-false} root
+    root=$(dockerInstallRoot) || return 1
+    mkdir -p "${root}/config/sing-box" "${root}/data/sing-box" "${root}/data/net/transparent" || return 1
+    chmod 0750 "${root}/data/net/transparent" || return 1
+    jq -n --arg sing "${singImage}" --arg net "${netImage}" '
+  {schema_version:3,release:{version:"3.1.8",manifest_sha256:("a"*64),signature_identity:"fixture"},
+   core:{type:"sing-box",secondary_type:null,protocols:[{
+     id:1,core:"sing-box",listener_id:"entry-reality",server:"proxy.example.com",public_port:35441,
+     address_families:["ipv4"],name:"tun-test",uuid:"11111111-1111-4111-8111-111111111111",
+     reality:{server_name:"www.debian.org",target_host:"www.debian.org",target_port:443,
+       private_key:"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
+       public_key:"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",short_id:"1234"}}]},
+   tls:null,subscription:{enabled:false,token:"0123456789abcdef"},
+   images:(["xray","sing-box","nginx","ops","net"] | map({key:.,value:
+     ("ghcr.io/example/padm-"+.+":test@sha256:"+("a"*64))}) | from_entries |
+     .["sing-box"]=$sing | .net=$net),
+   host_integrations:[{type:"tun",profile:"net-transparent",firewall_rules:["sing-box-auto-redirect"],
+     devices:["/dev/net/tun"],schedules:[],settings:{interface:"padm-tun",address:"198.18.0.1/30"}}]}
+    ' >"${root}/config/spec.json" || return 1
+    dockerConfigureSpecValidate "${root}/config/spec.json" || return 1
+    dockerGenerateSingBoxConfig "${root}/config/spec.json" "${testRoot}/base.json" || return 1
+    if [[ "${keepBase}" == true ]]; then
+        cp -- "${testRoot}/base.json" "${root}/config/sing-box/users.base" || return 1
+    fi
+    dockerTrafficRender sing-box "${testRoot}/base.json" '{"schema_version":1,"accounts":{}}' \
+        >"${root}/config/sing-box/config.json" || return 1
+    dockerGenerateCompose "${root}/config/spec.json" "${root}/compose.json" "${root}" || return 1
+    dockerGenerateImagesEnv "${root}/config/spec.json" "${root}/images.env" "${root}" || return 1
+    dockerGenerateDeployment "${root}/config/spec.json" "${root}/deployment.json" || return 1
+    # 受管首配即使禁用订阅也会创建空目录，更新备份和回滚应保留该运行布局。
+    mkdir -p "${root}/data/subscription" || return 1
+    dockerEnsureRuntimeDataPermissions || return 1
+    dockerTunConfigurationCheck
+}
+
+tunFixtureNetImage() {
+    local project=$1 testRoot=$2 baseImage=$3 variant=$4 dir=$2/net-image digest
+    mkdir -p "${dir}" || return 1
+    cp -- "${project}/docker/images/net/"{entrypoint.sh,tun-resources.py} "${dir}/" || return 1
+    if [[ "${variant}" == legacy ]]; then
+        # 模拟不认识清理协议的旧镜像，只有挂载控制包的脚本才能完成两阶段清理。
+        sed -i '/^def main(argv):/a\    if argv and argv[0] in ("prepare-cleanup", "cleanup-target", "finish-cleanup"): usage()' \
+            "${dir}/tun-resources.py" || return 1
+    fi
+    printf 'FROM %s\nRUN mkdir -p /usr/local/lib/padm && chmod 0755 /usr/local/lib/padm\nCOPY --chmod=0755 entrypoint.sh /usr/local/bin/padm-entrypoint\nCOPY --chmod=0644 tun-resources.py /usr/local/lib/padm/tun-resources.py\n' \
+        "${baseImage}" >"${dir}/Dockerfile" || return 1
+    docker build --pull=false --network none --tag padm-tun-real-net:fixture \
+        "${dir}" >"${testRoot}/build.log" 2>&1 || return 1
+    digest=$(docker image inspect --format '{{.Descriptor.digest}}' padm-tun-real-net:fixture) || return 1
+    printf 'padm-tun-real-net:fixture@%s\n' "${digest}"
+}
+
+[[ "${BASH_SOURCE[0]}" == "$0" ]] || return 0
 set -Eeuo pipefail
 
 PROJECT_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
@@ -56,17 +111,7 @@ fail() { printf 'tun-real: %s\n' "$*" >&2; exit 1; }
     chmod 0600 /dev/net/tun
 }
 ip link set lo up
-mkdir -p "${TEST_ROOT}/net-image"
-cp -- "${PROJECT_ROOT}/docker/images/net/"{entrypoint.sh,tun-resources.py} "${TEST_ROOT}/net-image/"
-# 模拟不认识清理协议的旧镜像，只有挂载控制包的脚本才能完成两阶段清理。
-sed -i '/^def main(argv):/a\    if argv and argv[0] in ("prepare-cleanup", "cleanup-target", "finish-cleanup"): usage()' \
-    "${TEST_ROOT}/net-image/tun-resources.py"
-printf 'FROM %s\nRUN mkdir -p /usr/local/lib/padm && chmod 0755 /usr/local/lib/padm\nCOPY --chmod=0755 entrypoint.sh /usr/local/bin/padm-entrypoint\nCOPY --chmod=0644 tun-resources.py /usr/local/lib/padm/tun-resources.py\n' \
-    "${PADM_TEST_NET_IMAGE:?}" >"${TEST_ROOT}/net-image/Dockerfile"
-docker build --pull=false --network none --tag padm-tun-real-net:fixture \
-    "${TEST_ROOT}/net-image" >"${TEST_ROOT}/build.log" 2>&1
-netImage="padm-tun-real-net:fixture@$(docker image inspect \
-    --format '{{.Descriptor.digest}}' padm-tun-real-net:fixture)"
+netImage=$(tunFixtureNetImage "${PROJECT_ROOT}" "${TEST_ROOT}" "${PADM_TEST_NET_IMAGE:?}" legacy)
 singImage=$(jq -er '."sing-box".reference' /node-images.json)
 candidateImageId=$(jq -er '."sing-box".image_id' /node-images.json)
 [[ "$(docker image inspect --format '{{.Id}}' "${singImage}")" == "${candidateImageId}" ]] ||
@@ -117,43 +162,15 @@ dockerInstallBundle "${PROJECT_ROOT}" "$(printf '%040d' 1)"
 dockerInstallCli
 cron -f >"${TEST_ROOT}/cron.log" 2>&1 &
 cronPid=$!
-for attempt in {1..20}; do
+for _ in {1..20}; do
     if dockerTrafficScheduleCheck 2>/dev/null; then break; fi
     kill -0 "${cronPid}"
     sleep 0.1
 done
 dockerTrafficScheduleCheck
-mkdir -p "${root}/config/sing-box" "${root}/data/sing-box" "${root}/data/net/transparent"
-chmod 0750 "${root}/data/net/transparent"
-jq -n --arg sing "${stableImage:-${singImage}}" --arg net "${netImage}" '
-  {schema_version:3,release:{version:"3.1.8",manifest_sha256:("a"*64),signature_identity:"fixture"},
-   core:{type:"sing-box",secondary_type:null,protocols:[{
-     id:1,core:"sing-box",listener_id:"entry-reality",server:"proxy.example.com",public_port:35441,
-     address_families:["ipv4"],name:"tun-test",uuid:"11111111-1111-4111-8111-111111111111",
-     reality:{server_name:"www.debian.org",target_host:"www.debian.org",target_port:443,
-       private_key:"dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo",
-       public_key:"hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo",short_id:"1234"}}]},
-   tls:null,subscription:{enabled:false,token:"0123456789abcdef"},
-   images:(["xray","sing-box","nginx","ops","net"] | map({key:.,value:
-     ("ghcr.io/example/padm-"+.+":test@sha256:"+("a"*64))}) | from_entries |
-     .["sing-box"]=$sing | .net=$net),
-   host_integrations:[{type:"tun",profile:"net-transparent",firewall_rules:["sing-box-auto-redirect"],
-     devices:["/dev/net/tun"],schedules:[],settings:{interface:"padm-tun",address:"198.18.0.1/30"}}]}
-' >"${root}/config/spec.json"
-dockerConfigureSpecValidate "${root}/config/spec.json"
-dockerGenerateSingBoxConfig "${root}/config/spec.json" "${TEST_ROOT}/base.json"
-if [[ -n "${stableImage}" ]]; then
-    cp -- "${TEST_ROOT}/base.json" "${root}/config/sing-box/users.base"
-fi
-dockerTrafficRender sing-box "${TEST_ROOT}/base.json" '{"schema_version":1,"accounts":{}}' \
-    >"${root}/config/sing-box/config.json"
-dockerGenerateCompose "${root}/config/spec.json" "${root}/compose.json" "${root}"
-dockerGenerateImagesEnv "${root}/config/spec.json" "${root}/images.env" "${root}"
-dockerGenerateDeployment "${root}/config/spec.json" "${root}/deployment.json"
-# 受管首配即使禁用订阅也会创建空目录，更新备份和回滚应保留该运行布局。
-mkdir -p "${root}/data/subscription"
-dockerEnsureRuntimeDataPermissions
-dockerTunConfigurationCheck
+keepBase=false
+[[ -z "${stableImage}" ]] || keepBase=true
+tunFixtureSeed "${TEST_ROOT}" "${stableImage:-${singImage}}" "${netImage}" "${keepBase}"
 
 nft add table inet outside_tun
 nft add chain inet outside_tun keep
@@ -484,7 +501,7 @@ tunTransition() (
     ip netns exec padm-icmp-target python3 "${icmpProbe}" \
         serve "${TEST_ROOT}/icmp-ready" >"${TEST_ROOT}/icmp-target.log" 2>&1 &
     targetServer=$!
-    for attempt in {1..50}; do
+    for _ in {1..50}; do
         [[ ! -f "${TEST_ROOT}/icmp-ready" ]] || break
         kill -0 "${targetServer}"
         sleep 0.1

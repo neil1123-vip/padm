@@ -1,7 +1,7 @@
 #requires -Version 7.3
 [CmdletBinding()]
 param(
-    [ValidateSet('all', 'artifacts', 'reality-stream', 'reality-mldsa65', 'distroless')]
+    [ValidateSet('all', 'artifacts', 'reality-stream', 'reality-mldsa65', 'distroless', 'reboot')]
     [string]$Scope = 'all'
 )
 
@@ -49,7 +49,7 @@ nested = sys.argv[1] in ("docker-distroless-real", "docker-control-two-deploymen
                        "docker-wireguard-peers-recovery-real",
                        "docker-wireguard-peers-migration-real",
                        "docker-wireguard-address-real", "docker-webroot-recovery-real", "docker-alpn-recovery-real",
-                       "docker-acme-dns-recovery-real", "docker-reality-stream-cli-real",
+                       "docker-acme-dns-recovery-real", "docker-reality-stream-cli-real", "docker-reboot-test",
                        "docker-reality-stream-xhttp-cli-real", "docker-reality-mldsa65-real")
 memory_workspace = sys.argv[1] in ("docker-contracts", "docker-contracts-full")
 
@@ -162,6 +162,8 @@ $ordinaryCases = if ($Scope -eq 'artifacts') {
     @{ selector = 'docker-webroot-recovery-real-other'; expected = 0 },
     @{ selector = 'docker-reality-stream-cli-real'; expected = 0 },
     @{ selector = 'docker-reality-stream-cli-real-other'; expected = 0 },
+    @{ selector = 'docker-reboot-test'; expected = 0 },
+    @{ selector = 'docker-reboot-test-other'; expected = 0 },
     @{ selector = 'docker-reality-stream-xhttp-cli-real'; expected = 0 },
     @{ selector = 'docker-reality-stream-xhttp-cli-real-other'; expected = 0 },
     @{ selector = 'docker-reality-mldsa65-real'; expected = 0 },
@@ -191,6 +193,9 @@ if ($Scope -eq 'reality-mldsa65') {
 }
 if ($Scope -eq 'distroless') {
     $ordinaryCases = @($ordinaryCases | Where-Object { $_.selector -like 'docker-distroless-*' })
+}
+if ($Scope -eq 'reboot') {
+    $ordinaryCases = @($ordinaryCases | Where-Object { $_.selector -like 'docker-reboot-test*' })
 }
 foreach ($case in $ordinaryCases) {
     & $runner -Selector $case.selector
@@ -222,6 +227,11 @@ foreach ($case in $ordinaryCases) {
     }
 }
 
+if ($Scope -eq 'reboot') {
+    if ($ordinaryCases.Count -ne 2) { throw '重启验收的选择器覆盖不全。' }
+    Write-Host 'regression-docker-reboot-runner-ok'
+    exit 0
+}
 if ($Scope -eq 'reality-stream') {
     Write-Host 'regression-docker-reality-stream-check-ok'
     exit 0

@@ -383,7 +383,7 @@ try {
         'docker-alpn-real', 'docker-xhttp-real', 'docker-xhttp-front-real', 'docker-xhttp-benchmark',
         'docker-hy2-sites-real', 'docker-fail2ban-real',
         'docker-fail2ban-source-real', 'docker-control-fail2ban-real',
-        'docker-tproxy-real', 'docker-redirect-real', 'docker-tun-real', 'docker-shadowsocks-real',
+        'docker-tproxy-real', 'docker-redirect-real', 'docker-tun-real', 'docker-reboot-test', 'docker-shadowsocks-real',
         'docker-subscription-publication-real', 'docker-subscription-site-real', 'docker-acme-recovery-real',
         'docker-webroot-recovery-real', 'docker-alpn-recovery-real', 'docker-acme-dns-recovery-real',
         'docker-reality-stream-cli-real', 'docker-reality-stream-xhttp-cli-real', 'docker-reality-mldsa65-real'

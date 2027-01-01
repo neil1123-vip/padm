@@ -1312,6 +1312,10 @@ runDockerTunRealRegression() {
     PADM_NET_REAL_CASE=tun bash "${PROJECT_ROOT}/docker/tests/fail2ban-isolated-real.sh"
 }
 
+runDockerRebootTestRegression() {
+    python3 -B "${PROJECT_ROOT}/docker/tests/reboot/test.py"
+}
+
 runDockerTProxyManagementRegression() {
     bash -n "${PROJECT_ROOT}/docker/lib/setup.sh" "${PROJECT_ROOT}/docker/lib/menu.sh" \
         "${PROJECT_ROOT}/docker/lib/services.sh" "${PROJECT_ROOT}/docker/lib/lifecycle.sh" &&
@@ -1598,6 +1602,7 @@ runDockerPortHoppingShareTuicRealRegression() {
 registerRegressionFunctionLeaf docker-port-hopping-share-real runDockerPortHoppingShareRealRegression
 registerRegressionFunctionLeaf docker-tproxy-real runDockerTProxyRealRegression
 registerRegressionFunctionLeaf docker-tun-real runDockerTunRealRegression
+registerRegressionFunctionLeaf docker-reboot-test runDockerRebootTestRegression
 registerRegressionFunctionLeaf docker-tproxy-management runDockerTProxyManagementRegression
 registerRegressionFunctionLeaf docker-tun-management runDockerTunManagementRegression
 registerRegressionFunctionLeaf docker-tun-resources runDockerTunResourcesRegression
