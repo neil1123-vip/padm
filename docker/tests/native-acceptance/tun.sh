@@ -9,7 +9,7 @@ stage=${1:-}
 project=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd -P)
 work=$(pwd -P)
 [[ "$(uname -s)" == Linux && "$(id -u)" == 0 &&
-    "${work}" == /var/lib/padm-reboot-test/work && -c /dev/net/tun ]] || fail '需要 Linux root、TUN 设备和专用工作目录'
+    "${work}" == /var/lib/padm-native-acceptance/work && -c /dev/net/tun ]] || fail '需要 Linux root、TUN 设备和专用工作目录'
 [[ "${DOCKER_HOST:-}" == "unix://${work}/tun.sock" && -S "${work}/tun.sock" && ! -L "${work}/tun.sock" &&
     -n "${DOCKER_CONFIG:-}" ]] ||
     fail '缺少专用 Docker socket 或客户端配置'

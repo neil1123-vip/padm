@@ -10,7 +10,7 @@ boot_id() { cat /proc/sys/kernel/random/boot_id; }
 
 select_probe() {
     probe=$1
-    name="padm-reboot-test-renewal-$probe"
+    name="padm-native-acceptance-renewal-$probe"
     run="$state/$probe"
     want="$units/timers.target.wants/$name.timer"
     stamp="$stamps/stamp-$name.timer"
@@ -56,7 +56,7 @@ stamp_epoch() {
 create_units() {
     local timer_calendar=$1 timer_options=$2 suffix unit pending
     cat >"$run/$name.service" <<EOF
-# padm-reboot-test $run
+# padm-native-acceptance $run
 [Unit]
 Description=Record padm reboot test renewal trigger ($probe)
 After=docker.service
@@ -67,7 +67,7 @@ TimeoutStartSec=1800
 ExecStart=/bin/bash $run/record.sh
 EOF
     cat >"$run/$name.timer" <<EOF
-# padm-reboot-test $run
+# padm-native-acceptance $run
 [Unit]
 Description=Schedule padm reboot test renewal trigger ($probe)
 RequiresMountsFor=$run $stamps
@@ -179,7 +179,7 @@ if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [[ "$#" == 1 ]] || fail '用法为 timer.sh install|natural|arm|after|cleanup'
 mode=$1
 case "$mode" in install|natural|arm|after|cleanup) ;; *) fail "未知入口 $mode" ;; esac
-work=/var/lib/padm-reboot-test/work
+work=/var/lib/padm-native-acceptance/work
 [[ "$EUID" == 0 && "$(uname -s)" == Linux && "$(cat /proc/1/comm)" == systemd &&
     ! -f /.dockerenv && "$(pwd -P)" == "$work" && "$(stat -c '%u:%a' "$work")" == 0:700 ]] ||
     fail "需要原生 Linux、宿主 systemd、root 和私有工作目录 $work"

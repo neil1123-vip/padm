@@ -78,7 +78,7 @@ foreach ($name in $references.Keys) {
 
 $overrides = [ordered]@{}
 $sourceFiles = @('run.py', 'bridge.py', 'bridge.sh', 'tun.sh', 'timer.sh', 'pack.ps1', 'test.py', 'timer-cleanup-test.sh', 'README.md')
-$overlayPaths = @($sourceFiles | ForEach-Object { "docker/tests/reboot/$_" }) + 'docker/tests/tun-real.sh'
+$overlayPaths = @($sourceFiles | ForEach-Object { "docker/tests/native-acceptance/$_" }) + 'docker/tests/tun-real.sh'
 Push-Location -LiteralPath $repo
 try {
     $commit = C:\Program` Files\Git\cmd\git.exe rev-parse --verify HEAD
@@ -144,7 +144,7 @@ for relative, encoded in json.loads(Path("/out/overrides.json").read_text()).ite
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(base64.b64decode(encoded, validate=True))
 PY
-for file in run.py bridge.py bridge.sh tun.sh timer.sh; do test -s "src/docker/tests/reboot/$file"; done
+for file in run.py bridge.py bridge.sh tun.sh timer.sh; do test -s "src/docker/tests/native-acceptance/$file"; done
 if grep -q $'\r' src/versions.lock; then
     printf 'versions.lock 含有 CR 字节\n' >&2
     exit 1

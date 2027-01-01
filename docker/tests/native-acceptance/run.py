@@ -16,12 +16,12 @@ import subprocess
 import sys
 import time
 
-KIT = Path("/root/padm-reboot-kit")
+KIT = Path("/root/padm-native-acceptance")
 HERE = Path(__file__).resolve().parent
-BASE = Path("/var/lib/padm-reboot-test")
+BASE = Path("/var/lib/padm-native-acceptance")
 WORK = BASE / "work"
 REPORT = BASE / "report.json"
-UNIT = Path("/etc/systemd/system/padm-reboot-test.service")
+UNIT = Path("/etc/systemd/system/padm-native-acceptance.service")
 LINK = UNIT.parent / "multi-user.target.wants" / UNIT.name
 NATIVE = ("nginx.service", "sing-box.service", "padm-subscription-control.service")
 NODES = ("bridge", "tun")
@@ -78,7 +78,7 @@ def boot():
 
 def verify_kit():
     private(KIT)
-    require(HERE == KIT / "src/docker/tests/reboot", "离线包须解压到 /root/padm-reboot-kit")
+    require(HERE == KIT / "src/docker/tests/native-acceptance", "离线包须解压到 /root/padm-native-acceptance")
     call("sha256sum", "--check", "--strict", "--quiet", "SHA256SUMS", cwd=KIT)
     revision = (KIT / "REVISION").read_text().strip()
     require(re.fullmatch("[0-9a-f]{40}", revision), "无效的源码提交")
@@ -109,8 +109,8 @@ def fingerprint(archive):
     paths = ["etc/padm", "etc/nginx", "usr/bin/padm", "etc/systemd/system", "var/spool/cron"]
     if Path("/etc/wireguard").exists():
         paths.append("etc/wireguard")
-    call("tar", "--sort=name", "--mtime=@0", "--numeric-owner", "--exclude=etc/systemd/system/padm-reboot-test*",
-         "--exclude=etc/systemd/system/*.wants/padm-reboot-test*",
+    call("tar", "--sort=name", "--mtime=@0", "--numeric-owner", "--exclude=etc/systemd/system/padm-native-acceptance*",
+         "--exclude=etc/systemd/system/*.wants/padm-native-acceptance*",
          "-cf", archive, "-C", "/", *paths)
     with archive.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -141,7 +141,7 @@ def daemon_args(node):
 
 
 def node_unit(state, node):
-    return f"padm-reboot-test-{state['id']}-{node}.service"
+    return f"padm-native-acceptance-{state['id']}-{node}.service"
 
 
 def start_node(state, node, first):

@@ -29,7 +29,7 @@ node = {"path": root, "enter": [], "docker": docker, "env": os.environ.copy(), "
 
 
 def preflight():
-    assert base == Path("/var/lib/padm-reboot-test/work") and os.geteuid() == 0, "工作目录或用户不符"
+    assert base == Path("/var/lib/padm-native-acceptance/work") and os.geteuid() == 0, "工作目录或用户不符"
     endpoint = base / "bridge.sock"
     assert docker[-1] == f"unix://{endpoint}" and endpoint.is_socket() and not endpoint.is_symlink(), "专用 socket 不符"
     assert os.readlink("/proc/self/ns/net") != os.readlink("/proc/1/ns/net"), "拒绝使用 PID 1 的网络命名空间"

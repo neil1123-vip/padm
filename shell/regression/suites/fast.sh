@@ -1313,7 +1313,7 @@ runDockerTunRealRegression() {
 }
 
 runDockerRebootTestRegression() {
-    python3 -B "${PROJECT_ROOT}/docker/tests/reboot/test.py"
+    python3 -B "${PROJECT_ROOT}/docker/tests/native-acceptance/test.py"
 }
 
 runDockerTProxyManagementRegression() {

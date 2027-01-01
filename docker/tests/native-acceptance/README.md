@@ -9,7 +9,7 @@
 ```powershell
 .\shell\regression\test-run-docker.ps1 -Scope reboot
 .\shell\regression\run-docker.ps1 -Selector docker-reboot-test -Jobs 2
-.\docker\tests\reboot\pack.ps1 -OutputDirectory .\.tmp-reboot-kit
+.\docker\tests\native-acceptance\pack.ps1 -OutputDirectory .\.tmp-native-acceptance
 ```
 
 输出目录必须尚不存在。默认使用干净的 Git HEAD。开发时加 `-WorkspaceSnapshot`，仅以工作区的本目录文件和 `docker/tests/tun-real.sh` 覆盖 HEAD，`REVISION` 仍记录基线提交。可通过 `-ImageManifest` 指定含五项 `reference` 和 `image_id` 的回归清单，本地标签、摘要和 ID 必须匹配。TUN 会在专用 daemon 里用包内源码更新测试镜像的资源检查器。
@@ -26,9 +26,9 @@
 
 ```bash
 sha256sum --strict -c kit.tar.gz.sha256 &&
-mkdir -m 0700 /root/padm-reboot-kit &&
-tar -xzf kit.tar.gz -C /root/padm-reboot-kit &&
-(cd /root/padm-reboot-kit && sha256sum --strict --quiet -c SHA256SUMS)
+mkdir -m 0700 /root/padm-native-acceptance &&
+tar -xzf kit.tar.gz -C /root/padm-native-acceptance &&
+(cd /root/padm-native-acceptance && sha256sum --strict --quiet -c SHA256SUMS)
 ```
 
 ## 验收步骤
@@ -36,12 +36,12 @@ tar -xzf kit.tar.gz -C /root/padm-reboot-kit &&
 1. 校验成功后，在业务在线时执行以下命令。`stage` 安装独立探针，沿用项目六小时日历和最多 300 秒随机延迟。等下一次本机时间 03:17、09:17、15:17 或 21:17 附近的触发，重新运行 `status` 确认 `natural` 为真。
 
    ```bash
-   check=/root/padm-reboot-kit/src/docker/tests/reboot/run.py
+   check=/root/padm-native-acceptance/src/docker/tests/native-acceptance/run.py
    python3 -I "$check" stage
    python3 -I "$check" status
    ```
 
-2. 维护窗口开始后执行 `prepare`。它先用另一个短时定时器记录一次触发并错过一个窗口，备份原生配置，暂停三项服务，再启动隔离的 bridge 和 TUN。后台进度保存在 `/var/lib/padm-reboot-test/report.json`。
+2. 维护窗口开始后执行 `prepare`。它先用另一个短时定时器记录一次触发并错过一个窗口，备份原生配置，暂停三项服务，再启动隔离的 bridge 和 TUN。后台进度保存在 `/var/lib/padm-native-acceptance/report.json`。
 
    ```bash
    python3 -I "$check" prepare
@@ -52,7 +52,7 @@ tar -xzf kit.tar.gz -C /root/padm-reboot-kit &&
 4. 开机后自动核对 boot ID 和补跑记录，等原生业务启动并再次预检，短暂停服验证两组部署，随后恢复原业务。重新登录后用 root 运行以下命令。
 
    ```bash
-   check=/root/padm-reboot-kit/src/docker/tests/reboot/run.py
+   check=/root/padm-native-acceptance/src/docker/tests/native-acceptance/run.py
    python3 -I "$check" status
    ```
 
