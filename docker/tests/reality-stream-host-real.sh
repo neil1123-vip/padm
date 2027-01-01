@@ -329,9 +329,9 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     selected = listener == sys.argv[3]
     inbounds.append({"tag":listener,"listen":"0.0.0.0","port":2081 if q["type"] == "tcp" else 2082,
         "protocol":"socks","settings":{"auth":"noauth","udp":False}})
-    outbounds.append({"tag":listener,"protocol":"vless","settings":{"vnext":[{
+    outbounds.append({"tag":listener,"protocol":"vless","settings":{
         "address":"nginx" if selected else "xray","port":15443 if selected else uri.port,
-        "users":[user]}]},"streamSettings":settings})
+        **user},"streamSettings":settings})
     rules.append({"type":"field","inboundTag":[listener],"outboundTag":listener})
 pathlib.Path(sys.argv[2]).write_text(json.dumps({"log":{"loglevel":"warning"},
     "inbounds":inbounds,"outbounds":outbounds,"routing":{"rules":rules}}))

@@ -682,11 +682,13 @@ runDockerRealityMonitorHandshakeRealRegression() (
     local tlsPid= frontPort visionPort targetPort proofPort failedPort attempt scenario now hits status=0
     local configFile="${fixtureRoot}/conf/vision.json" stateFile="${fixtureRoot}/state/state.json"
     local descriptor="${fixtureRoot}/descriptor.json" events="${fixtureRoot}/events"
+    local expectedVersion=v26.10.31
     umask 077
     mkdir -p "${fixtureRoot}/"{conf,state,verify-tmp} || return 1
     [[ -f "${xray}" ]] && chmod 0755 "${xray}" || return 1
     "${xray}" version >"${fixtureRoot}/version" || return 1
-    grep -q '^Xray 26\.10\.31 ' "${fixtureRoot}/version" || return 1
+    if [[ -s /routing-cores/xray.version ]]; then expectedVersion=$(</routing-cores/xray.version); fi
+    [[ "$(awk 'NR == 1 && $1 == "Xray" {print "v"$2}' "${fixtureRoot}/version")" == "${expectedVersion}" ]] || return 1
     : >"${fixtureRoot}/hits"
     : >"${events}"
 
@@ -887,7 +889,7 @@ PY
     export PADM_TEST_REALITY_HANDSHAKE_EVENTS="${events}"
     cat >"${fixtureRoot}/xray-verifier" <<'SH' || return 1
 #!/usr/bin/env bash
-printf 'verify-client\n' >>"${PADM_TEST_REALITY_HANDSHAKE_EVENTS}" || exit 1
+[[ "$1" != run ]] || printf 'verify-client\n' >>"${PADM_TEST_REALITY_HANDSHAKE_EVENTS}" || exit 1
 exec "${PADM_XRAY_BINARY}" "$@"
 SH
     chmod 0755 "${fixtureRoot}/xray-verifier" || return 1

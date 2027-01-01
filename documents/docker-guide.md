@@ -176,9 +176,18 @@ padm-docker protocol xhttp-diagnose entry-xhttp --client-log-stdin
 
 开发回归使用 `.\shell\regression\run-docker.ps1 -Selector docker-xhttp-front-real -Jobs 2`，
 验证原始 URI 和原生 Clash Meta YAML 在 Mihomo `v1.19.28` 上的 TLS 校验及上下行传输。
-将 selector 换成 `docker-xhttp-benchmark` 可用 Xray `26.11.9` 对比五个预设。两项均需本地备好
+将 selector 换成 `docker-xhttp-benchmark` 可用 Xray `26.11.9` 对比五个预设。
+加 `-XrayImage <本地镜像标签>` 可测使用 `firewall` 字段的新版核心。两项均需本地备好
 `run-docker.ps1` 中指定的镜像。性能结果在 `regression.log` 的 `docker-xhttp-benchmark=` JSON 行中。
 它们只反映隔离的 Linux amd64 和本地 Nginx。比较时请单独运行，保持相同的机器和负载。
+
+需要重复采样时，在 `docker-xhttp-benchmark` 后加 `-Scenario xhttp-samples`。
+每个预设先预热一次，再交替测五轮单流和四流，每流下载 32 MiB 并核对 SHA-256。
+日志保留原始样本、吞吐中位数、空闲及上传时的首字节延迟、客户端和服务端 CPU 时间及 RSS 峰值。
+持续传输和空闲恢复仍用不带 `-Scenario` 的默认基准验收。
+
+用 `-Selector docker-xhttp-real -XrayImage <26.11.9 的本地镜像标签>` 验收旧版嵌套 SOCKS5 配置。
+默认稳定版使用扁平配置。两者都检查 XMUX 编辑后原连接持续传输，容器启动时间和核心配置保持不变。
 
 ### XHTTP 入口与参数
 
@@ -1196,6 +1205,10 @@ Nginx 端轮换、核心端受管 TLS 底座及 Reality XHTTP/gRPC、Hysteria2/A
 受保护入口身份、核心、地址族、公开端口、内部 TLS 端口和域名保持冻结，
 保护端口迁移使用专项，不能通过交换端口或删除后重建绕过。
 3A.3 已通过本地双核心事务、PTY、流量、更新/回滚和 Linux 权限回归；真实签名发布、业务镜像及双架构客户端连通仍待验。
+
+本地排查 443 回滚拒连时，可用 `-Selector docker-reality-stream-cli-real -Scenario rollback-repeat`。
+该场景重复十次从回环切换到宿主的健康故障回滚，再验证监听缺失和外部占用。
+`regression.log` 中的 `reality-cli-listeners=` 记录 TCP 探测、监听进程和容器状态。
 
 菜单 `协议与入口 → REALITY 管理 → 重生成 Reality 参数`（`3 → 2 → 2`）可选择已有入口，确认后更新密钥对和 short ID。
 也可使用 CLI：

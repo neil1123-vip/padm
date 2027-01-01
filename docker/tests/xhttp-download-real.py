@@ -82,9 +82,9 @@ def exchange(binary, output, label, upload, stream, echo_port, success=True, bul
     config = {"log": {"loglevel": "debug"},
               "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
                             "settings": {"auth": "noauth", "udp": False}}],
-              "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+              "outbounds": [{"protocol": "vless", "settings": {
                   "address": "127.0.0.1", "port": upload,
-                  "users": [{"id": USER, "encryption": "none"}]}]}, "streamSettings": stream}]}
+                  "id": USER, "encryption": "none"}, "streamSettings": stream}]}
     process, log = xray_process(binary, config, output / ("client-" + label))
     received = b""
     bulk_proofs = []
@@ -129,7 +129,7 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     certificate, key = output / "site.crt", output / "site.key"
     version = subprocess.check_output([arguments.xray, "version"]).decode()
-    assert version.startswith("Xray 26.3.27 "), "Xray 版本不匹配"
+    rule_key = "finalRules" if version.startswith("Xray 26.11.9 ") else "firewall"
     evidence = {"xray_version": version, "cases": [], "shared_backend": True}
     processes = []
     transfers["selfcheck"]()
@@ -164,7 +164,9 @@ def main():
                       raw_front(reality_down, backend, "reality", {
                           "dest": f"127.0.0.1:{target}", "serverNames": ["download.padm.test"],
                           "privateKey": down_key, "shortIds": [DOWN_SID]})],
-                  "outbounds": [{"protocol": "freedom"}]}
+                  "outbounds": [{"protocol": "freedom", "settings": {rule_key: [
+                      {"action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": str(port)}
+                      for port in (backend, echo.server_address[1])]}}]}
         server_config = output / "server.json"
         server_config.write_text(json.dumps(config))
         log = (output / "server.log").open("wb")
@@ -177,7 +179,7 @@ def main():
         # TLS 前置把 HTTP/2 与 HTTP/3 都送入同一个 XHTTP handler，避免伪造独立会话成功。
         caddy = {"admin": {"disabled": True},
                  "apps": {"http": {"servers": {"edge": {
-                     "listen": [f"127.0.0.1:{tls_down}"], "protocols": ["h1", "h2", "h3"],
+                     "listen": [f"127.0.0.1:{tls_down}"], "protocols": ["h1", "h2", "h3"], "logs": {},
                      "tls_connection_policies": [{}],
                      "routes": [{"handle": [{"handler": "reverse_proxy",
                          "flush_interval": -1, "upstreams": [{"dial": f"127.0.0.1:{backend}"}],
@@ -217,8 +219,8 @@ def main():
                     upload, stream, echo.server_address[1],
                     bulk=mode in ("packet-up", "stream-up")))
                 observed_log = (output / ("client-" + label + ".log")).read_text()
-                expected_http = "3" if transport == "h3" else "2"
-                assert f"HTTP version {expected_http}, host download.padm.test" in observed_log, observed_log[-4000:]
+                versions = {"h3": ("3",), "h2": ("2", "auto"), "reality": ("2",)}[transport]
+                assert any(f"HTTP version {v}, host download.padm.test" in observed_log for v in versions), observed_log[-4000:]
             broken = copy.deepcopy(stream)
             broken["xhttpSettings"]["extra"]["downloadSettings"]["port"] = 9
             evidence["cases"].append(exchange(arguments.xray, output, transport + "-broken-port",
@@ -236,6 +238,17 @@ def main():
                     "pinnedPeerCertSha256"] = "00" * 32
                 evidence["cases"].append(exchange(arguments.xray, output, transport + "-broken-certificate",
                     upload, broken, echo.server_address[1], success=False))
+        # TLS 日志中的 auto 只代表协商策略。下行连接异步结束，按协议核对前置完成的请求。
+        deadline = time.monotonic() + 5
+        while True:
+            rows = (output / "caddy.log").read_bytes().splitlines(keepends=True)
+            protocols = [json.loads(row)["request"]["proto"] for row in rows
+                         if row.endswith(b"\n") and b'"request":' in row and b'"status":200' in row]
+            if len(protocols) >= 2 * len(MODES):
+                break
+            assert time.monotonic() < deadline, protocols
+            time.sleep(0.1)
+        assert sorted(protocols) == sorted(["HTTP/2.0", "HTTP/3.0"] * len(MODES)), protocols
         bulk_cases = [item for item in evidence["cases"] if item["transfers"]]
         assert len(bulk_cases) == 6 and all(
             [proof["upload_bytes"] for proof in item["transfers"]] == [1048576, 8388608]

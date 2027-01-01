@@ -224,11 +224,11 @@ def client_config(root, phase):
                             tag=tag, listen="127.0.0.1", port=local_port, protocol="socks",
                             settings=dict(auth="noauth", udp=False)))
                         xray["outbounds"].append(dict(
-                            tag=tag, protocol="vless", settings=dict(vnext=[dict(
-                                address=link.hostname, port=port, users=[dict(
-                                    id=link.username if auth == "valid" else
+                            tag=tag, protocol="vless", settings=dict(
+                                address=link.hostname, port=port,
+                                id=link.username if auth == "valid" else
                                     "99999999-9999-4999-8999-999999999999",
-                                    encryption=query["encryption"], flow=query["flow"])])]),
+                                encryption=query["encryption"], flow=query["flow"]),
                             streamSettings=dict(network=query["type"], security=query["security"],
                                                 realitySettings=dict(
                                                     serverName=query["sni"], fingerprint=query["fp"],

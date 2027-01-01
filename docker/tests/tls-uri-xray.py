@@ -106,9 +106,7 @@ def xray_client(uri, local):
         stream["httpupgradeSettings"] = {"path": path, "host": host}
     elif network == "grpc":
         stream["grpcSettings"] = {"serviceName": service}
-    settings = ({"servers": [{"address": address, "port": remote, **user}]}
-                if protocol == "trojan" else
-                {"vnext": [{"address": address, "port": remote, "users": [user]}]})
+    settings = {"address": address, "port": remote, **user}
     return {
         "log": {"loglevel": "debug"},
         "inbounds": [{"listen": "127.0.0.1", "port": local, "protocol": "socks",
@@ -156,10 +154,10 @@ def selfcheck():
         if network in ("ws", "httpupgrade"):
             assert stream[network + "Settings"]["path"] == base["path"]
         if protocol == "trojan" and network == "grpc":
-            assert outbound["settings"]["servers"][0]["password"] == "A+B:@%中文"
+            assert outbound["settings"]["password"] == "A+B:@%中文"
             assert stream["grpcSettings"]["serviceName"] == "native_tls_25"
         if protocol == "vless" and network == "tcp":
-            assert outbound["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
+            assert outbound["settings"]["flow"] == "xtls-rprx-vision"
             assert stream["tlsSettings"]["alpn"] == ["http/1.1", "h2"]
     duplicate_json = json.dumps(base)[:-1] + ',"tls":"tls"}'
     bad = [

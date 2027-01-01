@@ -650,10 +650,9 @@ for line, value in zip(lines, values):
     stream = converted["streamSettings"]
     assert stream["network"] == transport and stream["tlsSettings"]["serverName"] == domain
     assert stream["tlsSettings"]["allowInsecure"] is False
-    remote = converted["settings"]["servers" if app == "trojan" else "vnext"][0]
+    remote = converted["settings"]
     assert remote["address"] == value["add"] and remote["port"] == int(value["port"])
-    user = remote if app == "trojan" else remote["users"][0]
-    assert user["password" if app == "trojan" else "id"] == identity
+    assert remote["password" if app == "trojan" else "id"] == identity
 value = values[0]
 if app != "vmess":
     sample = urllib.parse.urlsplit(lines[0])

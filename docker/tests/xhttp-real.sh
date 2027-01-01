@@ -46,9 +46,11 @@ with (node / "daemon.log").open("wb") as log:
             "--bip", "172.30.0.1/24"], stdout=log, stderr=log)
         wait_ready(lambda: subprocess.run(docker + ["info"], capture_output=True).returncode == 0, 30)
         command(docker + ["load", "--input", "/node-images.tar"], timeout=120)
-        for item in inputs.values():
+        for name, item in inputs.items():
             image = json.loads(command(docker + ["image", "inspect", item["reference"]]))[0]
             assert image["Id"] == item["image_id"]
+            if name == "xray":
+                version = image["Config"]["Labels"]["io.padm.upstream.version"].removeprefix("v")
         # 观察前置复用同一个受信固定镜像的二进制，在外层 Linux 回环运行。
         binary_container = command(docker + ["create", inputs["xray"]["image_id"]]).decode().strip()
         binary = node / "xray"
@@ -56,6 +58,7 @@ with (node / "daemon.log").open("wb") as log:
         command(docker + ["rm", binary_container])
         binary_container = None
         binary.chmod(0o755)
+        assert version and command([str(binary), "version"]).startswith(f"Xray {version} ".encode())
         child = subprocess.Popen([
             "bash", str(scripts / "xhttp-real.sh"),
             *(inputs[name]["image_id"] for name in ("xray", "ops"))],
@@ -159,6 +162,7 @@ fi
 [[ "$(uname -s)" == Linux && "$(id -u)" == 0 ]]
 PROJECT_ROOT=$(cd -- "${scriptRoot}/../.." && pwd -P)
 XRAY_ID=$(docker image inspect --format '{{.Id}}' "$1")
+expected=$(docker image inspect --format '{{index .Config.Labels "io.padm.upstream.version"}}' "${XRAY_ID}")
 OPS_ID=$(docker image inspect --format '{{.Id}}' "$2")
 for image in "${XRAY_ID}" "${OPS_ID}"; do
     [[ "${image}" =~ ^sha256:[a-f0-9]{64}$ ]]
@@ -217,6 +221,8 @@ jq -n --arg account "${ACCOUNT_ID}" '
        uuid:"11111111-1111-4111-8111-111111111111",reality:reality,
        xhttp:{path:("/padm-"+(.listener_id|ltrimstr("entry-"))),host:"reality.target.test",mode:"auto"}})),
    tls:null,subscription:{enabled:false,token:"0123456789abcdef"},
+   routing:{socks5:{server:"192.0.2.1",port:1080,username:"fixture-user",password:"fixture-password",
+     domains:["full:unused.example.com"]}},
    accounts:[{id:$account,uuid:"44444444-4444-4444-8444-444444444444",name:"Transition",
      enabled:true,password:"fixture-transition-password",shadowsocks_password:null,listeners:["entry-single"]}],
    images:{xray:image("xray"),"sing-box":image("sing-box"),nginx:image("nginx"),ops:image("ops"),net:image("net")},
@@ -300,6 +306,18 @@ jq -e '
     $ports | index("0.0.0.0:\($port+1000):\($port)/tcp") != null)
 ' "${candidate}/compose.json" >/dev/null
 printf 'docker-xhttp-real-download-config-ok: server=unchanged split=4 alias=same-backend\n'
+# 旧版基准使用嵌套 SOCKS5，当前核心已移除该格式。
+for file in users.base config.json; do
+    path="${candidate}/config/xray/${file}"
+    jq -e 'any(.outbounds[]; .tag == "padm-socks5" and .settings.address == "192.0.2.1")' "${path}" >/dev/null
+    if [[ "${expected}" == v26.11.9 ]]; then
+        jq '(.outbounds[] | select(.tag == "padm-socks5").settings) |= {servers:[{address,port,users:[{user,pass}]}]}' \
+            "${path}" >"${TEST_ROOT}/${file}"
+        cat "${TEST_ROOT}/${file}" >"${path}"
+    else
+        cp -- "${path}" "${TEST_ROOT}/${file}"
+    fi
+done
 cp -a "${candidate}/config/." "${PADM_DOCKER_INSTALL_DIR}/config/"
 cp -a "${candidate}/data/." "${PADM_DOCKER_INSTALL_DIR}/data/"
 cp -a "${candidate}/logs/." "${PADM_DOCKER_INSTALL_DIR}/logs/"
@@ -425,8 +443,8 @@ for line in lines:
     outbound = "xhttp-"+name
     config["inbounds"].append({"tag":inbound, "listen":"0.0.0.0",
         "port":2081+uri.port-35501, "protocol":"socks", "settings":{"auth":"noauth","udp":False}})
-    config["outbounds"].append({"tag":outbound, "protocol":"vless", "settings":{"vnext":[{
-        "address":"xray", "port":uri.port, "users":[{"id":uri.username,"encryption":q["encryption"]}]}]},
+    config["outbounds"].append({"tag":outbound, "protocol":"vless", "settings":{
+        "address":"xray", "port":uri.port, "id":uri.username,"encryption":q["encryption"]},
         "streamSettings":{"network":q["type"],"security":q["security"],
             "realitySettings":{"serverName":q["sni"],"fingerprint":q["fp"],
                 "publicKey":q["pbk"],"shortId":q["sid"]},
@@ -542,6 +560,7 @@ COMPOSE="${TEST_ROOT}/compose.json"
 jq --arg project "${project}" --arg volume "${volume}" --arg xray "${XRAY_ID}" --arg ops "${OPS_ID}" '
   .name = $project | .networks.default.name = $project |
   .networks.default.labels["io.padm.test"] = $project |
+  .networks.default.ipam.config = [{subnet:"192.0.0.32/27"}] |
   del(.services.acme) | .volumes = {files:{external:true,name:$volume}} |
   .services |= with_entries(
     .value.image = $xray | .value.labels["io.padm.test"] = $project |
@@ -568,9 +587,11 @@ jq --arg project "${project}" --arg volume "${volume}" --arg xray "${XRAY_ID}" -
 ' "${PADM_DOCKER_INSTALL_DIR}/compose.json" >"${COMPOSE}"
 compose() { docker compose --project-name "${project}" --file "${COMPOSE}" --profile '*' "$@"; }
 compose config --format json >/dev/null
-compose run --rm --no-deps xray -test -confdir /etc/padm/xray >/dev/null
-compose run --rm --no-deps client -test -c /client/config.json >/dev/null
-compose run --rm --no-deps xray version | grep -q '^Xray 26\.3\.27 '
+compose run --rm --no-deps xray -test -confdir /etc/padm/xray
+compose run --rm --no-deps client -test -c /client/config.json
+actual=$(compose run --rm --no-deps xray version)
+[[ -n "${expected}" && "${actual}" == "Xray ${expected#v} "* ]]
+printf '%s\n' "${actual}"
 compose up -d --pull never target origin
 docker run --rm -i --pull=never --network "${project}" --label "io.padm.test=${project}" \
     --entrypoint python3 "${OPS_ID}" - <<'PY'
@@ -783,6 +804,9 @@ PY
         ! cmp -s "${DOCKER_CONFIG_BACKUP}/data/subscription/${GROUP_TOKEN}" "${root}/data/subscription/${GROUP_TOKEN}" ||
         exit 1
     [[ "$(dockerClientEditRuntime)" == "${runtime}" ]]
+    for file in users.base config.json; do
+        cmp -s "${TEST_ROOT}/${file}" "${root}/config/xray/${file}"
+    done
     printf 'commit\n' >&"${heldIn}"
     IFS= read -r -t 25 -u "${heldOut}" phase
     [[ "${phase}" == after ]]

@@ -2297,7 +2297,10 @@ dockerComposeExecute() {
         commandArgs+=(--profile "${profile}")
     done < <(jq -r '.compose.profiles[]' "${root}/deployment.json")
     case "${1:-}" in
-    up|down) extraArgs+=(--remove-orphans) ;;
+    up|down)
+        # 单独修复宿主 443 时，不清理项目内的其它容器。
+        [[ "$1" == up && " $* " == *' --no-deps '* && "${!#}" == nginx-stream ]] || extraArgs+=(--remove-orphans)
+        ;;
     logs)
         # 日志只读且可能持续跟随，不能长期阻塞管理命令或流量采集。
         dockerReleaseDeploymentLock || return "${PADM_DOCKER_RC_LOCK}"

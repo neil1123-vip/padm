@@ -212,14 +212,21 @@ dockerRealityMonitorRecordEnvironmentError() (
 )
 
 dockerRealityMonitorCoreNetwork() {
-    local core=$1 identifier
+    local core=$1 identifier root=
     case "${core}" in xray|sing-box|nginx|nginx-stream) ;; *) return 1 ;; esac
+    if [[ "${core}" == nginx-stream ]]; then
+        root=$(dockerInstallRoot) && root=$(realpath -ms -- "${root}") || return 1
+    fi
     identifier=$(dockerComposeRun ps --quiet "${core}") || return 1
     [[ "${identifier}" =~ ^[0-9a-f]{12,64}$ ]] || return 1
-    docker inspect --type container "${identifier}" | jq -ers --arg core "${core}" --arg project "${PADM_DOCKER_PROJECT}" '
+    docker inspect --type container "${identifier}" | jq -ers --arg core "${core}" --arg project "${PADM_DOCKER_PROJECT}" --arg root "${root}" '
       select(length == 1 and (.[0] | length == 1)) | .[0][0] |
       select(.State.Running and (.State.Restarting|not) and .State.Pid > 0 and
         .Config.Labels["com.docker.compose.project"] == $project and .Config.Labels["com.docker.compose.service"] == $core and
+        ($core != "nginx-stream" or (.HostConfig.NetworkMode == "host" and .State.Health.Status == "healthy" and
+          .Config.Labels["com.docker.compose.oneoff"] == "False" and .Config.Labels["io.padm.component"] == $core and
+          .Config.Labels["com.docker.compose.project.working_dir"] == $root and
+          .Config.Labels["com.docker.compose.project.config_files"] == ($root + "/compose.json"))) and
         (.Id | test("^[a-f0-9]{64}$"))) |
       [.Id, .State.StartedAt, (if .HostConfig.NetworkMode == "host" then "host" else ("container:" + .Id) end)] | @tsv
     '
@@ -282,7 +289,7 @@ dockerRealityMonitorClientDescriptor() {
 dockerRealityMonitorVerifyRuntime() (
     umask 077
     local root=$1 listener=$2 core=$3 previousWitness=${4:-} witness streamService streamWitness=
-    local directory cid nonce socksPort response status=0 proof sni proofAddress proofPort
+    local directory cid nonce socksPort response status=0 proof sni proofAddress proofPort version
     local spec="${root}/config/spec.json" runtime="${root}/config/${core}/config.json"
     local -a runOptions=(--pull=never --read-only --cap-drop ALL --security-opt no-new-privileges --no-healthcheck)
     witness=$(dockerRealityMonitorCoreNetwork "${core}") && [[ "${witness}" != "${previousWitness}" ]] || return 1
@@ -326,7 +333,10 @@ with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     print(sock.getsockname()[1])
     ') && [[ "${socksPort}" =~ ^[1-9][0-9]{3,4}$ ]] || return 1
-    realityVerifyXrayClientConfig "${directory}/descriptor.json" "${socksPort}" "${directory}/auth.json" \
+    version=$(dockerRealityProbeRun 5 --pull=never --no-healthcheck --entrypoint /usr/local/bin/xray "${targetXrayImage}" version) || return 1
+    version=$(awk 'NR == 1 && $1 == "Xray" { print $2; exit }' <<<"${version}")
+    [[ -n "${version}" ]] || return 1
+    realityVerifyXrayClientConfig "${directory}/descriptor.json" "${socksPort}" "${directory}/auth.json" "${version}" \
         >"${directory}/client.json" || return 1
     timeout --foreground -k 1 5s docker run --rm -d --cidfile "${directory}/client.cid" "${runOptions[@]}" \
         --network host --log-driver none --user 0:0 \

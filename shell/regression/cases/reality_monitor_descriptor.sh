@@ -35,6 +35,17 @@ runRealityMonitorDescriptorsRegression() (
             publicKey:$public,shortId:"1725",mldsa65Verify:"fixture-verify"}}
         ' "${root}/descriptor.json" >/dev/null || { cat "${root}/argv-leak" 2>/dev/null || true; return 1; }
 
+    printf '%s\n' '{"user":"fixture-user","pass":"fixture-pass"}' >"${root}/auth.json" || return 1
+    realityVerifyXrayClientConfig "${root}/descriptor.json" 1080 "${root}/auth.json" v25.9.5 |
+        jq -e --arg id "${account}" '
+          .outbounds[0].settings == {vnext:[{address:"127.0.0.1",port:443,users:[
+            {id:$id,encryption:"fixture-encryption",flow:"xtls-rprx-vision"}]}]}
+        ' >/dev/null || return 1
+    realityVerifyXrayClientConfig "${root}/descriptor.json" 1080 "${root}/auth.json" v26.12.31 |
+        jq -e --arg id "${account}" '
+          .outbounds[0].settings == {address:"127.0.0.1",port:443,id:$id,encryption:"fixture-encryption",flow:"xtls-rprx-vision"}
+        ' >/dev/null || return 1
+
     jq -n --arg id "${account}" --arg private "${privateKey}" '{inbounds:[{listen:"::",listen_port:2444,
       users:[{uuid:$id}],tls:{reality:{private_key:$private,short_id:""}},transport:{type:"grpc",service_name:"configured-grpc"}
     }]}' >"${root}/singbox.json" || return 1

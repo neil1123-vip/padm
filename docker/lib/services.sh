@@ -7334,7 +7334,7 @@ dockerRealityStreamHostProbe() {
     local specFile=$1 mode=$2 image address port domains families
     jq -e '.reality_stream.host_website.network_mode == "host"' "${specFile}" >/dev/null || return 0
     dockerRealityStreamHostRuntimeCheck || return 1
-    case "${mode}" in backend|ports) ;; *) return 1 ;; esac
+    case "${mode}" in backend|ports|listener) ;; *) return 1 ;; esac
     image=$(jq -er '.images.ops' "${specFile}") &&
         address=$(jq -er '.reality_stream.host_website.address' "${specFile}") &&
         port=$(jq -er '.reality_stream.host_website.port' "${specFile}") &&
@@ -7368,11 +7368,12 @@ else:
                 connection.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
             connection.bind(("0.0.0.0" if family == "ipv4" else "::", 443))
             connection.listen(1)
-        connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sockets.append(connection)
-        connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        connection.bind(("127.0.0.1", 15443))
-        connection.listen(1)
+        if mode == "ports":
+            connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sockets.append(connection)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            connection.bind(("127.0.0.1", 15443))
+            connection.listen(1)
     finally:
         for connection in sockets:
             connection.close()
@@ -7380,6 +7381,59 @@ else:
         dockerError "宿主回环网站 TLS 或 host 网络端口检查失败: ${mode}"
         return 1
     }
+}
+
+dockerRealityStreamListenerState() {
+    local families=$1 witness state
+    witness=$(dockerRealityMonitorCoreNetwork nginx-stream) || return 1
+    # host 网络共享端口表，只有 Nginx 主进程持有的通配监听才算恢复。
+    state=$(docker exec -i "${witness%%$'\t'*}" /bin/sh -eu -s -- "${families}" <<'SH'
+case "$1" in
+    ipv4) set -- /proc/net/tcp ;;
+    ipv6) set -- /proc/net/tcp6 ;;
+    ipv4,ipv6|ipv6,ipv4) set -- /proc/net/tcp /proc/net/tcp6 ;;
+    *) exit 1 ;;
+esac
+pid=$(cat /tmp/nginx.pid)
+case "$pid" in ''|*[!0-9]*) exit 1 ;; esac
+[ "$(/bin/busybox readlink "/proc/$pid/exe")" = /usr/sbin/nginx ] || exit 1
+sockets=$(
+    for fd in /proc/"$pid"/fd/*; do
+        /bin/busybox readlink "$fd" || exit 1
+    done
+)
+awk -v sockets="$sockets" -v required="$#" '
+    BEGIN { n = split(sockets, fd, "\n"); for (i = 1; i <= n; i++) owned[fd[i]] = 1 }
+    FNR == 1 && $2 == "local_address" { tables++ }
+    $4 == "0A" && $2 ~ /:01BB$/ {
+        if ($2 !~ /^0+:01BB$/ || !(("socket:[" $10 "]") in owned)) blocked = 1
+        else if (!seen[FILENAME]++) ready++
+    }
+    END {
+        if (tables != required) exit 1
+        if (blocked || (ready && ready != required)) print "blocked"
+        else print (ready ? "ready" : "empty")
+    }
+' "$@"
+SH
+    ) || return 1
+    [[ "$(dockerRealityMonitorCoreNetwork nginx-stream)" == "${witness}" ]] || return 1
+    printf '%s\n' "${state}"
+}
+
+dockerRealityStreamRestoreListener() {
+    local specFile=$1 families state
+    families=$(jq -er '.reality_stream.listener_id as $id |
+      .core.protocols[] | select(.listener_id == $id) | .address_families | join(",")' "${specFile}") || return 1
+    state=$(dockerRealityStreamListenerState "${families}") || return 1
+    [[ "${state}" != ready ]] || return 0
+    dockerError "nginx-stream 未持有受管 443 监听: ${families} (${state})"
+    # IPv6 双栈套接字也能占用 IPv4；重建前实测 443 可绑定，保留已运行的 15443 后端。
+    [[ "${state}" == empty ]] &&
+        dockerRealityStreamHostProbe "${specFile}" listener &&
+        dockerComposeRun up -d --no-deps --force-recreate --wait \
+            --wait-timeout "${PADM_DOCKER_HEALTH_TIMEOUT:-60}" nginx-stream >/dev/null &&
+        [[ "$(dockerRealityStreamListenerState "${families}")" == ready ]]
 }
 
 dockerRealityStreamHostRuntimeCheck() {
@@ -8242,6 +8296,11 @@ dockerRestoreConfiguration() {
             dockerError "配置文件已恢复，但服务或 Fail2ban 来源复验未完成，保留备份: ${backup}"
             return 1
         }
+        if jq -e '.reality_stream.host_website.network_mode == "host"' "${root}/config/spec.json" >/dev/null 2>&1 &&
+            ! dockerRealityStreamRestoreListener "${root}/config/spec.json"; then
+            dockerError "配置文件已恢复，但 nginx-stream 443 监听复验失败，保留备份: ${backup}"
+            return 1
+        fi
     else
         dockerTlsRuntimePermissions "${root}/secrets/tls" || return 1
         if [[ -e "${root}/data/acme" || -L "${root}/data/acme" ]]; then

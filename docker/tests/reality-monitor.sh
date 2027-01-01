@@ -297,6 +297,49 @@ JSON
     if dockerRealityMonitorClientDescriptor "${spec}" "${runtime}.empty" vision xray >/dev/null; then
         fail '无运行账号仍生成了验证配置'
     fi
+
+    proofRoot="${TEST_ROOT}/versioned-proof"
+    mkdir -p "${proofRoot}/config/xray" "${proofRoot}/work"
+    cp -- "${spec}" "${proofRoot}/config/spec.json"
+    cp -- "${runtime}" "${proofRoot}/config/xray/config.json"
+    DOCKER_BUNDLE_SOURCE_ROOT="${ROOT}" monitorWork="${proofRoot}/work"
+    dockerRealityMonitorCoreNetwork() { printf '%s\n' fixture-witness; }
+    dockerRealityProbeRun() {
+        case "$1" in
+        5)
+            if [[ "${!#}" == version ]]; then
+                [[ "$5" == /usr/local/bin/xray && "$6" == "${targetXrayImage}" ]] || return 1
+                printf 'Xray %s\n' "${fixtureVersion}"
+            else
+                printf '18080\n'
+            fi ;;
+        13) printf '204\n' ;;
+        *) return 1 ;;
+        esac
+    }
+    timeout() {
+        local arg clientConfig=
+        for arg in "$@"; do
+            case "${arg}" in
+            type=bind,source=*,target=/run/padm-proof.json,readonly)
+                clientConfig=${arg#type=bind,source=}
+                clientConfig=${clientConfig%,target=*}
+                ;;
+            esac
+        done
+        [[ -n "${clientConfig}" ]] || return 1
+        jq -e --arg version "${fixtureVersion}" '
+          .outbounds[0].settings |
+          if $version == "26.12.31" then
+            .id == "enabled" and .port == 443 and .encryption == "encrypted" and (has("vnext") | not)
+          else .vnext[0].users[0].id == "enabled" and .vnext[0].port == 443
+          end
+        ' "${clientConfig}" >/dev/null
+    }
+    for fixtureVersion in 25.9.5 26.12.31; do
+        dockerRealityMonitorVerifyRuntime "${proofRoot}" vision xray ||
+            fail "REALITY 验证客户端与 Xray ${fixtureVersion} 不兼容"
+    done
 )
 
 (

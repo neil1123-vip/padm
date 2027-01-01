@@ -54,13 +54,14 @@ def launch(binary, config, prefix):
 
 def launch_mihomo(binary, config, prefix):
     stream = config["outbounds"][0]["streamSettings"]
-    target = config["outbounds"][0]["settings"]["vnext"][0]
+    target = config["outbounds"][0]["settings"]
     security, xhttp = stream["realitySettings"], stream["xhttpSettings"]
     query = dict(encryption="none", security="reality", sni=security["serverName"],
                  fp=security["fingerprint"], pbk=security["publicKey"], sid=security["shortId"],
                  type="xhttp", path=xhttp["path"], host=xhttp["host"], mode=xhttp["mode"],
                  extra=json.dumps(xhttp["extra"], separators=(",", ":")))
-    uri = ("vless://" + target["users"][0]["id"] + "@127.0.0.1:" + str(target["port"])
+    query["support-x25519mlkem768"] = "true"
+    uri = ("vless://" + target["id"] + "@127.0.0.1:" + str(target["port"])
            + "?" + urllib.parse.urlencode(query) + "#observe")
     source = prefix.parent / "uri.txt"
     source.write_text(uri + "\n")
@@ -297,15 +298,16 @@ def negative_checks(case, client_cancel=False, terminal_required=True):
             assert changed
         expect("duplicate-sequence", sequence)
     elif not client_cancel:
-        def reassembled(tree):
-            changed = 0
-            for frame in observer["fields"](tree.getroot(), "http2.stream"):
-                if observer["fields"](frame, "http2.body.reassembled.length"):
-                    value = observer["fields"](frame, "http2.data.data")[0]
-                    value.set("value", value.get("value") + "00")
-                    changed += 1
-            assert changed
-        expect("reassembled-body-corrupt", reassembled)
+        def corrupt_body(tree):
+            # tshark 可逐帧交付正文，也可在结束帧挂载重组正文。优先破坏后者。
+            frames = observer["fields"](tree.getroot(), "http2.stream")
+            merged = [frame for frame in frames if observer["fields"](frame, "http2.body.reassembled.length")]
+            value = next(data for frame in (merged or frames)
+                         for data in observer["fields"](frame, "http2.data.data") if data.get("value"))
+            raw = bytearray.fromhex(value.get("value"))
+            raw[-1] ^= 1
+            value.set("value", raw.hex())
+        expect("http2-body-corrupt", corrupt_body)
     return rejected
 
 
@@ -360,11 +362,11 @@ def main():
     os.umask(0o077)
     started = time.monotonic()
     version = subprocess.check_output([arguments.xray, "version"]).decode()
-    assert version.startswith("Xray 26.3.27 ")
+    rule_key = "finalRules" if version.startswith("Xray 26.11.9 ") else "firewall"
     mihomo_version = None
     if arguments.mihomo:
         mihomo_version = subprocess.check_output([arguments.mihomo, "-v"]).decode()
-        assert mihomo_version.startswith("Mihomo Meta v1.19.28 ")
+        assert mihomo_version.startswith("Mihomo Meta v1.19.31 ")
     cert, key = output / "target.crt", output / "target.key"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                     "-days", "1", "-subj", "/CN=observe.padm.test",
@@ -413,8 +415,10 @@ def main():
                     "streamSettings": {"network": "xhttp", "security": security,
                         security + "Settings": settings,
                         "xhttpSettings": {"path": path, "mode": "auto",
-                                          "scMaxEachPostBytes": 16384}}}],
-                    "outbounds": [{"protocol": "freedom"}]}
+                                          "scMaxEachPostBytes": 16384, "scStreamUpServerSecs": 1}}}],
+                    "outbounds": [{"protocol": "freedom", "settings": {rule_key: [{
+                        "action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"],
+                        "port": str(echo.server_address[1])}]}}]}
                 client_settings = {"serverName": "observe.padm.test", "masterKeyLog": str(keylog)}
                 if security == "tls":
                     client_settings.update(alpn=["h2"], pinnedPeerCertSha256=hashlib.sha256(
@@ -424,8 +428,8 @@ def main():
                 client_config = {"log": {"loglevel": "debug"}, "inbounds": [{
                     "listen": "127.0.0.1", "port": socks, "protocol": "socks",
                     "settings": {"auth": "noauth", "udp": False}}], "outbounds": [{
-                    "protocol": "vless", "settings": {"vnext": [{"address": "127.0.0.1",
-                    "port": public, "users": [{"id": USER, "encryption": "none"}]}]},
+                    "protocol": "vless", "settings": {"address": "127.0.0.1",
+                    "port": public, "id": USER, "encryption": "none"},
                     "streamSettings": {"network": "xhttp", "security": security,
                     security + "Settings": client_settings, "xhttpSettings": {
                         "host": "observe.padm.test", "path": path, "mode": mode,
@@ -451,6 +455,9 @@ def main():
                     with transfer["connect"](("127.0.0.1", socks), echo.server_address) as connection:
                         proof = transfer["exchange"](connection, 1048576)
                         lifecycle["business_complete_epoch"] = time.time()
+                        if client_cancel:
+                            # 等服务端首次定时写入，确保响应头到达后再验证主动取消。
+                            time.sleep(1.2)
                         lifecycle["socks_shutdown_epoch"] = time.time()
                         connection.shutdown(socket.SHUT_WR)
                         connection.settimeout(5)

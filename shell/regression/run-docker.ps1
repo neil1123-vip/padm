@@ -437,6 +437,10 @@ try {
         'docker-vless-encryption-focused', 'docker-xhttp-real', 'docker-xhttp-front-real')) {
         # 固定实际导入器版本，仅复制到本次容器，不更新共用工具镜像。
         $uriClientReference = 'metacubex/mihomo:v1.19.28@sha256:e6acd921addecfd59a8e2d38203f88356d635b54de6c0673db0e015139989312'
+        # v1.19.28 的 URI 导入器不识别项目生成的 REALITY 混合密钥参数。
+        if ($Selector -in @('docker-vless-encryption-real', 'docker-vless-encryption-focused', 'docker-xhttp-real')) {
+            $uriClientReference = 'metacubex/mihomo:v1.19.31@sha256:739edd73a352d6beb82fad6790ef9d417a4d6f061584cc3cab1bd4536d1c60e5'
+        }
         $uriClientInfo = & $docker image inspect $uriClientReference
         if ($LASTEXITCODE -ne 0) { throw 'Required URI client image is missing.' }
         $uriClientInfo = $uriClientInfo | ConvertFrom-Json | Select-Object -First 1
@@ -495,6 +499,12 @@ try {
                 throw "Routing image architecture does not match host: $($entry.reference)"
             }
             $coreInputs[$entry.name] = [ordered]@{ reference = $entry.reference; image_id = $info.Id }
+            if ($entry.name -eq 'xray' -and $Selector -in @('docker-vless-encryption-real',
+                'docker-vless-encryption-focused', 'docker-reality-monitor-handshake-real')) {
+                $version = $info.Config.Labels.'io.padm.upstream.version'
+                if ($version -notmatch '^v\d+\.\d+\.\d+$') { throw 'Xray version label is missing or invalid.' }
+                Set-Content -LiteralPath (Join-Path $cores 'xray.version') -Value $version -Encoding utf8 -NoNewline
+            }
             $extractor = & $docker create --network none $info.Id
             if ($LASTEXITCODE -ne 0) { throw 'Cannot create routing binary extraction container.' }
             try {

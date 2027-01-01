@@ -1,25 +1,29 @@
 #!/usr/bin/env bash
 
 realityVerifyXrayClientConfig() {
-    local descriptor=$1 socksPort=$2 socksAuth=$3 socksListen=${4:-127.0.0.1}
-    jq -se --argjson socksPort "${socksPort}" --arg socksListen "${socksListen}" --slurpfile auth "${socksAuth}" '
+    local descriptor=$1 socksPort=$2 socksAuth=$3 version=${4#v} flat=false
+    [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]] || return 1
+    if [[ "$(printf '%s\n' 25.9.10 "${version}" | sort -V | head -n 1)" == 25.9.10 ]]; then
+        flat=true
+    fi
+    jq -se --argjson socksPort "${socksPort}" --argjson flat "${flat}" --slurpfile auth "${socksAuth}" '
       def text: type == "string" and length > 0 and all(explode[]; . >= 32 and . != 127);
       def port: type == "number" and floor == . and . >= 1 and . <= 65535;
       select(length == 1) | .[0] |
-      select(($socksPort | port) and ($socksListen | text) and ($auth | length == 1) and
+      select(($socksPort | port) and ($auth | length == 1) and
         ($auth[0].user | text) and ($auth[0].pass | text) and (.address | text) and (.port | port) and
         (.id | text) and (.encryption | text) and
         (.streamSettings | .security == "reality" and
           (.network == "raw" or .network == "tcp" or .network == "grpc" or .network == "xhttp") and
           (.realitySettings | (.serverName | text) and (.fingerprint | text) and
             ((.password // .publicKey) | text) and (.shortId | type == "string")))) |
+      ({id,encryption} + if (.flow // "") != "" then {flow} else {} end) as $account |
+      (if $flat then {address,port} + $account else {vnext:[{address,port,users:[$account]}]} end) as $settings |
       {
         log: {loglevel:"none"},
-        inbounds: [{listen:$socksListen,port:$socksPort,protocol:"socks",
+        inbounds: [{listen:"127.0.0.1",port:$socksPort,protocol:"socks",
           settings:{auth:"password",udp:false,accounts:[$auth[0] | {user,pass}]}}],
-        outbounds: [{protocol:"vless",settings:{vnext:[{address,port,users:[
-          ({id,encryption} + if (.flow // "") != "" then {flow} else {} end)
-        ]}]}, streamSettings}]
+        outbounds: [{protocol:"vless",settings:$settings,streamSettings}]
       }
     ' "${descriptor}"
 }
@@ -32,7 +36,7 @@ realityVerifyStopClient() {
 
 realityVerifyLocalXray() (
     local binary=$1 descriptor=$2 seconds=$3 verifyClientPid= work
-    local proof sni proofAddress proofPort credentials socksPort status attempt left deadline
+    local proof sni proofAddress proofPort credentials socksPort status attempt left deadline version
     [[ -x "${binary}" && "${seconds}" =~ ^[1-9][0-9]?$ ]] || return 1
     proof=$(jq -er '[.streamSettings.realitySettings.serverName,.proofAddress,(.proofPort | tostring)] | @tsv' "${descriptor}") || return 1
     IFS=$'\t' read -r sni proofAddress proofPort <<<"${proof}"
@@ -44,8 +48,9 @@ realityVerifyLocalXray() (
     printf '{"user":"%s","pass":"%s"}\n' "${credentials:0:32}" "${credentials:32:32}" >"${work}/auth.json" || return 1
     printf 'proxy-user = "%s:%s"\n' "${credentials:0:32}" "${credentials:32:32}" >"${work}/curl.conf" || return 1
     deadline=$((SECONDS + seconds))
+    version=$(xrayBinaryVersion "${binary}") || return 1
     socksPort=$((49152 + RANDOM % 16384))
-    realityVerifyXrayClientConfig "${descriptor}" "${socksPort}" "${work}/auth.json" >"${work}/client.json" || return 1
+    realityVerifyXrayClientConfig "${descriptor}" "${socksPort}" "${work}/auth.json" "${version}" >"${work}/client.json" || return 1
     "${binary}" run -c "${work}/client.json" </dev/null >/dev/null 2>&1 &
     verifyClientPid=$!
     for ((attempt = 0; attempt < 20; attempt++)); do

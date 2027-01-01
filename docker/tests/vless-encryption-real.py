@@ -135,9 +135,9 @@ def xray_client(uri, local):
         "log": {"loglevel": "debug"},
         "inbounds": [{"listen": "127.0.0.1", "port": local, "protocol": "socks",
                       "settings": {"auth": "noauth", "udp": False}}],
-        "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
-            "address": parsed.hostname, "port": parsed.port, "users": [user],
-        }]}, "streamSettings": stream}],
+        "outbounds": [{"protocol": "vless", "settings": {
+            "address": parsed.hostname, "port": parsed.port, **user,
+        }, "streamSettings": stream}],
     }
 
 
@@ -220,11 +220,14 @@ def remember(spec):
         SECRETS.extend(item.get("vless_encryption", {}).values())
 
 
-def render(root, spec_file, label):
+def render(root, spec_file, label, origin):
     config_path, links = root / (label + ".json"), root / (label + ".txt")
     shell("render", spec_file, config_path, links)
     config = json.loads(config_path.read_text())
     config["log"] = {"loglevel": "debug"}
+    direct, = (item for item in config["outbounds"] if item["tag"] == "direct")
+    direct.setdefault("settings", {})["firewall"] = [{
+        "action": "allow", "network": "tcp", "ip": ["127.0.0.1/32"], "port": str(origin.server_address[1])}]
     write(config_path, config)
     checked([XRAY, "run", "-test", "-c", str(config_path)])
     uris = links.read_text().splitlines()
@@ -270,7 +273,7 @@ def check(root):
             }
             spec_file = root / "spec.json"
             write(spec_file, spec)
-            baseline_config, baseline_uris = render(root, spec_file, "baseline")
+            baseline_config, baseline_uris = render(root, spec_file, "baseline", origin)
             with running([XRAY, "run", "-c", str(baseline_config)], ports[0], root / "baseline.log"):
                 for index, uri in enumerate(baseline_uris):
                     for client in ("xray", "mihomo"):
@@ -280,7 +283,7 @@ def check(root):
             remember(spec)
             assert "vless_encryption" not in spec["core"]["protocols"][1]
             shell("validate", spec_file)
-            scoped_config, scoped_uris = render(root, spec_file, "one-entry")
+            scoped_config, scoped_uris = render(root, spec_file, "one-entry", origin)
             assert scoped_uris[1] == baseline_uris[1], "启用 Vision 改动了 XHTTP"
             with running([XRAY, "run", "-c", str(scoped_config)], ports[0], root / "one-entry.log"):
                 for index, uri in enumerate(scoped_uris):
@@ -296,7 +299,7 @@ def check(root):
                 wrong["core"]["protocols"][1]["vless_encryption"]["encryption"])
             write(wrong_file, wrong)
             shell("validate", wrong_file, accepted=False)
-            encrypted_config, encrypted_uris = render(root, spec_file, "encrypted")
+            encrypted_config, encrypted_uris = render(root, spec_file, "encrypted", origin)
             with running([XRAY, "run", "-c", str(encrypted_config)], ports[0], root / "encrypted.log"):
                 for index, uri in enumerate(encrypted_uris):
                     parsed = urllib.parse.urlsplit(uri)
@@ -314,7 +317,7 @@ def check(root):
                 del item["vless_encryption"]
             write(spec_file, spec)
             shell("validate", spec_file)
-            restored_config, restored_uris = render(root, spec_file, "restored")
+            restored_config, restored_uris = render(root, spec_file, "restored", origin)
             assert json.loads(restored_config.read_text()) == json.loads(baseline_config.read_text())
             assert restored_uris == baseline_uris
             with running([XRAY, "run", "-c", str(restored_config)], ports[0], root / "restored.log"):
@@ -333,8 +336,9 @@ if __name__ == "__main__":
         connection_completion_check()
         xray_version = checked([XRAY, "version"]).decode().splitlines()[0]
         mihomo_version = checked([MIHOMO, "-v"]).decode().splitlines()[0]
-        assert "26.3.27" in xray_version and "d2758a0" in xray_version, xray_version
-        assert "v1.19.28" in mihomo_version, mihomo_version
+        expected = Path("/routing-cores/xray.version").read_text().strip().removeprefix("v")
+        assert expected and xray_version.startswith(f"Xray {expected} "), xray_version
+        assert "v1.19.31" in mihomo_version, mihomo_version
         print(xray_version, mihomo_version, sep="\n", flush=True)
         with tempfile.TemporaryDirectory(prefix="padm-vless-encryption-") as directory:
             check(Path(directory))

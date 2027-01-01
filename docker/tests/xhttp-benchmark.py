@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import runpy
 import socket
+from statistics import median
 import threading
 import time
 
@@ -19,6 +20,8 @@ transfer = runpy.run_path(str(Path(__file__).with_name("stream-integrity-real.py
 connect = transfer["connect"]
 BLOCK_BYTES = 64 * 1024
 TRANSFER_BYTES = 8 * 1024 * 1024
+SAMPLED_DOWNLOAD_BYTES = 32 * 1024 * 1024
+DOWNLOAD_ROUNDS = 5
 PAGE = b"<!doctype html><title>PADM XHTTP benchmark</title>\n"
 PAYLOAD = memoryview(random.Random(0).randbytes(TRANSFER_BYTES))
 TRANSFER_SHA256 = hashlib.sha256(PAYLOAD).digest()
@@ -44,7 +47,7 @@ class BenchOrigin(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/download":
-            self.respond(PAYLOAD)
+            self.respond(self.server.download_payload)
         elif self.path == "/":
             self.respond(PAGE)
         else:
@@ -134,26 +137,29 @@ def continuous(socks, origin):
     return result
 
 
-def measure(socks, bind, client_pid, server_pid, port):
+def measure(socks, bind, client_pid, server_pid, port, *, sampled=False):
     address = ipaddress.IPv4Address(bind[0])
     assert socks[0] == "127.0.0.1" and (address.is_loopback or any(
         address in ipaddress.IPv4Network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
     ))
     assert all(type(pid) is int and pid > 0 for pid in (client_pid, server_pid)) and 0 < port <= 65535
     with ThreadingHTTPServer(bind, BenchOrigin) as origin:
+        origin.download_payload = memoryview(random.Random(0).randbytes(SAMPLED_DOWNLOAD_BYTES)) if sampled else PAYLOAD
+        origin.download_sha256 = hashlib.sha256(origin.download_payload).digest() if sampled else TRANSFER_SHA256
         origin.upload_started = threading.Event()
         origin.upload_finished = threading.Event()
         service = threading.Thread(target=origin.serve_forever, kwargs={"poll_interval": SAMPLE_INTERVAL}, daemon=True)
         service.start()
         try:
-            return run_workload(socks, origin, Path(f"/proc/{client_pid}"), Path(f"/proc/{server_pid}"), port)
+            return run_workload(socks, origin, Path(f"/proc/{client_pid}"), Path(f"/proc/{server_pid}"), port, sampled)
         finally:
             origin.shutdown()
             service.join()
 
 
-def run_workload(socks, origin, client, server, port):
+def run_workload(socks, origin, client, server, port, sampled):
     outcomes = []
+    download_bytes = len(origin.download_payload)
     metric_errors = {}
     peaks = {"client_rss": None, "server_rss": None, "client_tcp": None}
     stop_sampling = threading.Event()
@@ -204,14 +210,14 @@ def run_workload(socks, origin, client, server, port):
                     response.begin()
                     assert response.status == 200, f"HTTP 状态 {response.status}"
                     if path == "/download":
-                        assert response.length == TRANSFER_BYTES, "下载响应长度错误"
+                        assert response.length == download_bytes, "下载响应长度错误"
                         digest = hashlib.sha256()
                         while response.length:
                             set_deadline()
                             chunk = response.read1(BLOCK_BYTES)
                             assert chunk, "下载响应提前结束"
                             digest.update(chunk)
-                        assert digest.digest() == TRANSFER_SHA256, "下载响应内容错误"
+                        assert digest.digest() == origin.download_sha256, "下载响应内容错误"
                     else:
                         assert response.length == len(PAGE) and response.read() == PAGE, "网页响应内容错误"
             outcomes.append((phase, None, False))
@@ -235,10 +241,15 @@ def run_workload(socks, origin, client, server, port):
             return request("GET", "/download", f"download_{streams}")
 
         results = list(pool.map(lambda _: download(), range(streams))) if streams > 1 else [download()]
-        if any(result is None for result in results):
-            return None
-        return round(streams * TRANSFER_BYTES * 8 / (time.monotonic() - started) / 1e6, 3)
+        seconds = time.monotonic() - started
+        return {
+            "mbps": None if None in results else round(streams * download_bytes * 8 / seconds / 1e6, 3),
+            "seconds": round(seconds, 6),
+            "ttfb_ms": results,
+        }
 
+    if sampled:
+        request("GET", "/download", "warmup")
     initial_cpu = {key: get_metric(key, lambda proc=proc: cpu_seconds(proc))
                    for key, proc in (("client_cpu", client), ("server_cpu", server))}
     started = time.monotonic()
@@ -247,8 +258,10 @@ def run_workload(socks, origin, client, server, port):
     try:
         with ThreadPoolExecutor(max_workers=4) as pool:
             idle = [request("GET", "/", "idle") for _ in range(IDLE_REQUESTS)]
-            single = download_rate(pool, 1)
-            four = download_rate(pool, 4)
+            single, four = [], []
+            for _ in range(DOWNLOAD_ROUNDS if sampled else 1):
+                single.append(download_rate(pool, 1))
+                four.append(download_rate(pool, 4))
             upload = pool.submit(request, "POST", "/upload", "upload")
             loaded = []
             if origin.upload_started.wait(10):
@@ -275,11 +288,20 @@ def run_workload(socks, origin, client, server, port):
     errors = [{"phase": phase, "error": error, "reset": reset}
               for phase, error, reset in outcomes if error is not None]
     resets = sum(error["reset"] for error in errors)
+    idle = [value for value in idle if value is not None]
+
+    def median_rate(downloads):
+        rates = [item["mbps"] for item in downloads]
+        return None if None in rates else round(median(rates), 3)
+
     return {
-        "idle_ttfb_ms": latency([value for value in idle if value is not None]),
+        "idle_ttfb_ms": latency(idle),
         "upload_ttfb_ms": latency(loaded),
-        "download_single_mbps": single,
-        "download_four_mbps": four,
+        "download_single_mbps": median_rate(single),
+        "download_four_mbps": median_rate(four),
+        **({"download_samples": {
+            "bytes_per_stream": download_bytes, "single": single, "four": four,
+        }, "idle_ttfb_samples_ms": idle, "upload_ttfb_samples_ms": loaded} if sampled else {}),
         "upload": {"verified": upload_ok, "bytes": TRANSFER_BYTES if upload_ok else None},
         "failures": {"attempted": len(outcomes), "failed": len(errors), "reset": resets,
                      "failure_rate": round(len(errors) / len(outcomes), 5),

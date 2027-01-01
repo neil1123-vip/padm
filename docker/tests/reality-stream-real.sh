@@ -189,8 +189,8 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     server_port = 15443 if listener == selected else uri.port
     inbounds.append({"tag":listener,"listen":"0.0.0.0","port":port,"protocol":"socks",
         "settings":{"auth":"noauth","udp":False}})
-    outbounds.append({"tag":listener,"protocol":"vless","settings":{"vnext":[{
-        "address":address,"port":server_port,"users":[user]}]},"streamSettings":settings})
+    outbounds.append({"tag":listener,"protocol":"vless","settings":{
+        "address":address,"port":server_port,**user},"streamSettings":settings})
     rules.append({"type":"field","inboundTag":[listener],"outboundTag":listener})
 pathlib.Path(sys.argv[2]).write_text(json.dumps({"log":{"loglevel":"warning"},
     "inbounds":inbounds,"outbounds":outbounds,"routing":{"rules":rules}}))

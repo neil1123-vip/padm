@@ -238,9 +238,20 @@ Container state is `null` when unknown or inapplicable. Diagnostics do not resta
 For development, run `.\shell\regression\run-docker.ps1 -Selector docker-xhttp-front-real -Jobs 2`
 to test certificate verification and bidirectional transfers with raw URIs and native Clash Meta YAML
 on Mihomo `v1.19.28`. Use `docker-xhttp-benchmark` to compare all five presets with Xray `26.11.9`.
+Add `-XrayImage <local-image-tag>` to benchmark a newer core that uses the `firewall` field.
 Both require the local images listed in `run-docker.ps1`. Look for `docker-xhttp-benchmark=` JSON
 lines in `regression.log`. These results cover isolated Linux amd64 and local Nginx only.
 For comparisons, run the benchmark on its own with the same hardware and load.
+
+Add `-Scenario xhttp-samples` to `docker-xhttp-benchmark` for repeated measurements.
+Each preset warms up once, then alternates five single-stream and five four-stream downloads.
+Each stream transfers 32 MiB with SHA-256 verification. Logs include raw samples, median throughput,
+idle and upload-loaded time to first byte, CPU time and peak RSS for both Xray processes.
+Run the default benchmark without `-Scenario` for sustained transfers and idle recovery.
+
+Use `-Selector docker-xhttp-real -XrayImage <local-tag-for-26.11.9>` to exercise nested SOCKS5 settings.
+The default stable core uses flat settings. Both tests verify that an XMUX edit preserves the active
+connection, container start time and core configuration.
 
 ### XHTTP listeners and settings
 
@@ -845,6 +856,11 @@ identity, core, address family, public and internal TLS ports, and domain of eac
 listener. Use Fail2ban menu item `20` to migrate the public port of an eligible protected listener.
 3A.3 has passed local dual-core transaction, PTY, traffic, update/rollback, and Linux permission regressions. Real signed releases,
 application images, and dual-architecture client connectivity remain unverified.
+
+To investigate port 443 after rollback, run `-Selector docker-reality-stream-cli-real -Scenario rollback-repeat`.
+This repeats ten health failures during the loopback-to-host transition, then checks a missing listener
+and a port held by another service. The `reality-cli-listeners=` entries in `regression.log` show TCP
+probe results, listening processes and container state.
 
 Use `REALITY targets → Automatic monitoring and switching` to enable or disable checks, set the interval, view status, or run a check immediately. Choose 5, 10, 15, 30, or 60 minutes; the default is 5 minutes. Disabling monitoring preserves the interval. Target status shows whether monitoring is enabled, its current interval, and the cached certificate expiration (UTC) matching the target address, port, and SNI. It shows unknown when no record matches. CLI equivalents are:
 

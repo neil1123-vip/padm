@@ -82,6 +82,7 @@ dockerRealityStreamContractChecks() {
         backup=${DOCKER_CONFIG_BACKUP}
         : >"${calls}"
         docker() { streamContainerBoundary "$@"; }
+        dockerRealityStreamListenerState() { printf 'ready\n'; }
         dockerComposeRun() { printf 'compose %s\n' "$*" >>"${calls}"; }
         dockerComposeExecute() { printf 'compose %s\n' "$*" >>"${calls}"; }
         dockerRenewalScheduleInstall() { printf 'renewal\n' >>"${calls}"; }
@@ -1076,6 +1077,19 @@ dockerRealityStreamContractChecks() {
     streamRestoreContract loopback-corrupt-current "${loopback}" corrupt 1
     streamRestoreContract loopback-interrupted "${loopback}" corrupt 1
     streamRestoreContract loopback-rollback "${loopback}" "${base}" 0
+    (
+        calls="${TEST_ROOT}/stream-missing.calls"
+        dockerComposeRun() { printf '%s\n' "$*" >>"${calls}"; }
+        dockerRealityStreamHostProbe() { [[ "$1" == "${loopV6}" && "$2" == listener ]]; }
+        dockerRealityStreamListenerState() { printf 'empty\n'; }
+        if dockerRealityStreamRestoreListener "${loopV6}" 2>"${STDERR}"; then exit 1; fi
+        [[ "$(<"${calls}")" == "up -d --no-deps --force-recreate --wait --wait-timeout ${PADM_DOCKER_HEALTH_TIMEOUT:-60} nginx-stream" ]] ||
+            exit 1
+        : >"${calls}"
+        dockerRealityStreamListenerState() { return 1; }
+        if dockerRealityStreamRestoreListener "${loopback}"; then exit 1; fi
+        [[ ! -s "${calls}" ]]
+    ) || fail '监听持续缺失或归属不明时错误放行或反复重建'
     newState stream-loopback-edit "${base}"
     runRead 0 stream-loopback-edit streamEditContractRead "${capture}" \
         --reality-stream-loopback vless-reality site.example.com,www.site.example.com 127.0.0.1 8443 --preview

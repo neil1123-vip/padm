@@ -250,8 +250,8 @@ for line in lines:
     if q["type"] == "xhttp":
         assert uri.port == 35451 and q["mode"] == "auto"
         xray["inbounds"].append({"listen":"0.0.0.0","port":2081,"protocol":"socks","settings":{"auth":"noauth","udp":False}})
-        xray["outbounds"].append({"protocol":"vless","settings":{"vnext":[{
-            "address":"xray","port":uri.port,"users":[{"id":uri.username,"encryption":q["encryption"]}]}]},
+        xray["outbounds"].append({"protocol":"vless","settings":{
+            "address":"xray","port":uri.port,"id":uri.username,"encryption":q["encryption"]},
             "streamSettings":{"network":q["type"],"security":q["security"],
                 "realitySettings":{"serverName":q["sni"],"fingerprint":q["fp"],
                                    "publicKey":q["pbk"],"shortId":q["sid"]},
@@ -287,7 +287,7 @@ if sys.argv[3] == "mldsa65":
         base64.urlsafe_b64encode(public).decode().rstrip("="))
     wrong_auth = copy.deepcopy(xray)
     wrong_auth["inbounds"][0]["port"] = 2087
-    wrong_auth["outbounds"][0]["settings"]["vnext"][0]["users"][0]["id"] = "22222222-2222-4222-8222-222222222222"
+    wrong_auth["outbounds"][0]["settings"]["id"] = "22222222-2222-4222-8222-222222222222"
     (out/"client-wrong-verify.json").write_text(json.dumps(wrong_verify))
     (out/"client-wrong-auth.json").write_text(json.dumps(wrong_auth))
 if sys.argv[3] == "regenerate":

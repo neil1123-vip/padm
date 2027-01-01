@@ -20,6 +20,7 @@ DOMAIN = "site.padm.test"
 HOST_DOMAIN = "host.site.padm.test"
 TARGET = "reality.target.test"
 GATEWAY = "172.31.0.1"
+ORIGIN = "192.0.0.33"
 PRIVATE_KEY = "dwdtCnMYpX08FsFyUbJmRd9ML4frwJkqsXf7pR25LCo"
 PUBLIC_KEY = "hSDwCYkwp1R0i33ctD73Wg2_Og0mOBr066SpjqqbTmo"
 ACCOUNT = "00000020-1111-4111-8111-000000000020"
@@ -131,8 +132,10 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -142,8 +145,8 @@ deployment = root / "deployment"
 private = root / "private"
 def execute(values, **kwargs):
     return subprocess.run([real, *values], **kwargs)
-def inspect(identifier):
-    result = execute(["inspect", identifier], capture_output=True, check=True)
+def inspect(identifier, timeout=None):
+    result = execute(["inspect", identifier], capture_output=True, check=True, timeout=timeout)
     return json.loads(result.stdout)[0]
 def record(path, value):
     path.write_text(json.dumps(value))
@@ -155,6 +158,41 @@ def candidate_owner(candidate):
               if entry["public_port"] == 443 and entry["transport"] == "tcp"}
     assert len(owners) == 1, "候选必须有唯一 443/TCP 服务"
     return next(iter(owners))
+
+def listener_snapshot(stage):
+    # 从同一隔离宿主观察真实 TCP 和 socket 归属，避免以容器健康代替就绪。
+    evidence = {"stage": stage, "time_ns": time.time_ns(), "tcp": {}, "containers": []}
+    try:
+        collect_listeners(evidence)
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError) as error:
+        # 容器可能恰在取证中退出，保留已取得的证据并继续原修复。
+        evidence["diagnostic_error"] = type(error).__name__
+    return evidence
+
+def collect_listeners(evidence):
+    for port in (443, 15443):
+        with socket.socket() as client:
+            client.settimeout(1)
+            evidence["tcp"][port] = client.connect_ex(("127.0.0.1", port))
+    evidence["listeners"] = subprocess.check_output(
+        ["ss", "-Hlnpte", "( sport = :443 or sport = :15443 )"], text=True, timeout=3).splitlines()
+    for service in ("nginx-stream", "xray"):
+        ids = execute(["ps", "-aq", "--filter", "label=com.docker.compose.project=padm-docker",
+                       "--filter", "label=com.docker.compose.service=" + service],
+                      capture_output=True, check=True, timeout=4).stdout.decode().split()
+        for identifier in ids:
+            item = inspect(identifier, timeout=4)
+            state = item["State"]
+            evidence["containers"].append({"service": service, "id": item["Id"],
+                "status": state["Status"], "started": state["StartedAt"], "pid": state["Pid"],
+                "health": state.get("Health", {}).get("Status"), "restarts": item["RestartCount"]})
+            if service == "nginx-stream" and (evidence["stage"] != "restored" or evidence["tcp"][443]):
+                logs = execute(["logs", "--tail", "15", identifier], capture_output=True, timeout=4)
+                evidence["nginx_log"] = (logs.stdout + logs.stderr).decode(errors="replace")[-1600:]
+
+if args and args[0] == "padm-test-listeners":
+    print(json.dumps(listener_snapshot(args[1])))
+    raise SystemExit(0)
 
 if len(args) == 2 and args[0] == "pull":
     images = json.loads(Path(os.environ["PADM_TEST_RECOVERY_IMAGES"]).read_text())
@@ -177,7 +215,7 @@ if args and args[0] == "run":
             assert args[-1] == "reality.target.test"
             raise SystemExit(0)
         if "mode, address, port, domains, families" in code:
-            assert args[-5] in ("backend", "ports")
+            assert args[-5] in ("backend", "ports", "listener")
             args[1:1] = ["--env", "SSL_CERT_FILE=/padm-test-ca.crt",
                          "--mount", f"type=bind,src={root}/certs/ca.crt,dst=/padm-test-ca.crt,readonly"]
     if "tls" in args and "ping" in args:
@@ -252,6 +290,81 @@ if args and args[0] == "compose" and "up" in args and "--wait" in args and armed
     assert result.returncode != 0 and proof["running"] and proof["health"] == "unhealthy"
     assert 17 in proof["health_exit_codes"], "真实容器健康检查未命中故障"
     raise SystemExit(result.returncode)
+
+consumed = private / "consumed.json"
+if args and args[0] == "compose" and "up" in args and "--wait" in args and consumed.is_file():
+    fault = json.loads(consumed.read_text())
+    if "nginx-stream" in args[args.index("up"):] and "--no-deps" in args:
+        record(private / "before-repair.json", listener_snapshot("before-repair"))
+    if fault.get("restore") and sha(deployment / "config/spec.json") == fault["before"]:
+        proof_path = private / "restore-proof.json"
+        def services():
+            identifiers = execute(["ps", "-aq", "--filter", "label=com.docker.compose.project=padm-docker"],
+                                  capture_output=True, check=True).stdout.decode().split()
+            return {item["Config"]["Labels"]["com.docker.compose.service"]: item
+                    for item in map(inspect, identifiers)}
+        if proof_path.exists():
+            proof = json.loads(proof_path.read_text())
+            proof["retries"].append(args[args.index("up") + 1:])
+            record(proof_path, proof)
+        else:
+            assert args[args.index("--wait-timeout") + 2:] == ["--remove-orphans"], \
+                "首次恢复应启动原 Compose 服务集合"
+            compose = deployment / "compose.json"
+            original = compose.read_bytes()
+            override = json.loads(original)
+            stream = override["services"]["nginx-stream"]
+            healthcheck = stream["healthcheck"]["test"]
+            empty = deployment / "config/nginx/stream/.fixture-no-listener"
+            empty.write_text("user padm padm;\npid /tmp/nginx.pid;\nevents {}\n")
+            empty.chmod(0o644)
+            stream["command"] = ["-c", "/etc/nginx/stream.d/.fixture-no-listener", "-g", "daemon off;"]
+            # 使用原 Compose 文件路径保留标签，运行探测前恢复文件原字节。
+            try:
+                compose.write_text(json.dumps(override))
+                result = execute(args)
+            finally:
+                compose.write_bytes(original)
+                empty.unlink()
+            assert result.returncode == 0
+            restored = services()
+            stream = restored["nginx-stream"]
+            assert stream["State"]["Running"] and stream["State"]["Health"]["Status"] == "healthy"
+            assert stream["Config"]["Healthcheck"]["Test"] == healthcheck
+            with socket.socket() as check:
+                check.settimeout(1)
+                assert check.connect_ex(("127.0.0.1", 443)) != 0, "夹具没有切断原 443"
+            proof = {"services": {name: [item["Id"], item["State"]["StartedAt"]]
+                                  for name, item in restored.items()},
+                     "retries": [], "healthy": True, "port_missing": True}
+            if fault["restore"] == "foreign-listener":
+                images = json.loads(Path(os.environ["PADM_TEST_RECOVERY_IMAGES"]).read_text())
+                foreign = execute([
+                    "run", "-d", "--network", "host", "--read-only", "--user", "0:0", "--cap-drop", "ALL",
+                    "--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges",
+                    "--entrypoint", "python3", images["ops"]["reference"], "-c",
+                    r"""
+import socket
+with socket.create_server(("::", 443), family=socket.AF_INET6, dualstack_ipv6=True) as server:
+    while True:
+        with server.accept()[0] as peer:
+            peer.sendall(b"padm-foreign-listener\n")
+""",
+                ], capture_output=True, check=True).stdout.decode().strip()
+                deadline = time.monotonic() + 5
+                while True:
+                    if time.monotonic() >= deadline or not inspect(foreign)["State"]["Running"]:
+                        raise AssertionError(execute(["logs", foreign], capture_output=True).stderr[-500:])
+                    try:
+                        with socket.create_connection(("127.0.0.1", 443), timeout=1) as peer:
+                            assert peer.makefile("rb").read() == b"padm-foreign-listener\n"
+                        break
+                    except ConnectionRefusedError:
+                        time.sleep(0.05)
+                item = inspect(foreign)
+                proof["foreign"] = [item["Id"], item["State"]["StartedAt"]]
+            record(proof_path, proof)
+            raise SystemExit(0)
 
 os.execv(real, [real, *args])
 '''
@@ -430,7 +543,7 @@ def client_configuration(spec, values):
             config["inbounds"].append({"tag": tag, "listen": "127.0.0.1", "port": port,
                                       "protocol": "socks", "settings": {"auth": "noauth", "udp": False}})
             config["outbounds"].append({"tag": tag, "protocol": "vless", "settings": {
-                "vnext": [{"address": "127.0.0.1", "port": uri.port, "users": [client]}]},
+                "address": "127.0.0.1", "port": uri.port, **client},
                 "streamSettings": settings})
             config["routing"]["rules"].append({"type": "field", "inboundTag": [tag], "outboundTag": tag})
     assert len(config["outbounds"]) == 4 and {item["tag"] for item in config["outbounds"]} == {
@@ -466,12 +579,12 @@ def selfcheck():
         assert {item["port"] for item in config["inbounds"]} == {2081, 2082, 2083, 2084}
         for listener, port in ports.items():
             good, bad = outbounds[listener], outbounds[listener + "-invalid"]
-            assert good["settings"]["vnext"][0]["port"] == port
-            assert good["settings"]["vnext"][0]["users"][0]["id"] == ACCOUNT_UUID
-            assert bad["settings"]["vnext"][0]["users"][0]["id"] != ACCOUNT_UUID
+            assert good["settings"]["port"] == port
+            assert good["settings"]["id"] == ACCOUNT_UUID
+            assert bad["settings"]["id"] != ACCOUNT_UUID
             assert good["streamSettings"] == bad["streamSettings"]
-        assert outbounds["entry-vision"]["settings"]["vnext"][0]["users"][0]["flow"] == "xtls-rprx-vision"
-        assert "flow" not in outbounds["entry-xhttp"]["settings"]["vnext"][0]["users"][0]
+        assert outbounds["entry-vision"]["settings"]["flow"] == "xtls-rprx-vision"
+        assert "flow" not in outbounds["entry-xhttp"]["settings"]
         assert outbounds["entry-xhttp"]["streamSettings"]["xhttpSettings"].get("extra") == options
         for invalid in ([values[0], uri("xhttp", ports["entry-xhttp"] + 1, options)],
                         [values[0], values[1] + "&mode=packet-up"], values + values[:1],
@@ -484,10 +597,15 @@ def selfcheck():
                 raise AssertionError("非法 URI 集合未拒绝")
 
     # 直接校验故障注入器实际使用的选择函数，不另写一套 owner 逻辑。
-    helper = next(node for node in ast.parse(WRAPPER).body
-                  if isinstance(node, ast.FunctionDef) and node.name == "candidate_owner")
-    namespace = {}
-    exec(compile(ast.Module(body=[helper], type_ignores=[]), "WRAPPER", "exec"), namespace)
+    helpers = [node for node in ast.parse(WRAPPER).body
+               if isinstance(node, ast.FunctionDef) and node.name in ("candidate_owner", "listener_snapshot")]
+    def interrupted(evidence):
+        evidence["tcp"][443] = 111
+        raise subprocess.TimeoutExpired("ss", 3)
+    namespace = {"time": time, "subprocess": subprocess, "collect_listeners": interrupted}
+    exec(compile(ast.Module(body=helpers, type_ignores=[]), "WRAPPER", "exec"), namespace)
+    partial = namespace["listener_snapshot"]("before-repair")
+    assert partial["tcp"][443] == 111 and partial["diagnostic_error"] == "TimeoutExpired"
     for services in (["xray"], ["nginx"], ["nginx-stream"], [], ["xray", "nginx"]):
         candidate = {"listeners": [{"public_port": 443, "transport": "tcp", "service": service}
                                    for service in services]}
@@ -502,6 +620,12 @@ def selfcheck():
     print(f"reality-cli-selfcheck-ok: uri-configurations=3 owner-services=3 rejected={rejected}")
 
 
+def listener_diagnostic(node, stage):
+    result = command(node["enter"] + ["docker", "padm-test-listeners", stage], env=node["env"])
+    print("reality-cli-listeners=" + shared.diagnostic(node, result.decode()).strip(), flush=True)
+    return json.loads(result)
+
+
 def traffic(node, images):
     config = client_configuration(current(node), links(node))
     folder = node["path"] / "client"
@@ -510,7 +634,7 @@ def traffic(node, images):
     (folder / "config.json").chmod(0o644)
     client = command(node["docker"] + [
         "run", "-d", "--network", "host", "--read-only", "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges:true", "--tmpfs", "/tmp",
+        "--security-opt", "no-new-privileges", "--tmpfs", "/tmp",
         "--mount", f"type=bind,src={folder},dst=/input,readonly", images["xray"],
         "run", "-c", "/input/config.json"]).decode().strip()
     before = totals(node)
@@ -520,22 +644,30 @@ def traffic(node, images):
             while True:
                 result = subprocess.run(node["enter"] + [
                     "curl", "-fsS", "--max-time", "3", "--noproxy", "",
-                    "--socks5-hostname", f"127.0.0.1:{port}", f"http://{GATEWAY}:38999/proof"],
+                    "--socks5-hostname", f"127.0.0.1:{port}", f"http://{ORIGIN}:38999/proof"],
                     capture_output=True, timeout=5)
                 if result.returncode == 0:
                     assert result.stdout == b"padm-reality-cli-proof\n" * 2048
                     break
                 if time.monotonic() >= deadline:
-                    identifiers = command(node["docker"] + ["ps", "-aq"]).decode().split()
-                    output = result.stderr.decode()
-                    for identifier in identifiers:
-                        output += command(node["docker"] + ["logs", "--tail", "40", identifier]).decode()
-                    raise AssertionError(shared.diagnostic(node, output)[-8000:])
+                    output = result.stderr.decode(errors="replace")
+                    try:
+                        listener_diagnostic(node, "client-timeout")
+                    except Exception as error:
+                        output += f"\n监听取证失败：{type(error).__name__}"
+                    try:
+                        identifiers = command(node["docker"] + ["ps", "-aq"]).decode().split()
+                        logs = [command(node["docker"] + ["logs", "--tail", "40", identifier])
+                                for identifier in identifiers]
+                        output += "\n" + b"\n".join(logs).decode(errors="replace")[-8000:]
+                    except Exception as error:
+                        output += f"\n容器日志读取失败：{type(error).__name__}"
+                    raise AssertionError(shared.diagnostic(node, output).replace(PRIVATE_KEY, "[已隐藏]"))
                 time.sleep(0.1)
         for port in (2083, 2084):
             rejected = subprocess.run(node["enter"] + [
                 "curl", "-fsS", "--max-time", "2", "--noproxy", "", "--socks5-hostname",
-                f"127.0.0.1:{port}", f"http://{GATEWAY}:38999/proof"], capture_output=True, timeout=4)
+                f"127.0.0.1:{port}", f"http://{ORIGIN}:38999/proof"], capture_output=True, timeout=4)
             assert rejected.returncode != 0 and not rejected.stdout, f"未授权账号流量未拒绝: {port}"
         cli(node, "traffic", "collect")
         after = totals(node)
@@ -583,18 +715,26 @@ def edit(node, arguments, *, accepted=True):
                *node["release"], accepted=accepted)
 
 
-def failed_transaction(node, images, label, arguments, *, fault="health"):
+def failed_transaction(node, images, label, arguments, *, fault="health", restore=None):
     root = node["path"]
     private = root / "private"
     before = snapshot(node)
     uris = links(node)
     cumulative = totals(node)
-    for name in ("fault.json", "consumed.json", "stopped.json", "failure-proof.json", "health-override.json"):
+    backups = set((root / "deployment/backups").iterdir()) if restore else set()
+    for name in ("fault.json", "consumed.json", "stopped.json", "failure-proof.json", "health-override.json",
+                 "restore-proof.json", "before-repair.json"):
         (private / name).unlink(missing_ok=True)
-    save(private / "fault.json", {"kind": fault,
-                                  "before": digest(root / "deployment/config/spec.json"),
-                                  "owners": owner_ids(node)})
+    save(private / "fault.json", {"kind": fault, "restore": restore,
+                                 "before": digest(root / "deployment/config/spec.json"),
+                                 "owners": owner_ids(node)})
     result = edit(node, arguments, accepted=False)
+    repair = private / "before-repair.json"
+    if repair.is_file():
+        print("reality-cli-listeners=" + shared.diagnostic(node, repair.read_text()), flush=True)
+    if restore:
+        assert repair.is_file() == (restore == "missing-listener")
+    evidence = listener_diagnostic(node, "restored") if label.startswith("repeat-") else None
     assert not (private / "fault.json").exists() and (private / "consumed.json").is_file(), \
         "故障未命中真实事务"
     proof = json.loads((private / "failure-proof.json").read_text())
@@ -615,8 +755,97 @@ def failed_transaction(node, images, label, arguments, *, fault="health"):
     assert not changed, f"{label} 未恢复原配置、TLS/ACME 字节、权限或调度：{changed}"
     assert links(node) == uris, f"{label} 原账号 URI 改变"
     assert all(totals(node)[key] >= cumulative[key] for key in cumulative), "回滚降低流量累计"
-    traffic(node, images)
+    if restore and check_restore_fault(node, restore, result, backups):
+        return
+    # 候选失败与恢复失败可能返回同一个退出码，先核对旧服务，再验证流量。
+    try:
+        deployed_services(node)
+        traffic(node, images)
+        # 先跑完客户端重试，区分恢复瞬间拒连与持续拒连。
+        if evidence is not None:
+            assert evidence["tcp"] == {"443": 0, "15443": 0}, evidence
+            assert "diagnostic_error" not in evidence, evidence
+            assert any(item["service"] == "nginx-stream" for item in evidence["containers"])
+            assert "旧配置恢复失败" not in result.stderr.decode(errors="replace")
+    except Exception:
+        state = command(node["docker"] + ["ps", "-a", "--format", "{{.Names}} {{.Status}} {{.Ports}}"])
+        detail = shared.diagnostic(node, (result.stderr + state).decode(errors="replace"))
+        print(f"reality-cli-recovery-failed:{label}\n{detail.replace(PRIVATE_KEY, '[已隐藏]')[-4000:]}",
+              file=sys.stderr, flush=True)
+        raise
     print(f"reality-cli-recovery-ok:{label}:{proof['stage']}", flush=True)
+    return repair.is_file()
+
+
+def check_restore_fault(node, restore, result, backups):
+    root = node["path"]
+    proof_path = root / "private/restore-proof.json"
+    assert proof_path.is_file(), shared.diagnostic(
+        node, result.stderr.decode(errors="replace")).replace(PRIVATE_KEY, "[已隐藏]")[-3000:]
+    proof = json.loads(proof_path.read_text())
+    assert proof["healthy"] and proof["port_missing"], "未证明健康恢复容器缺少 443"
+    stderr = result.stderr.decode(errors="replace")
+    assert "nginx-stream 未持有受管 443 监听" in stderr, stderr[-4000:]
+    current_services = {name: [item["Id"], item["State"]["StartedAt"]]
+                        for name, item in deployed_services(node).items()}
+    assert current_services.keys() == proof["services"].keys()
+    if restore == "foreign-listener":
+        assert "host 网络端口检查失败: listener" in stderr, "双栈外来监听未触发绑定冲突"
+        assert not proof["retries"], "外来监听存在时不得重建服务"
+        assert current_services == proof["services"], "外来端口冲突影响了已恢复的服务"
+        identifier, started = proof["foreign"]
+        holder = json.loads(command(node["docker"] + ["inspect", identifier]))[0]
+        assert holder["State"]["Running"] and holder["State"]["StartedAt"] == started
+        command(node["enter"] + ["python3", "-c", r'''
+import socket
+with socket.create_connection(("127.0.0.1", 443), timeout=3) as peer:
+    assert peer.makefile("rb").read() == b"padm-foreign-listener\n"
+'''])
+        new_backups = set((root / "deployment/backups").iterdir()) - backups
+        backup, = new_backups
+        assert "旧配置恢复失败，请检查备份" in stderr and str(backup) in stderr
+        assert (backup / "present").is_file()
+        assert digest(backup / "config/spec.json") == digest(root / "deployment/config/spec.json")
+        clean(node)
+        print("reality-cli-restore-foreign-ok:healthy+no-retry+foreign-intact+backup-preserved", flush=True)
+        return True
+
+    retry, = proof["retries"]
+    timeout = retry[retry.index("--wait-timeout") + 1]
+    assert timeout.isdigit()
+    assert retry == ["-d", "--no-deps", "--force-recreate", "--wait", "--wait-timeout",
+                     timeout, "nginx-stream"], retry
+    assert "旧配置恢复失败，请检查备份" not in stderr
+    assert current_services["nginx-stream"][0] != proof["services"]["nginx-stream"][0]
+    assert all(identity == proof["services"][name] for name, identity in current_services.items()
+               if name != "nginx-stream"), "重建 443 拥有者时其它服务被重启"
+    print("reality-cli-restore-retry-ok:healthy-without-listener+nginx-stream-only", flush=True)
+    return False
+
+
+def recovery_only(node, images, selected, repeat=False):
+    listener = "entry-" + selected
+    edit(node, ("--reality-stream-loopback", listener, HOST_DOMAIN, "127.0.0.1", "8446"))
+    traffic(node, images)
+    states = command(node["enter"] + ["bash", "-ec", r'''
+source "$1"
+PADM_DOCKER_INSTALL_DIR="${PADM_DOCKER_INSTALL_DIR}/"
+for family in ipv4 ipv6 ipv4,ipv6 ipv6,ipv4; do
+    printf '%s=' "$family"
+    dockerRealityStreamListenerState "$family"
+done
+''', "--", str(node["path"] / "deployment/bundle/install-docker.sh")], env=node["env"]).decode().splitlines()
+    assert states == ["ipv4=ready", "ipv6=empty", "ipv4,ipv6=blocked", "ipv6,ipv4=blocked"], states
+    print("reality-cli-restore-partial-dual-stack-ok:" + ",".join(states), flush=True)
+    host = ("--reality-stream-host", listener, HOST_DOMAIN, GATEWAY, "8446")
+    if repeat:
+        repairs = 0
+        for attempt in range(1, 11):
+            repairs += failed_transaction(node, images, f"repeat-{attempt}-loopback-to-host-health", host)
+        print(f"reality-cli-repeated-rollback-ok:trials=10 repairs={repairs}", flush=True)
+    for restore in ("missing-listener", "foreign-listener"):
+        failed_transaction(node, images, "loopback-to-host-health-" + restore, host, restore=restore)
+    print("docker-reality-stream-recovery-real-ok", flush=True)
 
 
 def matrix(node, images, selected):
@@ -680,10 +909,13 @@ with socket.create_connection(("reality.target.test", 8446), timeout=3) as conne
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--selected", choices=("vision", "xhttp"), default="vision")
-    parser.add_argument("--selfcheck", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selfcheck", action="store_true")
+    mode.add_argument("--recovery-only", action="store_true")
     arguments = parser.parse_args()
-    if arguments.selfcheck:
+    if arguments.selfcheck or os.environ.get("PADM_TEST_REALITY_REPEAT") == "1":
         selfcheck()
+    if arguments.selfcheck:
         return
     assert sys.platform == "linux" and os.geteuid() == 0 and Path("/.dockerenv").is_file()
     assert os.uname().machine == "x86_64", "本验收仅覆盖原生 Linux amd64，不使用跨架构模拟"
@@ -720,6 +952,8 @@ def main():
                                    ("cron.d", "/etc/cron.d")):
                 command(ns + ["mount", "--bind", str(root / source), target])
             command(ns + ["ip", "link", "set", "lo", "up"])
+            # 只在隔离命名空间绑定测试源站，避开 Xray 默认拒绝的私网目标。
+            command(ns + ["ip", "addr", "add", ORIGIN + "/32", "dev", "lo"])
             command(ns + ["crontab", "-"], content=b"MAILTO=\"\"\n")
             with (root / "cron.log").open("wb") as output:
                 cron = subprocess.Popen(ns + ["cron", "-f"], stdout=output, stderr=subprocess.STDOUT)
@@ -756,13 +990,12 @@ def main():
                 "DOCKER_HOST": socket, "PADM_DOCKER_INSTALL_DIR": str(root / "deployment"),
                 "PADM_DOCKER_BIN_DIR": str(root / "bin"), "HOME": str(root / "home"),
                 "TMPDIR": str(root / "tmp"), "PYTHONDONTWRITEBYTECODE": "1",
-                "PADM_DOCKER_HEALTH_TIMEOUT": "10",
             }
             node = {"path": root, "pid": pid, "enter": ns, "docker": docker, "env": env}
             certificates(node)
             website = command(docker + [
                 "run", "-d", "--network", "host", "--read-only", "--user", "0:0",
-                "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+                "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                 "--mount", f"type=bind,src={root}/certs,dst=/fixture,readonly",
                 "--entrypoint", "python3", images["ops"], "/fixture/server.py"]).decode().strip()
             node["website"] = website
@@ -807,7 +1040,11 @@ def main():
                 path.chmod(0o600)
             command(ns + ["bash", "-ec", 'source "$1"; dockerAcmeRuntimePermissions "$2"', "--",
                           str(root / "deployment/bundle/install-docker.sh"), str(acme)], env=env)
-            matrix(node, images, arguments.selected)
+            repeat = os.environ.get("PADM_TEST_REALITY_REPEAT") == "1"
+            if not arguments.recovery_only and not repeat:
+                matrix(node, images, arguments.selected)
+            if arguments.recovery_only or repeat or arguments.selected == "vision":
+                recovery_only(node, images, arguments.selected, repeat)
             print("reality-cli-environment-proof=" + json.dumps({
                 "engine_id": info["ID"], "netns": os.readlink(f"/proc/{pid}/ns/net"),
                 "scope": "isolated-linux-amd64-cli-transactions", "release_trust": "local-fixture",

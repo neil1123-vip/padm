@@ -170,9 +170,9 @@ def client_case(binary, output, certificate, key, mode, label, flag):
     config = {"log": {"loglevel": "debug"},
               "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
                             "settings": {"auth": "noauth", "udp": False}}],
-              "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+              "outbounds": [{"protocol": "vless", "settings": {
                   "address": "127.0.0.1", "port": recorder.port,
-                  "users": [{"id": USER, "encryption": "none"}]}]},
+                  "id": USER, "encryption": "none"},
                   "streamSettings": {"network": "xhttp", "security": "tls",
                       "tlsSettings": {"serverName": HOST, "pinnedPeerCertSha256": certificate_hash, "alpn": ["h2"]},
                       "xhttpSettings": {"host": HOST, "path": PATH, "mode": mode, "extra": extra}}}]}
@@ -230,7 +230,8 @@ def response_headers(port, method, path, certificate, packet=False):
 
 def server_case(binary, output, certificate, key, mode, label, flag):
     port = unused_port()
-    extra = {"xPaddingBytes": 16}
+    # 在探针超时前让持续上传的响应实际写出，避免等默认的 20–80 秒。
+    extra = {"xPaddingBytes": 16, "scStreamUpServerSecs": 1}
     if flag is not None:
         extra["noSSEHeader"] = flag
         extra["headers"] = {"X-Padm-Trace": "request only"}
@@ -276,7 +277,6 @@ def main():
     arguments.out.mkdir(parents=True, exist_ok=True)
     certificate, key = arguments.out / "site.crt", arguments.out / "site.key"
     version = subprocess.check_output([arguments.xray, "version"]).decode()
-    assert version.startswith("Xray 26.3.27 "), "Xray 版本不匹配"
     evidence = {"xray_version": version,
                 "xray_sha256": hashlib.sha256(Path(arguments.xray).read_bytes()).hexdigest(),
                 "h2_version": h2.__version__, "transport": "loopback TLS/h2", "cases": []}

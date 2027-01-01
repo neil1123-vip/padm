@@ -195,9 +195,9 @@ def client_config(uri, socks_port):
     return {"log": {"loglevel": "debug"},
             "inbounds": [{"listen": "127.0.0.1", "port": socks_port, "protocol": "socks",
                           "settings": {"auth": "noauth", "udp": False}}],
-            "outbounds": [{"protocol": "vless", "settings": {"vnext": [{
+            "outbounds": [{"protocol": "vless", "settings": {
                 "address": parsed.hostname, "port": parsed.port,
-                "users": [{"id": parsed.username, "encryption": query["encryption"]}]}]},
+                "id": parsed.username, "encryption": query["encryption"]},
                 "streamSettings": {"security": "tls", "network": "xhttp", "tlsSettings": tls,
                                    "xhttpSettings": settings}}]}
 
@@ -241,7 +241,7 @@ def client(binary, runtime, ca, config, name):
     mode = config["outbounds"][0]["streamSettings"]["xhttpSettings"]["mode"]
     negotiated = "packet-up" if mode == "auto" else mode
     log = prefix.with_suffix(".log").read_text()
-    assert f"mode {negotiated}, HTTP version 2, host {DOMAIN}" in log
+    assert any(f"mode {negotiated}, HTTP version {v}, host {DOMAIN}" in log for v in ("2", "auto"))
 
 
 def check_client(binary, runtime, ca, uri, origin, mode, *, invalid_path=False, split=False):
@@ -256,6 +256,8 @@ def check_client(binary, runtime, ca, uri, origin, mode, *, invalid_path=False, 
             "tlsSettings": {"serverName": DOMAIN, "alpn": ["h2"], "fingerprint": "chrome"},
             "xhttpSettings": {"host": DOMAIN, "path": settings["path"], "mode": "auto"},
         }
+        # 独立下行与上行共用隔离 CA，保留完整的证书及域名校验。
+        download["tlsSettings"]["useSystemCA"] = True
     else:
         assert download is None
     if invalid_path:
@@ -276,10 +278,10 @@ def check_client(binary, runtime, ca, uri, origin, mode, *, invalid_path=False, 
                 print(f"docker-xhttp-front-transfer mode={name} proofs={json.dumps(proofs)}", flush=True)
     if split:
         log = (runtime / f"xray-client-{name}.log").read_text()
-        assert f"tcp:127.0.0.1:{DOWNLOAD_PORT}, mode stream-down, HTTP version 2" in log
+        assert any(f"tcp:127.0.0.1:{DOWNLOAD_PORT}, mode stream-down, HTTP version {v}," in log for v in ("2", "auto"))
 
 
-def check_reality_resume(binary, runtime, origin, bench):
+def check_reality_resume(binary, runtime, origin, bench, rule_key):
     # 复查 REALITY stream-up 的空闲恢复，用隔离环境的 TLS 站点作为握手目标。
     posts = runpy.run_path(str(SCRIPT.with_name("xhttp-posts-real.py")))
     port = xray_test["unused_port"]()
@@ -290,13 +292,13 @@ def check_reality_resume(binary, runtime, origin, bench):
                            "realitySettings": {"target": f"127.0.0.1:{PORT}", "serverNames": [DOMAIN],
                                                "privateKey": posts["PRIVATE"], "shortIds": [posts["SID"]]},
                            "xhttpSettings": {"path": ROUTE + "/", "host": DOMAIN, "mode": "auto"}}}],
-        "outbounds": [{"protocol": "freedom", "settings": {"finalRules": [local_rule(*origin)]}}]}
+        "outbounds": [{"protocol": "freedom", "settings": {rule_key: [local_rule(*origin)]}}]}
     server, log = posts["launch"](binary, server_config, runtime / "resume-server")
     try:
         xray_test["ready"](server, port)
         config = client_config((runtime / "cli-stream").read_text().strip(), xray_test["unused_port"]())
         outbound = config["outbounds"][0]
-        outbound["settings"]["vnext"][0]["port"] = port
+        outbound["settings"]["port"] = port
         stream = outbound["streamSettings"]
         del stream["tlsSettings"]
         stream.update(security="reality", realitySettings={"serverName": DOMAIN, "fingerprint": "chrome",
@@ -310,8 +312,9 @@ def check_reality_resume(binary, runtime, origin, bench):
         log.close()
 
 
-def compare(binary, runtime, ca, origin, server_pid):
+def compare(binary, runtime, ca, origin, server_pid, rule_key):
     bench = runpy.run_path(str(SCRIPT.with_name("xhttp-benchmark.py")))
+    sampled = os.environ.get("PADM_TEST_XHTTP_SAMPLES") == "1"
     failures = []
     for preset in ("kernel", "daily", "compatible", "stream", "single"):
         uri, = (runtime / f"cli-{preset}").read_text().splitlines()
@@ -322,15 +325,17 @@ def compare(binary, runtime, ca, origin, server_pid):
         xmux = settings.get("extra", {}).get("xmux", {})
         assert xmux.get("maxConcurrency") == {"daily": "16-32", "single": 1}.get(preset)
         with client(binary, runtime, ca, config, preset) as (socks, pid):
-            result = bench["measure"](socks, (origin[0], HTTP_PORT), pid, server_pid, PORT)
-            result["continuous"] = bench["continuous"](socks, origin)
+            result = bench["measure"](socks, (origin[0], HTTP_PORT), pid, server_pid, PORT, sampled=sampled)
+            if not sampled:
+                result["continuous"] = bench["continuous"](socks, origin)
         result.update(preset=preset, mode=mode, xmux=xmux or None)
         print("docker-xhttp-benchmark=" + json.dumps(result, ensure_ascii=False), flush=True)
-        if (result["failures"]["failed"] or result["continuous"]["error"] or result["metric_errors"]
+        if (result["failures"]["failed"] or result.get("continuous", {}).get("error") or result["metric_errors"]
                 or not result["client_tcp_peak"] or not result["upload_ttfb_ms"]["samples"]):
             failures.append(preset)
     assert not failures, f"传输失败或采样不完整：{failures}"
-    check_reality_resume(binary, runtime, origin, bench)
+    if not sampled:
+        check_reality_resume(binary, runtime, origin, bench, rule_key)
 
 
 def main():
@@ -342,7 +347,9 @@ def main():
     os.environ.pop("DOCKER_CONTEXT", None)
     inputs = json.loads(Path("/node-images.json").read_text())
     assert set(inputs) == {"xray", "nginx", "ops"}
-    if benchmark:
+    legacy = benchmark and "export_tag" not in inputs["xray"]
+    rule_key = "finalRules" if legacy else "firewall"
+    if legacy:
         # 仅用摘要导出的归档经 load 后没有仓库名，在隔离 daemon 中按固定 ID 补本地标签。
         inputs["xray"]["reference"] = "padm-local/xray:benchmark"
     node = Path(tempfile.mkdtemp(prefix=".tmp-xhttp-front-", dir="/n"))
@@ -372,22 +379,22 @@ def main():
             wait_ready(lambda: subprocess.run(docker + ["info"], capture_output=True).returncode == 0, 30)
             ready = True
             command(docker + ["load", "--input", "/node-images.tar"], timeout=120)
-            if benchmark:
+            if legacy:
                 command(docker + ["tag", inputs["xray"]["image_id"], inputs["xray"]["reference"]])
             for item in inputs.values():
                 image = json.loads(command(docker + ["image", "inspect", item["reference"]]))[0]
                 assert image["Id"] == item["image_id"]
-            if benchmark:
-                # 在网络创建后只为测试副本放行两个隔离源站，生产生成器保持原样。
-                command(compose + ["create", "--pull", "never"])
-                gateway = gateway_of(docker)
-                config_path = runtime / "config/xray/config.json"
-                config = json.loads(config_path.read_text())
-                direct, = (item for item in config["outbounds"] if item["tag"] == "direct")
-                assert direct["protocol"] == "freedom" and "finalRules" not in direct.get("settings", {})
-                direct.setdefault("settings", {})["finalRules"] = [
-                    local_rule(gateway, port) for port in (ECHO_PORT, HTTP_PORT)]
-                config_path.write_text(json.dumps(config))
+            # 仅在测试副本放行本次的隔离源站，基准保留旧版字段。
+            command(compose + ["create", "--pull", "never"])
+            gateway = gateway_of(docker)
+            config_path = runtime / "config/xray/config.json"
+            config = json.loads(config_path.read_text())
+            direct, = (item for item in config["outbounds"] if item["tag"] == "direct")
+            assert direct["protocol"] == "freedom" and not {"finalRules", "firewall"} & direct.get("settings", {}).keys()
+            ports = (ECHO_PORT, HTTP_PORT) if benchmark else (ECHO_PORT,)
+            direct.setdefault("settings", {})[rule_key] = [
+                local_rule(gateway, port) for port in ports]
+            config_path.write_text(json.dumps(config))
             subprocess.run(compose + ["up", "-d", "--pull", "never", "--wait", "--wait-timeout", "35"],
                            check=True, timeout=50)
             assert get_h2(ca, "/") == (200, SITE)
@@ -409,7 +416,9 @@ def main():
             binary = node / "xray"
             command(docker + ["cp", f"{server}:/usr/local/bin/xray", str(binary)])
             binary.chmod(0o755)
-            version = b"26.11.9" if benchmark else b"26.3.27"
+            version = b"26.11.9" if legacy else command(
+                docker + ["image", "inspect", "--format", '{{index .Config.Labels "io.padm.upstream.version"}}',
+                          inputs["xray"]["image_id"]]).strip().removeprefix(b"v")
             assert command([str(binary), "version"]).startswith(b"Xray " + version + b" ")
             with echo_on(docker) as origin:
                 if benchmark:
@@ -420,11 +429,16 @@ def main():
                     server_pid, = (int(pid) for pid in children
                                    if Path(f"/proc/{pid}/comm").read_text().strip() == "xray"
                                    and b"\0run\0" in Path(f"/proc/{pid}/cmdline").read_bytes())
-                    compare(binary, runtime, ca, origin, server_pid)
+                    print(f"docker-xhttp-benchmark-version={version.decode()}", flush=True)
+                    compare(binary, runtime, ca, origin, server_pid, rule_key)
                     return
                 for mode in ("auto", "packet-up", "stream-up"):
                     check_client(binary, runtime, ca, uri, origin, mode)
                 check_client(binary, runtime, ca, download_uri, origin, "packet-up", split=True)
+                # 新版 TLS 客户端记录 auto，实际协商结果以 Nginx 收到的请求为准。
+                requests = command(compose + ["logs", "--no-color", "nginx"]).decode().splitlines()
+                uploads = [line for line in requests if f'"POST {ROUTE}/' in line]
+                assert uploads and all(' HTTP/2.0" ' in line for line in uploads)
                 check_client(binary, runtime, ca, uri, origin, "packet-up", invalid_path=True)
                 runpy.run_path(str(SCRIPT.with_name("xhttp-mihomo-real.py")))["check_mihomo"](
                     runtime, ca, uri, download_uri, origin)
